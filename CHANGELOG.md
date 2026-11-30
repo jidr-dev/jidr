@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.8.2](https://github.com/jidr-dev/jidr/compare/v0.8.1...v0.8.2) (2026-11-30)
+
+
+### Bug Fixes
+
+* **ui:** ask for every license the setup install needs ([#120](https://github.com/jidr-dev/jidr/issues/120)) ([53edbc3](https://github.com/jidr-dev/jidr/commit/53edbc3c2f624b18d21e6c1ca30ab8560d906b82))
+* **ui:** ask for every license the setup install needs ([#120](https://github.com/jidr-dev/jidr/issues/120)) ([c7c2049](https://github.com/jidr-dev/jidr/commit/c7c2049ccbafb7e55644911ceb153bfb24d11425))
+
 ## [0.8.1](https://github.com/jidr-dev/jidr/compare/v0.8.0...v0.8.1) (2026-11-17)
 
 
