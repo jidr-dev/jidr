@@ -168,6 +168,7 @@ pub fn open(ctx: &Rc<Ctx>) {
                     );
                     let mut st = lock(&state);
                     st.image = image;
+                    st.needs_tools = !found;
                     st.needs_install =
                         !found || st.image.as_ref().is_some_and(|i| i.installed_in.is_none());
                 });
@@ -283,19 +284,27 @@ fn lock(st: &St) -> std::sync::MutexGuard<'_, SetupState> {
 #[derive(Default)]
 struct SetupState {
     image: Option<SystemImage>,
+    /// No SDK has the emulator yet, so the install also fetches the tools.
+    needs_tools: bool,
     needs_install: bool,
     licenses: Vec<PendingLicense>,
     job: Option<uuid::Uuid>,
     profiles: Vec<HardwareProfile>,
 }
 
+/// Every package the setup install will fetch, the same list `image.install`
+/// builds, so the licenses asked for are all the licenses it needs (#120).
 fn packages(st: &SetupState) -> Vec<String> {
-    let mut p = Vec::new();
+    const TOOLS: [&str; 2] = ["emulator", "platform-tools"];
+    let mut p: Vec<String> = Vec::new();
+    if st.needs_tools {
+        p.extend(TOOLS.map(String::from));
+    }
     if let Some(i) = st.image.as_ref().filter(|i| i.installed_in.is_none()) {
         p.push(i.image.package());
     }
     if p.is_empty() {
-        p.push("emulator".into());
+        p.extend(TOOLS.map(String::from));
     }
     p
 }
@@ -317,23 +326,37 @@ fn load_licenses(ctx: &Rc<Ctx>, win: &SetupWindow, st: &St) {
                         win.set_license_read(true);
                         win.set_step(2);
                     }
-                    Ok(lics) => {
-                        win.set_license_title(license_title(&lics[0].id).into());
-                        win.set_license_text(
-                            lics.iter()
-                                .map(|l| l.text.as_str())
-                                .collect::<Vec<_>>()
-                                .join("\n\n")
-                                .into(),
-                        );
-                        win.set_license_read(false);
-                        lock(&st).licenses = lics;
-                        win.set_step(2);
-                    }
+                    Ok(lics) => show_licenses(&win, &st, lics),
                     Err(e) => win.set_error(e.message.into()),
                 }
             });
         });
+}
+
+/// Shows `lics` on the license step; the user must read them to the end again.
+fn show_licenses(win: &SetupWindow, st: &St, lics: Vec<PendingLicense>) {
+    let Some(first) = lics.first() else { return };
+    win.set_license_title(license_title(&first.id).into());
+    win.set_license_text(
+        lics.iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+            .into(),
+    );
+    win.set_license_read(false);
+    lock(st).licenses = lics;
+    win.set_step(2);
+}
+
+/// Licenses the daemon still wants, from an install's "accept these licenses
+/// first" error (`pending_licenses` in its data).
+fn pending_from_error(e: &jidr_core::JidrError) -> Vec<PendingLicense> {
+    e.data
+        .as_ref()
+        .and_then(|d| d.get("pending_licenses"))
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default()
 }
 
 pub fn license_title(id: &str) -> String {
@@ -402,9 +425,8 @@ fn accept_and_download(ctx: &Rc<Ctx>, win: &SetupWindow, st: &St) {
         };
         let params = match (&image, method) {
             (Some(i), "image.install") => json!({ "image": i.image.package() }),
-            _ => json!({ "packages": ["emulator", "platform-tools"] }),
+            _ => json!({ "packages": pkgs }),
         };
-        let _ = pkgs;
         let (wp, wd) = (weak.clone(), weak.clone());
         let (tp, td) = (title.clone(), title.clone());
         let started = std::time::Instant::now();
@@ -434,6 +456,13 @@ fn accept_and_download(ctx: &Rc<Ctx>, win: &SetupWindow, st: &St) {
                             }
                         }
                         Err(e) => {
+                            // A license we didn't ask for: show it, don't loop on the error.
+                            let pending = pending_from_error(&e);
+                            if !pending.is_empty() {
+                                win.set_error("".into());
+                                show_licenses(&win, &st2, pending);
+                                return;
+                            }
                             set_download(&win, &td, JobTone::Failed, 0.0, size, "");
                             win.set_error(e.message.into());
                         }
@@ -605,6 +634,48 @@ mod tests {
         let (rows, total) = plan(true, Some(&img(35, "google_apis", true)));
         assert_eq!(rows.len(), 1);
         assert_eq!(total, "emulator only");
+    }
+
+    // #120: licenses were asked for the image alone while the install also
+    // fetched the emulator and platform tools, so it failed on every retry.
+    #[test]
+    fn packages_are_everything_the_install_fetches() {
+        let image = img(35, "google_apis", false);
+        let st = SetupState {
+            image: Some(image.clone()),
+            needs_tools: true,
+            ..SetupState::default()
+        };
+        assert_eq!(
+            packages(&st),
+            ["emulator", "platform-tools", image.image.package().as_str()]
+        );
+
+        let st = SetupState {
+            image: Some(image.clone()),
+            ..SetupState::default()
+        };
+        assert_eq!(packages(&st), [image.image.package()]);
+
+        let st = SetupState {
+            image: Some(img(35, "google_apis", true)),
+            needs_tools: true,
+            ..SetupState::default()
+        };
+        assert_eq!(packages(&st), ["emulator", "platform-tools"]);
+    }
+
+    #[test]
+    fn install_error_hands_back_the_pending_licenses() {
+        let e = jidr_core::JidrError::sdk("accept these licenses first: b").with_data(json!({
+            "pending_licenses": [
+                { "id": "b", "sha256": "h", "text": "t", "packages": ["emulator"] }
+            ]
+        }));
+        let pending = pending_from_error(&e);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, "b");
+        assert!(pending_from_error(&jidr_core::JidrError::sdk("disk full")).is_empty());
     }
 
     #[test]
