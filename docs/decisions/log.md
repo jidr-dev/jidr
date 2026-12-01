@@ -28,7 +28,7 @@ To change a decision, open an issue that names it and explains why; the change l
 | D20 | Phase 1 spike tests Slint only (`SharedPixelBuffer`, then wgpu import if needed); egui is the documented fallback. |
 | D21 | Play Store root R&D order: ramdisk boot-script grant → uiautomator auto-tap → guided-tap beta. |
 | D22 | Magisk devices: adb shell auto-granted; apps prompt; opt-in "auto-grant all" per device. |
-| D23 | API 29–36 arm64 supported; 28 best-effort; 25–27 not offered. |
+| D23 | API 29–37 arm64 supported (37 added on 2026-12-01, #123), minor API versions included (`android-36.1`, `android-37.0`, `android-37.x`); 28 best-effort; 25–27 not offered. 16 KB page-size images (`*_ps16k`, the only form of 37.1 and later) are offered like the others. Previews (`android-37.2-beta3`) and SDK-extension builds (`android-36-ext19`) aren't offered. A bare `37` selects `android-37.0`. |
 | D24 | Generic device profile names; SDK device definitions imported as-is. |
 | D25 | No paid tier; GitHub Sponsors (Open Collective later). |
 | D26 | Repo at `github.com/jidr-dev/jidr` (moved from `AbdurahmanAlmehdi/jidr` on 2026-11-14; the `jidr-dev` org move dropped on 2026-10-17 was revived, since Open Source Collective only hosts org-owned repos). GitHub redirects the old URLs. The Homebrew cask stays in the `AbdurahmanAlmehdi/homebrew-tap` tap, so `brew install --cask abdurahmanalmehdi/tap/jidr` keeps working. The MCP Registry name is `io.github.jidr-dev/jidr`; the old `io.github.AbdurahmanAlmehdi/jidr` listing stays at its last version. |

@@ -17,7 +17,7 @@ Or [download the DMG](https://github.com/jidr-dev/jidr/releases/latest). Site: [
 
 ## Features
 
-- **Devices:** create, clone, start, stop and delete virtual devices from Google's emulator images (API 29–36, arm64). Jidr keeps its own SDK and never modifies Android Studio's SDK or AVDs.
+- **Devices:** create, clone, start, stop and delete virtual devices from Google's emulator images (API 29–37, arm64, including minor versions such as 36.1 and 37.x). Jidr keeps its own SDK and never modifies Android Studio's SDK or AVDs.
 - **One-click root:** None, Shell root (`adb root`) or Full root (Magisk, patched into a per-device copy of the ramdisk and verified with `su -c id`). Revert at any time. Play Store images get a guided beta.
 - **Player window:** the device screen with mouse and keyboard input, drag-and-drop for APKs and files, and logcat.
 - **Widgets:** battery, rotation and motion sensors, network (Wi-Fi, mobile data, speed and delay profiles), calls, SMS and signal bars, GPS with GPX/KML route replay on an OpenStreetMap map, fingerprint, the host webcam as the camera, clipboard and developer toggles.

@@ -49,7 +49,7 @@ For the site: `cd site && npm ci && npm run dev`.
 2. Write [conventional commits](https://www.conventionalcommits.org/): `feat(widgets): …`, `fix(root): …`, `docs: …`, `test: …`, `ci: …`. The type decides the next version and the release notes.
 3. Run `cargo xtask ci` and, if you touched a crate with emulator tests and have an image, its emulator tests.
 4. Update the docs your change affects.
-5. Open the pull request against `main`. CI runs fmt, clippy, tests and the licence check on Linux, clippy on macOS, and the emulator tests on Linux KVM (API 30, 33 and 35). PRs that only touch docs, the site or Markdown skip the emulator jobs.
+5. Open the pull request against `main`. CI runs fmt, clippy, tests and the licence check on Linux, clippy on macOS, and the emulator tests on Linux KVM (API 30, 33, 35 and 37.0). PRs that only touch docs, the site or Markdown skip the emulator jobs.
 6. A maintainer review is required before merging.
 
 Emulator tests on shared CI runners can be slow. If one fails in code you didn't touch, say so in the PR; a maintainer can re-run it.

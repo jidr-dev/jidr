@@ -33,11 +33,7 @@ fn at(h: u32, m: u32) -> DateTime<Utc> {
 }
 
 fn image(api: u32, tag: &str) -> ImageRef {
-    ImageRef {
-        api,
-        tag: tag.into(),
-        abi: "arm64-v8a".into(),
-    }
+    ImageRef::new(api, tag, "arm64-v8a")
 }
 
 fn device(

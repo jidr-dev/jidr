@@ -581,11 +581,7 @@ mod tests {
 
     fn img(api: u32, tag: &str, installed: bool) -> SystemImage {
         SystemImage {
-            image: ImageRef {
-                api,
-                tag: tag.into(),
-                abi: "arm64-v8a".into(),
-            },
+            image: ImageRef::new(api, tag, "arm64-v8a"),
             display: String::new(),
             revision: "1".into(),
             support: Support::for_api(api),

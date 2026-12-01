@@ -261,11 +261,7 @@ async fn socket_is_private_and_single_instance() {
 #[tokio::test]
 async fn a_private_sdk_image_launches_with_its_sysdir() {
     let h = Harness::start().await;
-    let image = jidr_core::ImageRef {
-        api: 34,
-        tag: "google_apis".into(),
-        abi: jidr_sdk::host::host_abi().into(),
-    };
+    let image = jidr_core::ImageRef::new(34, "google_apis", jidr_sdk::host::host_abi());
     let dir = h.paths.sdk().join(image.sysdir());
     std::fs::create_dir_all(&dir).unwrap();
     for f in ["source.properties", "system.img", "ramdisk.img"] {
@@ -278,6 +274,47 @@ async fn a_private_sdk_image_launches_with_its_sysdir() {
     let spec = h.backend.specs().pop().unwrap();
     assert_eq!(spec.sdk_root, h.paths.sdk());
     assert_eq!(spec.sysdir, dir);
+    h.stop().await;
+}
+
+/// #123: Android 17 is `android-37.0` in Google's listings. `--image 37`
+/// finds it, `36.1` names Android 16 QPR2, and both launch from their own
+/// folder.
+#[tokio::test]
+async fn minor_version_images_create_and_launch() {
+    let h = Harness::start().await;
+    let host = jidr_sdk::host::host_abi();
+    let mut c = h.client().await;
+    for (version, selector, name) in [("37.0", "37", "Seventeen"), ("36.1", "36.1", "QPR")] {
+        let image = jidr_core::ImageRef::with_version(version, "google_apis", host).unwrap();
+        let dir = h.paths.sdk().join(image.sysdir());
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["source.properties", "system.img", "ramdisk.img"] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        let d = c
+            .ok("device.create", json!({ "name": name, "image": selector }))
+            .await;
+        assert_eq!(
+            serde_json::from_value::<jidr_core::ImageRef>(d["image"].clone()).unwrap(),
+            image
+        );
+        c.run("device.start", json!({ "device": name })).await;
+        assert_eq!(h.backend.specs().pop().unwrap().sysdir, dir);
+    }
+    let list = c.ok("image.list", json!({})).await;
+    let versions: Vec<String> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| {
+            serde_json::from_value::<jidr_core::ImageRef>(i.clone())
+                .unwrap()
+                .version()
+        })
+        .collect();
+    assert!(versions.contains(&"37.0".to_string()), "{versions:?}");
+    assert!(versions.contains(&"36.1".to_string()), "{versions:?}");
     h.stop().await;
 }
 

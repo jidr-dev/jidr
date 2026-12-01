@@ -120,6 +120,10 @@ pub struct RemotePackage {
     pub channel: u32,
     pub archives: Vec<Archive>,
     pub image: Option<ImageRef>,
+    /// The oldest emulator this package runs on (its `emulator` dependency):
+    /// Android 17 images need emulator 37.2 or later (#123).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_emulator: Option<Revision>,
 }
 
 impl RemotePackage {
@@ -213,16 +217,30 @@ fn child_text(node: roxmltree::Node<'_, '_>, name: &str) -> Option<String> {
         .map(|t| t.trim().to_string())
 }
 
-fn parse_package(node: roxmltree::Node<'_, '_>, base: &str) -> Option<RemotePackage> {
-    let path = node.attribute("path")?.to_string();
-    let rev = child(node, "revision")?;
+/// A `<revision>` or `<min-revision>` element.
+fn revision_of(rev: roxmltree::Node<'_, '_>) -> Option<Revision> {
     let num = |n: &str| child_text(rev, n).and_then(|t| t.parse().ok());
-    let revision = Revision {
+    Some(Revision {
         major: num("major")?,
         minor: num("minor").unwrap_or(0),
         micro: num("micro").unwrap_or(0),
         preview: num("preview"),
-    };
+    })
+}
+
+fn parse_package(node: roxmltree::Node<'_, '_>, base: &str) -> Option<RemotePackage> {
+    let path = node.attribute("path")?.to_string();
+    let revision = revision_of(child(node, "revision")?)?;
+    let min_emulator = child(node, "dependencies")
+        .and_then(|deps| {
+            deps.children().find(|d| {
+                d.is_element()
+                    && d.tag_name().name() == "dependency"
+                    && d.attribute("path") == Some("emulator")
+            })
+        })
+        .and_then(|d| child(d, "min-revision"))
+        .and_then(revision_of);
     let channel = child(node, "channelRef")
         .and_then(|c| c.attribute("ref"))
         .and_then(|r| r.strip_prefix("channel-"))
@@ -264,6 +282,7 @@ fn parse_package(node: roxmltree::Node<'_, '_>, base: &str) -> Option<RemotePack
         channel,
         archives,
         image,
+        min_emulator,
     })
 }
 
@@ -339,6 +358,24 @@ Line two &amp; more.</license>
             img.archive_for("macosx", "aarch64").is_some(),
             "host-less archive matches any host"
         );
+    }
+
+    /// #123: an image's `emulator` dependency, as Google lists it for
+    /// `android-37.0`.
+    #[test]
+    fn parses_the_minimum_emulator() {
+        let xml = r#"<r>
+          <remotePackage path="system-images;android-37.0;google_apis;arm64-v8a"><revision><major>2</major></revision>
+            <dependencies><dependency path="patcher;v4"/><dependency path="emulator"><min-revision><major>37</major><minor>2</minor></min-revision></dependency></dependencies><archives/></remotePackage>
+          <remotePackage path="system-images;android-35;google_apis;arm64-v8a"><revision><major>1</major></revision><archives/></remotePackage>
+        </r>"#;
+        let repo = Repository::parse(xml, "file:///x.xml").unwrap();
+        let min = |p: &str| repo.latest(p, 0).unwrap().min_emulator.clone();
+        assert_eq!(
+            min("system-images;android-37.0;google_apis;arm64-v8a"),
+            Revision::parse("37.2")
+        );
+        assert_eq!(min("system-images;android-35;google_apis;arm64-v8a"), None);
     }
 
     #[test]

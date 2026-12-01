@@ -138,6 +138,7 @@ pub fn android_version(api: u32) -> String {
         34 => "14",
         35 => "15",
         36 => "16",
+        37 => "17",
         _ => return format!("API {api}"),
     };
     format!("Android {v}")
@@ -148,15 +149,28 @@ pub fn android_label(api: u32) -> String {
     format!("{} · API {api}", android_version(api))
 }
 
-/// Image tag as users read it: Google APIs / Play Store / AOSP.
+/// An image's Android version with its full API version: "Android 16 · API
+/// 36.1" (#123).
+pub fn image_android_label(image: &ImageRef) -> String {
+    format!("{} · API {}", android_version(image.api), image.version())
+}
+
+/// Image tag as users read it: Google APIs / Play Store / AOSP, and "16 KB"
+/// for a 16 KB page-size image (`google_apis_ps16k`).
 pub fn image_tag(image: &ImageRef) -> String {
-    match image.tag.as_str() {
+    let tag = image.tag.strip_suffix("_ps16k").unwrap_or(&image.tag);
+    let name = match tag {
         "google_apis" => "Google APIs".into(),
         "google_apis_playstore" | "playstore" => "Play Store".into(),
         "default" => "AOSP".into(),
         "aosp_atd" => "AOSP ATD".into(),
         "google_atd" => "Google ATD".into(),
         other => other.replace('_', " "),
+    };
+    if image.is_16k() {
+        format!("{name} · 16 KB")
+    } else {
+        name
     }
 }
 
@@ -365,7 +379,7 @@ pub fn device_vm(info: &DeviceInfo, clock: &Clock) -> DeviceVm {
             .unwrap_or_else(|| d.profile.clone())
             .into(),
         screen: screen.into(),
-        android: android_label(d.image.api).into(),
+        android: image_android_label(&d.image).into(),
         image: image_tag(&d.image).into(),
         state: state_of(info),
         status: status_label(info, now).into(),
@@ -829,11 +843,7 @@ mod tests {
             name: "Pixel-ish 6.1".into(),
             avd: "pixel".into(),
             profile: "phone-6.1-fhd".into(),
-            image: ImageRef {
-                api: 35,
-                tag: "google_apis".into(),
-                abi: "arm64-v8a".into(),
-            },
+            image: ImageRef::new(35, "google_apis", "arm64-v8a"),
             sdk_root: "/sdk".into(),
             root: RootState::default(),
             agent_owned: false,

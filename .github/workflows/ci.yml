@@ -108,7 +108,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        api: [30, 33, 35]
+        # Since Android 17 Google names images with a minor version
+        # (`android-37.0`), so the API is a string here (#123).
+        api: [30, 33, 35, "37.0"]
         # Every emulator test boots its own device, so the tests are split
         # across five jobs per API level, balanced by measured run times
         # (each under about 15 minutes of tests). `rest` takes every binary
@@ -210,7 +212,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        api: [30, 33, 35]
+        api: [30, 33, 35, "37.0"]
     steps:
       - name: Emulator shards passed or were skipped
         run: |

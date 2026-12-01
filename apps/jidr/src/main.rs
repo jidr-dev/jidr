@@ -1457,11 +1457,7 @@ async fn base(c: &Client, out: Out, cmd: BaseCmd) -> JidrResult<()> {
                     .map(|b| {
                         vec![
                             b["name"].as_str().unwrap_or("?").to_string(),
-                            format!(
-                                "{}:{}",
-                                b["image"]["api"],
-                                b["image"]["tag"].as_str().unwrap_or("")
-                            ),
+                            output::image_selector(&b["image"]),
                             b["profile"].as_str().unwrap_or("?").to_string(),
                             b["root"].as_str().unwrap_or("?").to_string(),
                             b["leases"].to_string(),

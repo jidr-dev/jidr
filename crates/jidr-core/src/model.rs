@@ -61,22 +61,86 @@ pub enum FormFactor {
 }
 
 /// Identifies a system image: `system-images;android-35;google_apis;arm64-v8a`.
+///
+/// Since Android 16 QPR2 Google names images with a minor API version
+/// (`android-36.1`, `android-37.0`) and previews with a suffix
+/// (`android-37.2-beta3`); `minor` and `suffix` keep that part so the package
+/// and folder names round-trip exactly (#123). `android-36` and `android-36.0`
+/// are distinct packages.
 #[derive(
     Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
 )]
 pub struct ImageRef {
+    /// The API level (`android-37.1` → 37): what `api >= N` checks compare.
     pub api: u32,
-    /// `default`, `google_apis`, `google_apis_playstore`, `aosp_atd`, …
+    /// The minor API version: `android-36.1` → 1, `android-37.0` → 0, `android-35` → none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minor: Option<u32>,
+    /// What follows the version after a `-`: `beta3` (a preview) or `ext19`
+    /// (an SDK-extension build).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suffix: Option<String>,
+    /// `default`, `google_apis`, `google_apis_playstore`, `google_apis_ps16k`, `aosp_atd`, …
     pub tag: String,
     pub abi: String,
 }
 
 impl ImageRef {
+    /// A release without a minor version: `android-<api>`.
+    pub fn new(api: u32, tag: impl Into<String>, abi: impl Into<String>) -> Self {
+        Self {
+            api,
+            minor: None,
+            suffix: None,
+            tag: tag.into(),
+            abi: abi.into(),
+        }
+    }
+
+    /// Builds from the version part of a package (`35`, `36.1`,
+    /// `37.2-beta3`), a tag and an ABI. `None` when the version isn't one.
+    pub fn with_version(version: &str, tag: &str, abi: &str) -> Option<Self> {
+        let (number, suffix) = match version.split_once('-') {
+            Some((n, s)) if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric()) => {
+                (n, Some(s.to_string()))
+            }
+            Some(_) => return None,
+            None => (version, None),
+        };
+        let (api, minor) = match number.split_once('.') {
+            Some((a, m)) => (canonical_u32(a)?, Some(canonical_u32(m)?)),
+            None => (canonical_u32(number)?, None),
+        };
+        if tag.is_empty() || abi.is_empty() {
+            return None;
+        }
+        Some(Self {
+            api,
+            minor,
+            suffix,
+            tag: tag.to_string(),
+            abi: abi.to_string(),
+        })
+    }
+
+    /// The version as Google writes it after `android-`: `35`, `36.1`, `37.2-beta3`.
+    pub fn version(&self) -> String {
+        let minor = self.minor.map(|m| format!(".{m}")).unwrap_or_default();
+        let suffix = self
+            .suffix
+            .as_ref()
+            .map(|s| format!("-{s}"))
+            .unwrap_or_default();
+        format!("{}{minor}{suffix}", self.api)
+    }
+
     /// The SDK package path.
     pub fn package(&self) -> String {
         format!(
             "system-images;android-{};{};{}",
-            self.api, self.tag, self.abi
+            self.version(),
+            self.tag,
+            self.abi
         )
     }
 
@@ -84,7 +148,9 @@ impl ImageRef {
     pub fn sysdir(&self) -> String {
         format!(
             "system-images/android-{}/{}/{}/",
-            self.api, self.tag, self.abi
+            self.version(),
+            self.tag,
+            self.abi
         )
     }
 
@@ -94,19 +160,63 @@ impl ImageRef {
         if parts.next()? != "system-images" {
             return None;
         }
-        let api = parts.next()?.strip_prefix("android-")?.parse().ok()?;
-        let tag = parts.next()?.to_string();
-        let abi = parts.next()?.to_string();
-        if parts.next().is_some() || tag.is_empty() || abi.is_empty() {
+        let version = parts.next()?.strip_prefix("android-")?;
+        let tag = parts.next()?;
+        let abi = parts.next()?;
+        if parts.next().is_some() {
             return None;
         }
-        Some(Self { api, tag, abi })
+        Self::with_version(version, tag, abi)
+    }
+
+    /// Parses `system-images/android-35/google_apis/arm64-v8a/` (the trailing
+    /// `/` is optional), the inverse of [`ImageRef::sysdir`].
+    pub fn parse_sysdir(sysdir: &str) -> Option<Self> {
+        let parts: Vec<&str> = sysdir.trim_end_matches('/').split('/').collect();
+        match parts.as_slice() {
+            ["system-images", version, tag, abi] => {
+                Self::with_version(version.strip_prefix("android-")?, tag, abi)
+            }
+            _ => None,
+        }
+    }
+
+    /// For a bare API level (`android-37`), the same image named the way Google
+    /// names base releases since Android 17 (`android-37.0`), so a selector
+    /// like `37` still finds it.
+    pub fn base_release(&self) -> Option<Self> {
+        (self.minor.is_none() && self.suffix.is_none()).then(|| Self {
+            minor: Some(0),
+            ..self.clone()
+        })
+    }
+
+    /// How well Jidr supports the image (D23): its API level's support, except
+    /// that previews (`-betaN`) and SDK-extension builds (`-extN`) aren't offered.
+    pub fn support(&self) -> Support {
+        if self.suffix.is_some() {
+            Support::Unsupported
+        } else {
+            Support::for_api(self.api)
+        }
+    }
+
+    /// A 16 KB page-size image (`google_apis_ps16k`, …).
+    pub fn is_16k(&self) -> bool {
+        self.tag.ends_with("_ps16k")
     }
 
     /// Images where `adb root` works (plan: default, google_apis, atd).
     pub fn allows_adb_root(&self) -> bool {
         !self.tag.contains("playstore")
     }
+}
+
+/// A `u32` written the one way `to_string` writes it (no sign, no leading
+/// zeros), so a parsed name formats back to itself.
+fn canonical_u32(s: &str) -> Option<u32> {
+    let n: u32 = s.parse().ok()?;
+    (n.to_string() == s).then_some(n)
 }
 
 /// How well an API level is supported (D23).
@@ -121,7 +231,7 @@ pub enum Support {
 impl Support {
     pub fn for_api(api: u32) -> Self {
         match api {
-            29..=36 => Self::Supported,
+            29..=37 => Self::Supported,
             28 => Self::BestEffort,
             _ => Self::Unsupported,
         }
@@ -458,12 +568,122 @@ mod tests {
         assert!(ImageRef::parse_package("system-images;android-35;a;b;c").is_none());
     }
 
+    /// Regression (#123): minor versions and previews used to fail to parse,
+    /// which hid Android 16 QPR2 (`36.1`) and Android 17 (`37.0`).
+    #[test]
+    fn image_ref_minor_versions_and_previews_round_trip() {
+        for (version, api, minor, suffix) in [
+            ("36", 36, None, None),
+            ("36.1", 36, Some(1), None),
+            ("37.0", 37, Some(0), None),
+            ("37.1", 37, Some(1), None),
+            ("37.2", 37, Some(2), None),
+            ("37.2-beta3", 37, Some(2), Some("beta3")),
+            ("36-ext19", 36, None, Some("ext19")),
+        ] {
+            for tag in ["google_apis", "google_apis_playstore_ps16k"] {
+                let package = format!("system-images;android-{version};{tag};arm64-v8a");
+                let r = ImageRef::parse_package(&package).unwrap();
+                assert_eq!(
+                    (r.api, r.minor, r.suffix.as_deref()),
+                    (api, minor, suffix),
+                    "{package}"
+                );
+                assert_eq!(r.version(), version);
+                assert_eq!(r.package(), package);
+                let sysdir = format!("system-images/android-{version}/{tag}/arm64-v8a/");
+                assert_eq!(r.sysdir(), sysdir);
+                assert_eq!(ImageRef::parse_sysdir(&sysdir), Some(r.clone()));
+                assert_eq!(
+                    ImageRef::parse_sysdir(sysdir.trim_end_matches('/')),
+                    Some(r)
+                );
+            }
+        }
+        // `android-36` and `android-36.0` are different packages.
+        assert_ne!(
+            ImageRef::parse_package("system-images;android-36;google_apis;arm64-v8a"),
+            ImageRef::parse_package("system-images;android-36.0;google_apis;arm64-v8a")
+        );
+        for bad in [
+            "37.", ".1", "37.x", "+37", "037", "37.01", "37-", "37-be-ta", "37.1.2", "37-be.ta",
+            "Baklava",
+        ] {
+            assert!(
+                ImageRef::with_version(bad, "google_apis", "arm64-v8a").is_none(),
+                "{bad}"
+            );
+        }
+        assert!(ImageRef::parse_sysdir("system-images/android-37.0/google_apis").is_none());
+        assert!(ImageRef::with_version("37.0", "", "arm64-v8a").is_none());
+    }
+
+    #[test]
+    fn image_ref_json_omits_absent_minor_and_suffix() {
+        let old = serde_json::json!({"api": 35, "tag": "google_apis", "abi": "arm64-v8a"});
+        let r: ImageRef = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(r, ImageRef::new(35, "google_apis", "arm64-v8a"));
+        assert_eq!(serde_json::to_value(&r).unwrap(), old);
+        let r = ImageRef::parse_package("system-images;android-37.2-beta3;google_apis;arm64-v8a")
+            .unwrap();
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(
+            (v["api"].as_u64(), v["minor"].as_u64()),
+            (Some(37), Some(2))
+        );
+        assert_eq!(v["suffix"], "beta3");
+        assert_eq!(serde_json::from_value::<ImageRef>(v).unwrap(), r);
+    }
+
+    #[test]
+    fn image_ref_orders_by_version() {
+        let p = |v: &str| ImageRef::with_version(v, "google_apis", "arm64-v8a").unwrap();
+        let mut v = [p("37.1"), p("36"), p("37.0"), p("36.1"), p("35")];
+        v.sort();
+        let names: Vec<String> = v.iter().map(ImageRef::version).collect();
+        assert_eq!(names, ["35", "36", "36.1", "37.0", "37.1"]);
+    }
+
+    #[test]
+    fn base_release_maps_a_bare_level_to_dot_zero() {
+        let bare = ImageRef::new(37, "google_apis", "arm64-v8a");
+        assert_eq!(bare.base_release().unwrap().version(), "37.0");
+        let minor = ImageRef::with_version("37.1", "google_apis", "arm64-v8a").unwrap();
+        assert!(minor.base_release().is_none());
+        let beta = ImageRef::with_version("37-beta1", "google_apis", "arm64-v8a").unwrap();
+        assert!(beta.base_release().is_none());
+    }
+
     #[test]
     fn support_levels_follow_d23() {
         assert_eq!(Support::for_api(29), Support::Supported);
         assert_eq!(Support::for_api(36), Support::Supported);
+        assert_eq!(Support::for_api(37), Support::Supported);
+        assert_eq!(Support::for_api(38), Support::Unsupported);
         assert_eq!(Support::for_api(28), Support::BestEffort);
         assert_eq!(Support::for_api(27), Support::Unsupported);
+        let support = |p: &str| {
+            ImageRef::parse_package(&format!("system-images;android-{p};google_apis;arm64-v8a"))
+                .unwrap()
+                .support()
+        };
+        assert_eq!(support("36.1"), Support::Supported);
+        assert_eq!(support("37.0"), Support::Supported);
+        assert_eq!(support("37.2"), Support::Supported);
+        assert_eq!(support("28"), Support::BestEffort);
+        // Previews and SDK-extension builds aren't offered.
+        assert_eq!(support("37.2-beta3"), Support::Unsupported);
+        assert_eq!(support("36-ext19"), Support::Unsupported);
+    }
+
+    #[test]
+    fn ps16k_images_are_16k_and_keep_their_root_rules() {
+        let g = ImageRef::new(37, "google_apis_ps16k", "arm64-v8a");
+        let p = ImageRef::new(37, "google_apis_playstore_ps16k", "arm64-v8a");
+        assert!(g.is_16k() && p.is_16k());
+        assert!(!ImageRef::new(37, "google_apis", "arm64-v8a").is_16k());
+        assert!(g.allows_adb_root());
+        assert!(!p.allows_adb_root());
     }
 
     #[test]
@@ -482,16 +702,8 @@ mod tests {
 
     #[test]
     fn playstore_disallows_adb_root() {
-        let ps = ImageRef {
-            api: 35,
-            tag: "google_apis_playstore".into(),
-            abi: "arm64-v8a".into(),
-        };
-        let ga = ImageRef {
-            api: 35,
-            tag: "google_apis".into(),
-            abi: "arm64-v8a".into(),
-        };
+        let ps = ImageRef::new(35, "google_apis_playstore", "arm64-v8a");
+        let ga = ImageRef::new(35, "google_apis", "arm64-v8a");
         assert!(!ps.allows_adb_root());
         assert!(ga.allows_adb_root());
     }

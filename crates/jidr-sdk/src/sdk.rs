@@ -98,7 +98,7 @@ impl Sdk {
         };
         for api_dir in apis.flatten() {
             let name = api_dir.file_name().to_string_lossy().into_owned();
-            let Some(api) = name.strip_prefix("android-").and_then(|a| a.parse().ok()) else {
+            let Some(version) = name.strip_prefix("android-") else {
                 continue;
             };
             for tag in read_dirs(&api_dir.path()) {
@@ -106,12 +106,11 @@ impl Sdk {
                     if !is_complete_image(&abi) {
                         continue;
                     }
-                    if let (Some(t), Some(a)) = (file_name(&tag), file_name(&abi)) {
-                        out.push(ImageRef {
-                            api,
-                            tag: t,
-                            abi: a,
-                        });
+                    if let Some(image) = file_name(&tag)
+                        .zip(file_name(&abi))
+                        .and_then(|(t, a)| ImageRef::with_version(version, &t, &a))
+                    {
+                        out.push(image);
                     }
                 }
             }
@@ -213,11 +212,7 @@ mod tests {
     }
 
     fn img(api: u32, tag: &str) -> ImageRef {
-        ImageRef {
-            api,
-            tag: tag.into(),
-            abi: "arm64-v8a".into(),
-        }
+        ImageRef::new(api, tag, "arm64-v8a")
     }
 
     #[test]
@@ -229,6 +224,36 @@ mod tests {
         assert_eq!(sdk.installed_images(), vec![img(31, "google_apis")]);
         assert!(sdk.has_image(&img(31, "google_apis")));
         assert!(!sdk.has_image(&img(36, "google_apis")));
+    }
+
+    /// Regression (#123): folders such as `android-36.1` and `android-37.0`
+    /// were skipped because the API part didn't parse as a number.
+    #[test]
+    fn lists_images_with_minor_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let v = |v: &str, tag: &str| ImageRef::with_version(v, tag, "arm64-v8a").unwrap();
+        for image in [
+            img(36, "google_apis"),
+            v("36.1", "google_apis"),
+            v("37.0", "google_apis"),
+            v("37.1", "google_apis_ps16k"),
+        ] {
+            fake_image(dir.path(), &image, true);
+        }
+        std::fs::create_dir_all(dir.path().join("system-images/android-Baklava/google_apis"))
+            .unwrap();
+        let sdk = Sdk::read_only(dir.path());
+        assert_eq!(
+            sdk.installed_images(),
+            vec![
+                img(36, "google_apis"),
+                v("36.1", "google_apis"),
+                v("37.0", "google_apis"),
+                v("37.1", "google_apis_ps16k"),
+            ]
+        );
+        assert!(sdk.has_image(&v("37.0", "google_apis")));
+        assert!(!sdk.has_image(&img(37, "google_apis")));
     }
 
     #[test]

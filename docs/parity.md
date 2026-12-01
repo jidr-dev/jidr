@@ -7,7 +7,7 @@ Hand-edited. A row is ✅ only with evidence: a test name or a `file:line`. Repo
 
 Status: ✅ done with evidence · 🚧 partly done · ⬜ not started · ⏭️ post-MVP (linked issue) · ❌ won't do · 🔎 needs research (D11)
 
-Tests named `*_emulator` run on a real emulator: on Linux KVM in CI (API 30, 33, 35) and on Apple Silicon in `cargo xtask e2e-mac`. The others run offline against `TestDaemon` (fake backend and SDK) or fakes.
+Tests named `*_emulator` run on a real emulator: on Linux KVM in CI (API 30, 33, 35, 37.0) and on Apple Silicon in `cargo xtask e2e-mac`. The others run offline against `TestDaemon` (fake backend and SDK) or fakes.
 
 | Feature | Genymotion tier | Jidr status | Evidence |
 |---|---|---|---|

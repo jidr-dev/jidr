@@ -11,7 +11,9 @@ use jidr_core::provider::{
     CallCtx, CommandProvider, CommandSpec, DaemonContext, DeviceParams, NoParams, parse_params,
 };
 use jidr_core::{Device, ImageRef, JidrError, JidrResult, LaunchPrefs, RootMode, RootState};
-use jidr_sdk::{AvdSpec, CatalogFilter, ConsentStore, Fetcher, Repository, profiles, repo};
+use jidr_sdk::{
+    AvdSpec, CatalogFilter, ConsentStore, Fetcher, Repository, Sdk, SdkSet, profiles, repo,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -36,8 +38,9 @@ impl CoreProvider {
 pub struct CreateParams {
     /// Unique device name.
     pub name: String,
-    /// System image: `35`, `35:google_apis`, `35:google_apis:arm64-v8a` or
-    /// `system-images;android-35;google_apis;arm64-v8a`.
+    /// System image: `35`, `35:google_apis`, `37.0:google_apis:arm64-v8a` or
+    /// `system-images;android-35;google_apis;arm64-v8a`. A bare API level
+    /// such as `37` also finds `android-37.0`.
     pub image: String,
     /// Hardware profile id (`profile.list`); default `phone-6.1-fhd`.
     #[serde(default)]
@@ -229,7 +232,8 @@ pub struct ImageListParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ImageParams {
-    /// `35`, `35:google_apis` or a full `system-images;…` package.
+    /// `35`, `35:google_apis`, `36.1:google_apis` or a full `system-images;…`
+    /// package. A bare API level such as `37` also finds `android-37.0`.
     pub image: String,
 }
 
@@ -325,28 +329,72 @@ pub fn parse_image(sel: &str) -> JidrResult<ImageRef> {
             .ok_or_else(|| JidrError::usage(format!("invalid image package {sel:?}")));
     }
     let mut parts = sel.split(':');
-    let api = parts
-        .next()
-        .and_then(|a| a.trim().trim_start_matches("android-").parse().ok())
-        .ok_or_else(|| {
-            JidrError::usage(format!(
-                "invalid image {sel:?}: expected e.g. 35:google_apis"
-            ))
-        })?;
+    let version = parts.next().unwrap_or_default().trim();
+    let version = version.strip_prefix("android-").unwrap_or(version);
     let tag = parts
         .next()
         .filter(|t| !t.is_empty())
-        .unwrap_or("google_apis")
-        .to_string();
+        .unwrap_or("google_apis");
     let abi = parts
         .next()
         .filter(|a| !a.is_empty())
-        .unwrap_or(jidr_sdk::host::host_abi())
-        .to_string();
+        .unwrap_or(jidr_sdk::host::host_abi());
     if parts.next().is_some() {
         return Err(JidrError::usage(format!("invalid image {sel:?}")));
     }
-    Ok(ImageRef { api, tag, abi })
+    ImageRef::with_version(version, tag, abi).ok_or_else(|| {
+        JidrError::usage(format!(
+            "invalid image {sel:?}: expected e.g. 35:google_apis or 37.0:google_apis"
+        ))
+    })
+}
+
+/// The installed image a selector names, and the SDK holding it. A bare API
+/// level also matches its `.0` package (`37` → `android-37.0`, #123).
+fn find_installed(sdks: &SdkSet, image: &ImageRef) -> Option<(ImageRef, Sdk)> {
+    std::iter::once(image.clone())
+        .chain(image.base_release())
+        .find_map(|i| sdks.find_image(&i).cloned().map(|sdk| (i, sdk)))
+}
+
+/// The packages to add so `image` can boot: a newer emulator when the one in
+/// use is older than the image's minimum (Android 17 needs 37.2, #123),
+/// installed in the private SDK, with platform tools when it has none, so the
+/// private SDK becomes the one in use. Empty when the emulator is new enough,
+/// or missing (then `image.install` installs both anyway).
+fn emulator_update(repo: &Repository, sdks: &SdkSet, image: &ImageRef) -> Vec<String> {
+    let Ok(tools) = sdks.tools() else {
+        return Vec::new();
+    };
+    let Some(min) = repo
+        .latest(&image.package(), 0)
+        .and_then(|p| p.min_emulator.as_ref())
+    else {
+        return Vec::new();
+    };
+    let current = tools
+        .emulator_version()
+        .and_then(|v| repo::Revision::parse(&v));
+    if current.is_some_and(|c| &c >= min) {
+        return Vec::new();
+    }
+    let mut packages = vec!["emulator".to_string()];
+    if !sdks.private.has_adb() {
+        packages.push("platform-tools".to_string());
+    }
+    packages
+}
+
+/// The package a selector names in `repo`: itself if listed, else its `.0`
+/// package (`37` → `android-37.0`, #123).
+fn remote_image(repo: &Repository, image: ImageRef) -> ImageRef {
+    if repo.latest(&image.package(), 0).is_some() {
+        return image;
+    }
+    image
+        .base_release()
+        .filter(|b| repo.latest(&b.package(), 0).is_some())
+        .unwrap_or(image)
 }
 
 /// `logcat -d` arguments. logcat applies `-t N` to the raw buffer *before*
@@ -492,8 +540,7 @@ impl CoreProvider {
             )));
         }
         let image = parse_image(&p.image)?;
-        let sdks = self.state.sdks();
-        let sdk = sdks.find_image(&image).cloned().ok_or_else(|| {
+        let (image, sdk) = find_installed(&self.state.sdks(), &image).ok_or_else(|| {
             JidrError::sdk(format!(
                 "{} is not installed; run `jidr image install {}`",
                 image.package(),
@@ -768,13 +815,20 @@ impl CoreProvider {
     async fn image_install(&self, ctx: &CallCtx, p: ImageParams) -> JidrResult<Value> {
         let image = parse_image(&p.image)?;
         let repo = self.repository().await?;
+        let sdks = self.state.sdks();
         let mut packages = Vec::new();
-        if self.state.sdks().tools().is_err() {
+        if sdks.tools().is_err() {
             packages.extend(["emulator".to_string(), "platform-tools".to_string()]);
         }
-        if self.state.sdks().find_image(&image).is_none() {
-            packages.push(image.package());
-        }
+        let image = match find_installed(&sdks, &image) {
+            Some((installed, _)) => installed,
+            None => {
+                let image = remote_image(&repo, image);
+                packages.extend(emulator_update(&repo, &sdks, &image));
+                packages.push(image.package());
+                image
+            }
+        };
         if packages.is_empty() {
             return Ok(
                 json!({ "installed": [], "message": format!("{} is already installed", image.package()) }),
@@ -1152,11 +1206,7 @@ mod tests {
         let host = jidr_sdk::host::host_abi();
         assert_eq!(
             parse_image("35").unwrap(),
-            ImageRef {
-                api: 35,
-                tag: "google_apis".into(),
-                abi: host.into()
-            }
+            ImageRef::new(35, "google_apis", host)
         );
         assert_eq!(parse_image("33:default").unwrap().tag, "default");
         assert_eq!(parse_image("34:google_apis:x86_64").unwrap().abi, "x86_64");
@@ -1166,9 +1216,104 @@ mod tests {
                 .tag,
             "google_apis_playstore"
         );
-        for bad in ["", "x", "35:a:b:c", "system-images;nope"] {
+        for bad in [
+            "",
+            "x",
+            "35:a:b:c",
+            "system-images;nope",
+            "37.",
+            "37-",
+            "Baklava",
+        ] {
             assert!(parse_image(bad).is_err(), "{bad}");
         }
+    }
+
+    /// #123: selectors with a minor version or a preview suffix.
+    #[test]
+    fn image_selectors_with_minor_versions() {
+        let host = jidr_sdk::host::host_abi();
+        let p = |sel: &str| parse_image(sel).unwrap().package();
+        assert_eq!(
+            p("37.0"),
+            format!("system-images;android-37.0;google_apis;{host}")
+        );
+        assert_eq!(
+            p("android-36.1:google_apis_playstore"),
+            format!("system-images;android-36.1;google_apis_playstore;{host}")
+        );
+        assert_eq!(
+            p("37.1:google_apis_ps16k:arm64-v8a"),
+            "system-images;android-37.1;google_apis_ps16k;arm64-v8a"
+        );
+        assert_eq!(
+            p("system-images;android-37.2-beta3;google_apis_ps16k;arm64-v8a"),
+            "system-images;android-37.2-beta3;google_apis_ps16k;arm64-v8a"
+        );
+    }
+
+    /// #123: `37` installs `android-37.0`, as there's no `android-37`;
+    /// `36` stays `android-36`, which exists next to `android-36.1`.
+    #[test]
+    fn a_bare_level_installs_its_dot_zero_package() {
+        let pkg = |p: &str| {
+            format!(
+                r#"<remotePackage path="system-images;android-{p};google_apis;arm64-v8a"><revision><major>1</major></revision><archives/></remotePackage>"#
+            )
+        };
+        let xml = format!("<r>{}{}{}</r>", pkg("36"), pkg("36.1"), pkg("37.0"));
+        let repo = Repository::parse(&xml, "file:///x.xml").unwrap();
+        let image = |v: &str| ImageRef::with_version(v, "google_apis", "arm64-v8a").unwrap();
+        assert_eq!(remote_image(&repo, image("37")), image("37.0"));
+        assert_eq!(remote_image(&repo, image("36")), image("36"));
+        assert_eq!(remote_image(&repo, image("36.1")), image("36.1"));
+        // Not listed at all: unchanged, so the error names what was asked.
+        assert_eq!(remote_image(&repo, image("38")), image("38"));
+    }
+
+    /// #123: Android 17 images need emulator 37.2 or later; an older one
+    /// in use (Android Studio's, read-only) gets a newer emulator, and
+    /// platform tools, in the private SDK.
+    #[test]
+    fn an_image_that_needs_a_newer_emulator_installs_one() {
+        let xml = r#"<r>
+          <remotePackage path="system-images;android-37.0;google_apis;arm64-v8a"><revision><major>2</major></revision>
+            <dependencies><dependency path="emulator"><min-revision><major>37</major><minor>2</minor></min-revision></dependency></dependencies><archives/></remotePackage>
+          <remotePackage path="system-images;android-35;google_apis;arm64-v8a"><revision><major>1</major></revision><archives/></remotePackage>
+        </r>"#;
+        let repo = Repository::parse(xml, "file:///x.xml").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let tools = |root: &std::path::Path, version: &str| {
+            for f in ["emulator/emulator", "platform-tools/adb"] {
+                std::fs::create_dir_all(root.join(f).parent().unwrap()).unwrap();
+                std::fs::write(root.join(f), b"x").unwrap();
+            }
+            std::fs::write(
+                root.join("emulator/source.properties"),
+                format!("Pkg.Revision={version}\n"),
+            )
+            .unwrap();
+        };
+        let studio = dir.path().join("studio");
+        tools(&studio, "35.6.11");
+        let paths = jidr_core::JidrPaths::under(dir.path().join("j"));
+        let sdks = SdkSet {
+            private: Sdk::private(&paths),
+            studio: Some(Sdk::read_only(&studio)),
+        };
+        let image = |v: &str| ImageRef::with_version(v, "google_apis", "arm64-v8a").unwrap();
+        assert_eq!(
+            emulator_update(&repo, &sdks, &image("37.0")),
+            ["emulator", "platform-tools"]
+        );
+        assert!(emulator_update(&repo, &sdks, &image("35")).is_empty());
+        // A private SDK with platform tools and an older emulator: only the
+        // emulator.
+        tools(&paths.sdk(), "36.1.2");
+        assert_eq!(emulator_update(&repo, &sdks, &image("37.0")), ["emulator"]);
+        // New enough.
+        tools(&paths.sdk(), "37.2.1");
+        assert!(emulator_update(&repo, &sdks, &image("37.0")).is_empty());
     }
 
     /// Regression: `logcat -d -t 500 Tag:I *:S` applies the 500 to the raw
