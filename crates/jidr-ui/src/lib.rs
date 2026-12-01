@@ -22,6 +22,7 @@ pub mod fixtures;
 pub mod goldens;
 pub mod i18n;
 pub mod launcher;
+pub mod licenses;
 pub mod model;
 pub mod offscreen;
 pub mod palette;

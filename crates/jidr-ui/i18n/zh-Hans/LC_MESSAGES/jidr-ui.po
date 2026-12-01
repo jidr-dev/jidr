@@ -1621,6 +1621,26 @@ msgid "Hibernate {n} device and start"
 msgid_plural "Hibernate {n} devices and start"
 msgstr[0] "休眠 {n} 台设备并启动"
 
+#: ui/forms.slint ui/wizard.slint
+msgid "Accept Google's SDK license"
+msgstr "接受 Google 的 SDK 许可"
+
+#: ui/forms.slint ui/wizard.slint
+msgid "Jidr downloads Google's Android Emulator and a system image to your Mac. Google's license applies to those files. Jidr shows it in full, unchanged."
+msgstr "Jidr 会将 Google 的 Android 模拟器和一个系统映像下载到你的 Mac。这些文件受 Google 的许可约束。Jidr 会完整、原样地显示该许可。"
+
+#: ui/forms.slint ui/wizard.slint
+msgid "You reached the end. Accept to continue, or decline to leave the SDK uninstalled."
+msgstr "你已阅读到末尾。接受以继续，或拒绝以不安装 SDK。"
+
+#: ui/forms.slint ui/wizard.slint
+msgid "Scroll to the end to accept. Declining leaves the SDK uninstalled."
+msgstr "滚动到末尾才能接受。拒绝则不会安装 SDK。"
+
+#: ui/forms.slint ui/wizard.slint
+msgid "I accept"
+msgstr "我接受"
+
 #: ui/launcher.slint ui/snapshots.slint
 msgid "Restore"
 msgstr "恢复"
@@ -2634,10 +2654,6 @@ msgid "No Android SDK on this Mac"
 msgstr "这台 Mac 上没有 Android SDK"
 
 #: ui/wizard.slint
-msgid "Accept Google's SDK license"
-msgstr "接受 Google 的 SDK 许可"
-
-#: ui/wizard.slint
 msgid "Downloaded"
 msgstr "已下载"
 
@@ -2654,24 +2670,12 @@ msgid "Jidr looked in the usual places. It can install what it needs in its own 
 msgstr "Jidr 已在常用位置查找过。它可以将所需内容安装到自己的文件夹中，不会影响你的其他工具。"
 
 #: ui/wizard.slint
-msgid "Jidr downloads Google's Android Emulator and a system image to your Mac. Google's license applies to those files. Jidr shows it in full, unchanged."
-msgstr "Jidr 会将 Google 的 Android 模拟器和一个系统映像下载到你的 Mac。这些文件受 Google 的许可约束。Jidr 会完整、原样地显示该许可。"
-
-#: ui/wizard.slint
 msgid "Jidr will download, after you accept Google's license"
 msgstr "在你接受 Google 的许可后，Jidr 将下载"
 
 #: ui/wizard.slint
 msgid "Into {}"
 msgstr "存放到 {}"
-
-#: ui/wizard.slint
-msgid "You reached the end. Accept to continue, or decline to leave the SDK uninstalled."
-msgstr "你已阅读到末尾。接受以继续，或拒绝以不安装 SDK。"
-
-#: ui/wizard.slint
-msgid "Scroll to the end to accept. Declining leaves the SDK uninstalled."
-msgstr "滚动到末尾才能接受。拒绝则不会安装 SDK。"
 
 #: ui/wizard.slint
 msgid "Use an existing SDK…"
@@ -2700,7 +2704,3 @@ msgstr "继续"
 #: ui/wizard.slint
 msgid "Download: {}"
 msgstr "下载：{}"
-
-#: ui/wizard.slint
-msgid "I accept"
-msgstr "我接受"

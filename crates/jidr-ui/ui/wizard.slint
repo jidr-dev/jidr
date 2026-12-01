@@ -4,7 +4,7 @@
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { T, Role, Tone, Tones, Icon, Button, ButtonKind, Pill, Bar, TextField, Checkbox, TrafficLights, Hint, FieldLabel } from "components/base.slint";
-import { Select, Field } from "forms.slint";
+import { Select, Field, LicenseView } from "forms.slint";
 import { RootModeSelector } from "../src/root/root.slint";
 import { JobVm, JobTone, DetectRow, PlanRow, DeviceForm, OptionVm, RootChoice } from "types.slint";
 
@@ -332,59 +332,14 @@ export component SetupWindow inherits Window {
     }
 
     // 2 · license (scroll to the end to accept).
-    if root.step == 2: Rectangle {
+    if root.step == 2: LicenseView {
         x: bx;
         y: by + 80px;
         width: bw;
         height: 250px;
-        border-radius: Theme.radius-md;
-        border-width: 1px;
-        border-color: Theme.border-default;
-        background: Theme.surface-sunken;
-        clip: true;
-        flick := Flickable {
-            x: 14px;
-            y: 12px;
-            width: parent.width - 28px;
-            height: parent.height - 24px;
-            content-height: body.height + 30px;
-            property <bool> at-end: self.content-y <= self.height - self.content-height + 4px;
-            changed at-end => {
-                if (self.at-end) {
-                    root.license-read = true;
-                }
-            }
-            T {
-                x: 0px;
-                y: 0px;
-                width: parent.width;
-                height: 18px;
-                text: root.license-title;
-                font-weight: 600;
-                font-size: 12px;
-            }
-            body := T {
-                x: 0px;
-                y: 26px;
-                width: parent.width;
-                height: self.preferred-height;
-                text: root.license-text;
-                font-size: 12px;
-                color: Theme.text-secondary;
-                wrap: word-wrap;
-                overflow: clip;
-                vertical-alignment: top;
-                ltr: true;
-            }
-        }
-        Rectangle {
-            x: Theme.rtl ? 3px : parent.width - 7px;
-            y: 6px + (parent.height - 56px) * clamp(-flick.content-y / max(1px, flick.content-height - flick.height), 0, 1);
-            width: 4px;
-            height: 44px;
-            border-radius: 2px;
-            background: Theme.border-strong;
-        }
+        license-title: root.license-title;
+        license-text: root.license-text;
+        read <=> root.license-read;
     }
     if root.step == 2: T {
         x: bx;

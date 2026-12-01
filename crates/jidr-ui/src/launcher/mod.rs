@@ -2,6 +2,7 @@
 //! base, the RAM-budget refusal), the create/edit sheet, the command
 //! palette and the confirmation dialog.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -14,6 +15,7 @@ use crate::app::{Ctx, report, toast};
 use crate::bridge::Bridge;
 use crate::device_form;
 use crate::i18n::tr;
+use crate::licenses::{self, PendingLicense};
 use crate::model::Exhausted;
 use crate::{AppWindow, DeviceForm, PaletteItem, RootChoice};
 
@@ -250,6 +252,29 @@ pub fn wire(ctx: &Rc<Ctx>) {
 
     let c = ctx.clone();
     app.on_submit_form(move |form| submit(&c, form));
+
+    let c = ctx.clone();
+    app.on_license_accept(move || {
+        let Some(PendingInstall {
+            licenses: lics,
+            image,
+            then,
+        }) = PENDING_INSTALL.with(|p| p.borrow_mut().take())
+        else {
+            return;
+        };
+        let bridge = c.bridge.clone();
+        let w = c.app.as_weak();
+        let b = bridge.clone();
+        licenses::accept_all(bridge, lics, move |r| match r {
+            Ok(()) => run_install(b, w, image, then),
+            Err(e) => toast(&w, e.message),
+        });
+    });
+    // Declined: nothing downloads.
+    app.on_license_cancel(|| {
+        PENDING_INSTALL.with(|p| p.borrow_mut().take());
+    });
 
     let c = ctx.clone();
     app.on_open_palette(move || open_palette(&c, ""));
@@ -638,20 +663,93 @@ fn submit(c: &Rc<Ctx>, form: DeviceForm) {
     };
     match image {
         Some(img) if img.installed_in.is_none() => {
-            let b = bridge.clone();
-            let w2 = w.clone();
-            bridge.run(
-                "image.install",
-                json!({ "image": img.image.package() }),
-                |_| {},
-                move |r| match r {
-                    Ok(_) => create(b, w2),
-                    Err(e) => toast(&w2, e.message),
-                },
-            );
+            install_image(bridge, w, img.image.package(), Box::new(create));
         }
         _ => create(bridge, w),
     }
+}
+
+/// What runs once a downloaded image is installed.
+type Then = Box<dyn FnOnce(Arc<Bridge>, Weak<AppWindow>) + Send>;
+
+/// An image download waiting for Google's license (#120).
+struct PendingInstall {
+    licenses: Vec<PendingLicense>,
+    image: String,
+    then: Then,
+}
+
+thread_local! {
+    /// The download the license dialog is open for.
+    static PENDING_INSTALL: RefCell<Option<PendingInstall>> = const { RefCell::new(None) };
+}
+
+/// Downloads `image`, first asking for every license the install will check
+/// (the image's, and the tools' when no SDK has them), then runs `then`.
+fn install_image(bridge: Arc<Bridge>, w: Weak<AppWindow>, image: String, then: Then) {
+    let b = bridge.clone();
+    bridge.call("sdk.status", json!({}), move |status| {
+        // Unknown: ask for the tools' license too. Extra consent is never implied.
+        let needs_tools = status.map(|s| licenses::needs_tools(&s)).unwrap_or(true);
+        let pkgs = licenses::install_packages(needs_tools, Some(&image));
+        let b2 = b.clone();
+        b.call(
+            "sdk.licenses",
+            json!({ "packages": pkgs }),
+            move |r| match r.and_then(licenses::parse) {
+                Ok(lics) if lics.is_empty() => run_install(b2, w, image, then),
+                Ok(lics) => ask_license(
+                    w,
+                    PendingInstall {
+                        licenses: lics,
+                        image,
+                        then,
+                    },
+                ),
+                Err(e) => toast(&w, e.message),
+            },
+        );
+    });
+}
+
+/// Opens the license dialog for `pending` (hops to the UI thread).
+fn ask_license(w: Weak<AppWindow>, pending: PendingInstall) {
+    let _ = slint::invoke_from_event_loop(move || {
+        let Some(app) = w.upgrade() else { return };
+        app.set_license_title(licenses::title(&pending.licenses).into());
+        app.set_license_text(licenses::text(&pending.licenses).into());
+        app.set_license_read(false);
+        app.set_license_open(true);
+        PENDING_INSTALL.with(|p| *p.borrow_mut() = Some(pending));
+    });
+}
+
+fn run_install(bridge: Arc<Bridge>, w: Weak<AppWindow>, image: String, then: Then) {
+    let b = bridge.clone();
+    bridge.run(
+        "image.install",
+        json!({ "image": &image }),
+        |_| {},
+        move |r| match r {
+            Ok(_) => then(b, w),
+            Err(e) => {
+                // A license the check above didn't know of: ask, don't dead-end.
+                let lics = licenses::from_error(&e);
+                if lics.is_empty() {
+                    toast(&w, e.message);
+                } else {
+                    ask_license(
+                        w,
+                        PendingInstall {
+                            licenses: lics,
+                            image,
+                            then,
+                        },
+                    );
+                }
+            }
+        },
+    );
 }
 
 fn palette_items(c: &Rc<Ctx>) -> Vec<PaletteItem> {

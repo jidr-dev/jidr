@@ -1627,6 +1627,26 @@ msgid_plural "Hibernate {n} devices and start"
 msgstr[0] ""
 msgstr[1] ""
 
+#: ui/forms.slint ui/wizard.slint
+msgid "Accept Google's SDK license"
+msgstr ""
+
+#: ui/forms.slint ui/wizard.slint
+msgid "Jidr downloads Google's Android Emulator and a system image to your Mac. Google's license applies to those files. Jidr shows it in full, unchanged."
+msgstr ""
+
+#: ui/forms.slint ui/wizard.slint
+msgid "You reached the end. Accept to continue, or decline to leave the SDK uninstalled."
+msgstr ""
+
+#: ui/forms.slint ui/wizard.slint
+msgid "Scroll to the end to accept. Declining leaves the SDK uninstalled."
+msgstr ""
+
+#: ui/forms.slint ui/wizard.slint
+msgid "I accept"
+msgstr ""
+
 #: ui/launcher.slint ui/snapshots.slint
 msgid "Restore"
 msgstr ""
@@ -2634,10 +2654,6 @@ msgid "No Android SDK on this Mac"
 msgstr ""
 
 #: ui/wizard.slint
-msgid "Accept Google's SDK license"
-msgstr ""
-
-#: ui/wizard.slint
 msgid "Downloaded"
 msgstr ""
 
@@ -2654,23 +2670,11 @@ msgid "Jidr looked in the usual places. It can install what it needs in its own 
 msgstr ""
 
 #: ui/wizard.slint
-msgid "Jidr downloads Google's Android Emulator and a system image to your Mac. Google's license applies to those files. Jidr shows it in full, unchanged."
-msgstr ""
-
-#: ui/wizard.slint
 msgid "Jidr will download, after you accept Google's license"
 msgstr ""
 
 #: ui/wizard.slint
 msgid "Into {}"
-msgstr ""
-
-#: ui/wizard.slint
-msgid "You reached the end. Accept to continue, or decline to leave the SDK uninstalled."
-msgstr ""
-
-#: ui/wizard.slint
-msgid "Scroll to the end to accept. Declining leaves the SDK uninstalled."
 msgstr ""
 
 #: ui/wizard.slint
@@ -2699,8 +2703,4 @@ msgstr ""
 
 #: ui/wizard.slint
 msgid "Download: {}"
-msgstr ""
-
-#: ui/wizard.slint
-msgid "I accept"
 msgstr ""
