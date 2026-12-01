@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.8.3](https://github.com/jidr-dev/jidr/compare/v0.8.2...v0.8.3) (2026-12-01)
+
+
+### Bug Fixes
+
+* **ui:** ask for the license before the New Device sheet downloads an image ([#120](https://github.com/jidr-dev/jidr/issues/120)) ([8a1054f](https://github.com/jidr-dev/jidr/commit/8a1054f557c092b309c85d851e48e243744000c1))
+* **ui:** ask for the license before the New Device sheet downloads an image ([#120](https://github.com/jidr-dev/jidr/issues/120)) ([ba5d1cb](https://github.com/jidr-dev/jidr/commit/ba5d1cbdb5dff9621893031aa54c159526e54bfe))
+
 ## [0.8.2](https://github.com/jidr-dev/jidr/compare/v0.8.1...v0.8.2) (2026-11-30)
 
 
