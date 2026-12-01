@@ -1641,6 +1641,26 @@ msgid_plural "Hibernate {n} devices and start"
 msgstr[0] "Hibernar {n} dispositivo e iniciar"
 msgstr[1] "Hibernar {n} dispositivos e iniciar"
 
+#: ui/forms.slint ui/wizard.slint
+msgid "Accept Google's SDK license"
+msgstr "Aceptar la licencia del SDK de Google"
+
+#: ui/forms.slint ui/wizard.slint
+msgid "Jidr downloads Google's Android Emulator and a system image to your Mac. Google's license applies to those files. Jidr shows it in full, unchanged."
+msgstr "Jidr descarga en tu Mac el Android Emulator de Google y una imagen del sistema. La licencia de Google se aplica a esos archivos. Jidr la muestra completa y sin cambios."
+
+#: ui/forms.slint ui/wizard.slint
+msgid "You reached the end. Accept to continue, or decline to leave the SDK uninstalled."
+msgstr "Has llegado al final. Acepta para continuar o rechaza para dejar el SDK sin instalar."
+
+#: ui/forms.slint ui/wizard.slint
+msgid "Scroll to the end to accept. Declining leaves the SDK uninstalled."
+msgstr "Desplázate hasta el final para aceptar. Si rechazas, el SDK no se instalará."
+
+#: ui/forms.slint ui/wizard.slint
+msgid "I accept"
+msgstr "Acepto"
+
 #: ui/launcher.slint ui/snapshots.slint
 msgid "Restore"
 msgstr "Restaurar"
@@ -2651,10 +2671,6 @@ msgid "No Android SDK on this Mac"
 msgstr "No hay ningún SDK de Android en este Mac"
 
 #: ui/wizard.slint
-msgid "Accept Google's SDK license"
-msgstr "Aceptar la licencia del SDK de Google"
-
-#: ui/wizard.slint
 msgid "Downloaded"
 msgstr "Descargado"
 
@@ -2671,24 +2687,12 @@ msgid "Jidr looked in the usual places. It can install what it needs in its own 
 msgstr "Jidr buscó en los lugares habituales. Puede instalar lo que necesita en su propia carpeta sin tocar tus otras herramientas."
 
 #: ui/wizard.slint
-msgid "Jidr downloads Google's Android Emulator and a system image to your Mac. Google's license applies to those files. Jidr shows it in full, unchanged."
-msgstr "Jidr descarga en tu Mac el Android Emulator de Google y una imagen del sistema. La licencia de Google se aplica a esos archivos. Jidr la muestra completa y sin cambios."
-
-#: ui/wizard.slint
 msgid "Jidr will download, after you accept Google's license"
 msgstr "Jidr descargará, cuando aceptes la licencia de Google"
 
 #: ui/wizard.slint
 msgid "Into {}"
 msgstr "En {}"
-
-#: ui/wizard.slint
-msgid "You reached the end. Accept to continue, or decline to leave the SDK uninstalled."
-msgstr "Has llegado al final. Acepta para continuar o rechaza para dejar el SDK sin instalar."
-
-#: ui/wizard.slint
-msgid "Scroll to the end to accept. Declining leaves the SDK uninstalled."
-msgstr "Desplázate hasta el final para aceptar. Si rechazas, el SDK no se instalará."
 
 #: ui/wizard.slint
 msgid "Use an existing SDK…"
@@ -2717,7 +2721,3 @@ msgstr "Continuar"
 #: ui/wizard.slint
 msgid "Download: {}"
 msgstr "Descarga: {}"
-
-#: ui/wizard.slint
-msgid "I accept"
-msgstr "Acepto"

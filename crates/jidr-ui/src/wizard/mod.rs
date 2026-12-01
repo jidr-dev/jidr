@@ -4,24 +4,14 @@
 use std::rc::Rc;
 
 use jidr_core::{HardwareProfile, Support, SystemImage};
-use serde::Deserialize;
 use serde_json::{Value, json};
 use slint::{ComponentHandle, ModelRc, VecModel};
 
 use crate::app::Ctx;
 use crate::i18n::{tr, trn};
+use crate::licenses::{self, PendingLicense};
 use crate::model;
 use crate::{DetectRow, JobTone, JobVm, PlanRow, RootChoice, SetupWindow, Theme};
-
-/// One license still to accept (`sdk.licenses`).
-#[derive(Debug, Clone, Deserialize)]
-pub struct PendingLicense {
-    pub id: String,
-    pub sha256: String,
-    pub text: String,
-    #[serde(default)]
-    pub packages: Vec<String>,
-}
 
 /// Where Jidr looked for an SDK, from `sdk.status` and the environment.
 pub fn detect_rows(
@@ -295,18 +285,12 @@ struct SetupState {
 /// Every package the setup install will fetch, the same list `image.install`
 /// builds, so the licenses asked for are all the licenses it needs (#120).
 fn packages(st: &SetupState) -> Vec<String> {
-    const TOOLS: [&str; 2] = ["emulator", "platform-tools"];
-    let mut p: Vec<String> = Vec::new();
-    if st.needs_tools {
-        p.extend(TOOLS.map(String::from));
-    }
-    if let Some(i) = st.image.as_ref().filter(|i| i.installed_in.is_none()) {
-        p.push(i.image.package());
-    }
-    if p.is_empty() {
-        p.extend(TOOLS.map(String::from));
-    }
-    p
+    let image = st
+        .image
+        .as_ref()
+        .filter(|i| i.installed_in.is_none())
+        .map(|i| i.image.package());
+    licenses::install_packages(st.needs_tools, image.as_deref())
 }
 
 fn load_licenses(ctx: &Rc<Ctx>, win: &SetupWindow, st: &St) {
@@ -317,10 +301,7 @@ fn load_licenses(ctx: &Rc<Ctx>, win: &SetupWindow, st: &St) {
         .call("sdk.licenses", json!({ "packages": pkgs }), move |r| {
             let _ = slint::invoke_from_event_loop(move || {
                 let Some(win) = weak.upgrade() else { return };
-                match r.and_then(|v| {
-                    serde_json::from_value::<Vec<PendingLicense>>(v)
-                        .map_err(|e| jidr_core::JidrError::unexpected(e.to_string()))
-                }) {
+                match r.and_then(licenses::parse) {
                     Ok(lics) if lics.is_empty() => {
                         lock(&st).licenses.clear();
                         win.set_license_read(true);
@@ -335,36 +316,14 @@ fn load_licenses(ctx: &Rc<Ctx>, win: &SetupWindow, st: &St) {
 
 /// Shows `lics` on the license step; the user must read them to the end again.
 fn show_licenses(win: &SetupWindow, st: &St, lics: Vec<PendingLicense>) {
-    let Some(first) = lics.first() else { return };
-    win.set_license_title(license_title(&first.id).into());
-    win.set_license_text(
-        lics.iter()
-            .map(|l| l.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n\n")
-            .into(),
-    );
+    if lics.is_empty() {
+        return;
+    }
+    win.set_license_title(licenses::title(&lics).into());
+    win.set_license_text(licenses::text(&lics).into());
     win.set_license_read(false);
     lock(st).licenses = lics;
     win.set_step(2);
-}
-
-/// Licenses the daemon still wants, from an install's "accept these licenses
-/// first" error (`pending_licenses` in its data).
-fn pending_from_error(e: &jidr_core::JidrError) -> Vec<PendingLicense> {
-    e.data
-        .as_ref()
-        .and_then(|d| d.get("pending_licenses"))
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or_default()
-}
-
-pub fn license_title(id: &str) -> String {
-    match id {
-        "android-sdk-license" => "Android Software Development Kit License Agreement".into(),
-        "android-sdk-preview-license" => "Android SDK Preview License Agreement".into(),
-        other => other.replace('-', " "),
-    }
 }
 
 fn accept_and_download(ctx: &Rc<Ctx>, win: &SetupWindow, st: &St) {
@@ -397,26 +356,15 @@ fn accept_and_download(ctx: &Rc<Ctx>, win: &SetupWindow, st: &St) {
     let st2 = st.clone();
     // Consent first (per license hash), then the install job.
     let b = bridge.clone();
-    ctx.bridge.handle().spawn(async move {
-        for l in &lics {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            b.call(
-                "sdk.accept_license",
-                json!({ "id": l.id, "sha256": l.sha256 }),
-                move |r| {
-                    let _ = tx.send(r);
-                },
-            );
-            if let Ok(Err(e)) = rx.await {
-                let msg = e.message;
-                let weak = weak.clone();
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(win) = weak.upgrade() {
-                        win.set_error(msg.into());
-                    }
-                });
-                return;
-            }
+    licenses::accept_all(bridge, lics, move |accepted| {
+        if let Err(e) = accepted {
+            let msg = e.message;
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(win) = weak.upgrade() {
+                    win.set_error(msg.into());
+                }
+            });
+            return;
         }
         let method = if image.as_ref().is_some_and(|i| i.installed_in.is_none()) {
             "image.install"
@@ -457,7 +405,7 @@ fn accept_and_download(ctx: &Rc<Ctx>, win: &SetupWindow, st: &St) {
                         }
                         Err(e) => {
                             // A license we didn't ask for: show it, don't loop on the error.
-                            let pending = pending_from_error(&e);
+                            let pending = licenses::from_error(&e);
                             if !pending.is_empty() {
                                 win.set_error("".into());
                                 show_licenses(&win, &st2, pending);
@@ -663,19 +611,6 @@ mod tests {
             ..SetupState::default()
         };
         assert_eq!(packages(&st), ["emulator", "platform-tools"]);
-    }
-
-    #[test]
-    fn install_error_hands_back_the_pending_licenses() {
-        let e = jidr_core::JidrError::sdk("accept these licenses first: b").with_data(json!({
-            "pending_licenses": [
-                { "id": "b", "sha256": "h", "text": "t", "packages": ["emulator"] }
-            ]
-        }));
-        let pending = pending_from_error(&e);
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].id, "b");
-        assert!(pending_from_error(&jidr_core::JidrError::sdk("disk full")).is_empty());
     }
 
     #[test]

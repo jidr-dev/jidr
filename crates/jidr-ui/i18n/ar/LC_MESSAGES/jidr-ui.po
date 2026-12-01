@@ -1706,6 +1706,26 @@ msgstr[3] "إسبات ⁨{n}⁩ أجهزة ثم التشغيل"
 msgstr[4] "إسبات ⁨{n}⁩ جهازًا ثم التشغيل"
 msgstr[5] "إسبات ⁨{n}⁩ جهاز ثم التشغيل"
 
+#: ui/forms.slint ui/wizard.slint
+msgid "Accept Google's SDK license"
+msgstr "قبول رخصة SDK من Google"
+
+#: ui/forms.slint ui/wizard.slint
+msgid "Jidr downloads Google's Android Emulator and a system image to your Mac. Google's license applies to those files. Jidr shows it in full, unchanged."
+msgstr "ينزّل جذر محاكي Android من Google وصورة نظام إلى جهاز ماك. تسري رخصة Google على هذه الملفات، ويعرضها جذر كاملةً دون تعديل."
+
+#: ui/forms.slint ui/wizard.slint
+msgid "You reached the end. Accept to continue, or decline to leave the SDK uninstalled."
+msgstr "وصلت إلى النهاية. اقبل للمتابعة، أو ارفض لترك SDK دون تثبيت."
+
+#: ui/forms.slint ui/wizard.slint
+msgid "Scroll to the end to accept. Declining leaves the SDK uninstalled."
+msgstr "مرّر إلى النهاية لتتمكن من القبول. الرفض يترك SDK دون تثبيت."
+
+#: ui/forms.slint ui/wizard.slint
+msgid "I accept"
+msgstr "أوافق"
+
 #: ui/launcher.slint ui/snapshots.slint
 msgid "Restore"
 msgstr "استعادة"
@@ -2730,10 +2750,6 @@ msgid "No Android SDK on this Mac"
 msgstr "لا يوجد Android SDK على جهاز ماك هذا"
 
 #: ui/wizard.slint
-msgid "Accept Google's SDK license"
-msgstr "قبول رخصة SDK من Google"
-
-#: ui/wizard.slint
 msgid "Downloaded"
 msgstr "نُزِّل"
 
@@ -2750,24 +2766,12 @@ msgid "Jidr looked in the usual places. It can install what it needs in its own 
 msgstr "بحث جذر في الأماكن المعتادة. يمكنه تثبيت ما يحتاج إليه في مجلده الخاص دون المساس بأدواتك الأخرى."
 
 #: ui/wizard.slint
-msgid "Jidr downloads Google's Android Emulator and a system image to your Mac. Google's license applies to those files. Jidr shows it in full, unchanged."
-msgstr "ينزّل جذر محاكي Android من Google وصورة نظام إلى جهاز ماك. تسري رخصة Google على هذه الملفات، ويعرضها جذر كاملةً دون تعديل."
-
-#: ui/wizard.slint
 msgid "Jidr will download, after you accept Google's license"
 msgstr "سينزّل جذر ما يلي بعد قبولك رخصة Google"
 
 #: ui/wizard.slint
 msgid "Into {}"
 msgstr "إلى ⁨{}⁩"
-
-#: ui/wizard.slint
-msgid "You reached the end. Accept to continue, or decline to leave the SDK uninstalled."
-msgstr "وصلت إلى النهاية. اقبل للمتابعة، أو ارفض لترك SDK دون تثبيت."
-
-#: ui/wizard.slint
-msgid "Scroll to the end to accept. Declining leaves the SDK uninstalled."
-msgstr "مرّر إلى النهاية لتتمكن من القبول. الرفض يترك SDK دون تثبيت."
 
 #: ui/wizard.slint
 msgid "Use an existing SDK…"
@@ -2796,7 +2800,3 @@ msgstr "متابعة"
 #: ui/wizard.slint
 msgid "Download: {}"
 msgstr "التنزيل: ⁨{}⁩"
-
-#: ui/wizard.slint
-msgid "I accept"
-msgstr "أوافق"

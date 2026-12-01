@@ -388,3 +388,122 @@ export component ExhaustedDialog inherits Sheet {
         }
     }
 }
+
+/// Google's license text, unchanged, in a scroll box (D8). `read` turns true
+/// once the reader reaches the end; the caller only enables "I accept" then.
+export component LicenseView inherits Rectangle {
+    in property <string> license-title;
+    in property <string> license-text;
+    in-out property <bool> read: false;
+    border-radius: Theme.radius-md;
+    border-width: 1px;
+    border-color: Theme.border-default;
+    background: Theme.surface-sunken;
+    clip: true;
+    flick := Flickable {
+        x: 14px;
+        y: 12px;
+        width: parent.width - 28px;
+        height: parent.height - 24px;
+        content-height: body.height + 30px;
+        property <bool> at-end: self.content-y <= self.height - self.content-height + 4px;
+        changed at-end => {
+            if (self.at-end) {
+                root.read = true;
+            }
+        }
+        T {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: 18px;
+            text: root.license-title;
+            font-weight: 600;
+            font-size: 12px;
+        }
+        body := T {
+            x: 0px;
+            y: 26px;
+            width: parent.width;
+            height: self.preferred-height;
+            text: root.license-text;
+            font-size: 12px;
+            color: Theme.text-secondary;
+            wrap: word-wrap;
+            overflow: clip;
+            vertical-alignment: top;
+            ltr: true;
+        }
+    }
+    Rectangle {
+        x: Theme.rtl ? 3px : parent.width - 7px;
+        y: 6px + (parent.height - 56px) * clamp(-flick.content-y / max(1px, flick.content-height - flick.height), 0, 1);
+        width: 4px;
+        height: 44px;
+        border-radius: 2px;
+        background: Theme.border-strong;
+    }
+}
+
+/// The licenses a download still needs, from the New Device sheet (#120):
+/// read to the end, then accept; cancelling downloads nothing.
+export component LicenseDialog inherits Sheet {
+    in property <string> license-title;
+    in property <string> license-text;
+    in-out property <bool> read: false;
+    callback accept();
+    callback cancel();
+    title: @tr("Accept Google's SDK license");
+    sheet-width: 600px;
+    property <length> cw: root.sheet-width - 40px;
+    body-height: 52px + 260px + 12px + 16px + 12px;
+    dismiss => { root.cancel(); }
+    T {
+        x: 20px;
+        y: 0px;
+        width: cw;
+        height: 48px;
+        text: @tr("Jidr downloads Google's Android Emulator and a system image to your Mac. Google's license applies to those files. Jidr shows it in full, unchanged.");
+        color: Theme.text-secondary;
+        wrap: word-wrap;
+        vertical-alignment: top;
+    }
+    LicenseView {
+        x: 20px;
+        y: 52px;
+        width: cw;
+        height: 260px;
+        license-title: root.license-title;
+        license-text: root.license-text;
+        read <=> root.read;
+    }
+    T {
+        x: 20px;
+        y: 52px + 260px + 12px;
+        width: cw;
+        height: 16px;
+        text: root.read ? @tr("You reached the end. Accept to continue, or decline to leave the SDK uninstalled.") : @tr("Scroll to the end to accept. Declining leaves the SDK uninstalled.");
+        font-size: 12px;
+        color: Theme.text-secondary;
+    }
+    SheetFooter {
+        y: root.body-height;
+        width: root.sheet-width;
+        HorizontalLayout {
+            x: Theme.rtl ? 20px : parent.width - 20px - self.preferred-width;
+            width: self.preferred-width;
+            height: 30px;
+            spacing: 8px;
+            Button {
+                text: @tr("Cancel");
+                clicked => { root.cancel(); }
+            }
+            Button {
+                kind: ButtonKind.primary;
+                text: @tr("I accept");
+                enabled: root.read;
+                clicked => { root.accept(); }
+            }
+        }
+    }
+}

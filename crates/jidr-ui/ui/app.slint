@@ -17,7 +17,7 @@ import { DeviceDetail, FirstRunEmpty } from "launcher.slint";
 import { PhoneDetail, PhoneView } from "phones.slint";
 import { SimDetail, SimView } from "simulators.slint";
 import { DeviceSheet } from "device_form.slint";
-import { ConfirmDialog, ExhaustedDialog } from "forms.slint";
+import { ConfirmDialog, ExhaustedDialog, LicenseDialog } from "forms.slint";
 import { Palette } from "palette.slint";
 import { DeviceView, WidgetPanel } from "player.slint";
 import { BatteryPanel, NetworkPanel, SensorsPanel, MorePanel, GpsPanel } from "widgets/panels.slint";
@@ -73,6 +73,11 @@ export component AppWindow inherits Window {
     in-out property <bool> palette-open: false;
     in-out property <[PaletteItem]> palette-items;
     in-out property <string> palette-query;
+    // Google's license before a download from the New Device sheet (#120).
+    in-out property <bool> license-open: false;
+    in-out property <string> license-title;
+    in-out property <string> license-text;
+    in-out property <bool> license-read: false;
     // Confirmation dialog.
     in-out property <bool> confirm-open: false;
     in-out property <string> confirm-title;
@@ -184,6 +189,8 @@ export component AppWindow inherits Window {
     /// ⌘1…9 and other shortcuts Rust handles.
     callback shortcut(string);
     callback confirm-ok();
+    callback license-accept();
+    callback license-cancel();
     callback player-pointer(int, float, float, bool, bool);
     callback player-wheel(length, length);
     callback player-key(string, bool);
@@ -587,6 +594,23 @@ export component AppWindow inherits Window {
         cancel => {
             root.confirm-open = false;
             keys.focus();
+        }
+    }
+    if root.license-open: LicenseDialog {
+        y: titlebar.height;
+        height: root.height - titlebar.height;
+        license-title: root.license-title;
+        license-text: root.license-text;
+        read <=> root.license-read;
+        accept => {
+            root.license-open = false;
+            keys.focus();
+            root.license-accept();
+        }
+        cancel => {
+            root.license-open = false;
+            keys.focus();
+            root.license-cancel();
         }
     }
     if root.exhausted-open: ExhaustedDialog {
