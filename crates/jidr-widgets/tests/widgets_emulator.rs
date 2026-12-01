@@ -301,11 +301,13 @@ async fn widgets_core_commands() {
     .await;
     // The volume panel shows for a few seconds after a press and then hides,
     // and one `dumpsys window` can take that long on a CI runner. So press,
-    // watch for up to 4 s, and press again if it was missed.
+    // watch for up to 4 s, and press again if it was missed. The window is
+    // `VolumeDialogImpl` up to Android 16 and `VolumeDialog` on Android 17
+    // (#123); both contain `VolumeDialog`.
     let panel = |e: &common::Env| {
         e.shell("dumpsys window windows")
             .split("Window #")
-            .any(|win| win.contains("VolumeDialogImpl") && win.contains("isVisible=true"))
+            .any(|win| win.contains("VolumeDialog") && win.contains("isVisible=true"))
     };
     let mut shown = false;
     'press: for _ in 0..5 {

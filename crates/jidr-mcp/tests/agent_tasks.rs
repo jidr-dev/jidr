@@ -152,12 +152,23 @@ async fn poll_ui(
     }
 }
 
-/// Goes home and swipes up until the app drawer shows `label` (one swipe
-/// doesn't always open it). Returns the last dump.
+/// Goes home, waits for the launcher to finish loading (its hotseat shows),
+/// and swipes up until the app drawer shows `label` (one swipe doesn't always
+/// open it). Returns the last dump.
 async fn open_drawer(mcp: &Mcp, dev: &str, (w, h): (f64, f64), label: &str) -> String {
     mcp.ok("press_key", json!({ "device": dev, "key": "GoHome" }))
         .await;
     tokio::time::sleep(Duration::from_secs(2)).await;
+    // Android 17 on CI's x86_64 KVM runners (#123): right after boot the
+    // launcher showed only its empty workspace for a while, and swipes then
+    // never opened the drawer. Swiping on a bare launcher is no use, so wait
+    // (an agent would too); on timeout, try anyway.
+    if poll_ui(mcp, dev, 90, |xml| xml.contains(":id/hotseat"))
+        .await
+        .is_err()
+    {
+        println!("  the launcher showed no hotseat after 90 s; swiping anyway");
+    }
     let mut drawer = String::new();
     for _ in 0..4 {
         mcp.ok("swipe", json!({ "device": dev, "x1": w / 2.0, "y1": h * 0.85, "x2": w / 2.0, "y2": h * 0.2, "duration_ms": 400 })).await;
@@ -260,8 +271,14 @@ async fn five_agent_tasks() {
     let mut settings = None;
     for attempt in 1..=3 {
         let drawer = open_drawer(&mcp, dev, size, "Settings").await;
-        let (x, y) = find(&drawer, "Settings")
-            .unwrap_or_else(|| panic!("no Settings icon:\n{}", excerpt(&drawer)));
+        let Some((x, y)) = find(&drawer, "Settings") else {
+            assert!(attempt < 3, "no Settings icon:\n{}", excerpt(&drawer));
+            println!(
+                "  task 2 attempt {attempt}: no Settings icon; the screen:\n{}",
+                excerpt(&drawer)
+            );
+            continue;
+        };
         mcp.ok(
             "tap",
             json!({ "device": dev, "x": x, "y": y, "coords": "device" }),
