@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.10.0](https://github.com/jidr-dev/jidr/compare/v0.9.0...v0.10.0) (2026-12-02)
+
+
+### Features
+
+* **cli,mcp:** jidr sim slim|unslim, --slim on create, clone and lease; simulator_lease slims by default ([#128](https://github.com/jidr-dev/jidr/issues/128)) ([c27e3f8](https://github.com/jidr-dev/jidr/commit/c27e3f8d47a74c7688fe30b46a9119a902a156d6))
+* **daemon:** simulator.slim and unslim, slim on create, clone and lease, measured simulator footprints in the RAM budget ([#128](https://github.com/jidr-dev/jidr/issues/128)) ([beb1098](https://github.com/jidr-dev/jidr/commit/beb10988b23156c423092f9621d641fbd74e85ce))
+* **simctl:** slim allowlist, launchctl helpers and footprint measuring (D51) ([0b3dc71](https://github.com/jidr-dev/jidr/commit/0b3dc7196ad1c2379690bcad8ae661fa2401d711))
+* slim iOS simulators and count their measured RAM ([#128](https://github.com/jidr-dev/jidr/issues/128)) ([b729a42](https://github.com/jidr-dev/jidr/commit/b729a42d2467cee391d486435f20e1ad122977ac))
+* **ui:** slim badge and Slim / Unslim action for simulators, translated ([#128](https://github.com/jidr-dev/jidr/issues/128)) ([280570b](https://github.com/jidr-dev/jidr/commit/280570ba92609bd9ce3f57a9a604f1c1c55c92c5))
+
+
+### Bug Fixes
+
+* **daemon:** restart the simulator runner when its connection closes ([3150d92](https://github.com/jidr-dev/jidr/commit/3150d92c9ebcebf40fc2545e3e971f671cdc9fac))
+* **daemon:** restart the simulator runner when its connection closes ([948a5b2](https://github.com/jidr-dev/jidr/commit/948a5b2627322a84e5e248234b0a1f7f36dffd6d))
+
 ## [0.9.0](https://github.com/jidr-dev/jidr/compare/v0.8.3...v0.9.0) (2026-12-02)
 
 
