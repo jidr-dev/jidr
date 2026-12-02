@@ -6,16 +6,22 @@
 //! licence: Jidr never accepts Apple's licence for the user).
 //!
 //! Only public `simctl` subcommands are used (`simctl help`, Xcode 27.1).
+//! Slimming (D51, [`slim`]) runs the simulator's own `launchctl` through
+//! `simctl spawn`.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use futures::StreamExt;
 use jidr_core::{ErrorCode, JidrError, JidrResult};
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, Command};
 
+pub mod footprint;
 pub mod parse;
+pub mod slim;
 
 pub use parse::{Runtime, SimApp, SimDevice};
 
@@ -25,6 +31,14 @@ pub const SIMCTL_ENV: &str = "JIDR_SIMCTL";
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Booting can take minutes on a busy Mac (first boot of a new device).
 pub const BOOT_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// How many `launchctl` changes run at once while slimming (simslim's
+/// figure: it hides most of each spawn's latency without swamping a
+/// simulator that has just booted).
+pub const LAUNCHCTL_WORKERS: usize = 8;
+/// Passes over the `launchctl` changes that failed (a launchd still
+/// settling after the boot refuses some).
+const LAUNCHCTL_PASSES: u64 = 3;
 
 const XCODE_HINT: &str = "iOS simulators need full Xcode (from the Mac App Store or developer.apple.com), not only the Command Line Tools; then run `sudo xcode-select -s /Applications/Xcode.app` and open Xcode once";
 
@@ -498,6 +512,94 @@ impl Simctl {
             .map(drop)
     }
 
+    // ---- slimming (D51) -------------------------------------------------
+
+    /// The labels turned off in the simulator's system domain
+    /// (`launchctl print-disabled system`). Retried while `launchd_sim` is
+    /// still starting or tearing down (its error 124).
+    pub async fn disabled_services(&self, udid: &str) -> JidrResult<BTreeSet<String>> {
+        let args = ["spawn", udid, "launchctl", "print-disabled", "system"];
+        let mut wait = Duration::from_secs(1);
+        loop {
+            let out = self.raw(&args).await?;
+            if out.success() {
+                return Ok(parse::disabled_services(&out.stdout));
+            }
+            if !launchd_settling(&out) || wait > Duration::from_secs(8) {
+                return Err(classify(&args, &out));
+            }
+            tokio::time::sleep(wait).await;
+            wait *= 2;
+        }
+    }
+
+    /// `launchctl disable` (or `enable`) `system/<label>` in the simulator,
+    /// which takes effect at its next boot. One spawn per label: `launchctl`
+    /// run from a shell inside the simulator aborts.
+    pub async fn set_service(&self, udid: &str, label: &str, disabled: bool) -> JidrResult<()> {
+        let target = format!("system/{label}");
+        let verb = if disabled { "disable" } else { "enable" };
+        let args = ["spawn", udid, "launchctl", verb, &target];
+        let out = self.raw(&args).await?;
+        if out.success() {
+            Ok(())
+        } else {
+            Err(classify(&args, &out))
+        }
+    }
+
+    /// Disables then enables labels, [`LAUNCHCTL_WORKERS`] at a time; the
+    /// ones that fail are tried again (three passes in all). `progress`
+    /// gets `(done, total)` after each change.
+    pub async fn set_services(
+        &self,
+        udid: &str,
+        disable: &[&str],
+        enable: &[&str],
+        progress: &(dyn Fn(usize, usize) + Send + Sync),
+    ) -> JidrResult<()> {
+        let mut pending: Vec<(&str, bool)> = disable
+            .iter()
+            .map(|l| (*l, true))
+            .chain(enable.iter().map(|l| (*l, false)))
+            .collect();
+        let total = pending.len();
+        let mut done = 0;
+        let mut last_error = None;
+        for pass in 0..LAUNCHCTL_PASSES {
+            if pending.is_empty() {
+                break;
+            }
+            if pass > 0 {
+                tokio::time::sleep(Duration::from_secs(2 * pass)).await;
+            }
+            let mut changes = futures::stream::iter(std::mem::take(&mut pending))
+                .map(|(label, off)| async move {
+                    (label, off, self.set_service(udid, label, off).await)
+                })
+                .buffer_unordered(LAUNCHCTL_WORKERS);
+            while let Some((label, off, r)) = changes.next().await {
+                match r {
+                    Ok(()) => {
+                        done += 1;
+                        progress(done, total);
+                    }
+                    Err(e) => {
+                        pending.push((label, off));
+                        last_error = Some(e);
+                    }
+                }
+            }
+        }
+        match (pending.len(), last_error) {
+            (0, _) | (_, None) => Ok(()),
+            (n, Some(e)) => Err(JidrError::sdk(format!(
+                "{n} of {total} launchctl changes failed after {LAUNCHCTL_PASSES} tries; the last: {}",
+                e.message
+            ))),
+        }
+    }
+
     /// Follows the simulator's unified log as NDJSON lines.
     pub fn log_stream(&self, udid: &str, predicate: Option<&str>) -> JidrResult<Child> {
         let mut a = vec!["spawn", udid, "log", "stream", "--style", "ndjson"];
@@ -531,6 +633,13 @@ pub async fn interrupt(child: &Child) -> JidrResult<()> {
 fn timed_out(out: &Output) -> bool {
     let text = format!("{}{}", out.stderr, out.stdout);
     text.contains("Operation timed out") || text.contains("NSPOSIXErrorDomain, code=60")
+}
+
+/// `launchd_sim` refused a spawn while a boot session starts or tears down
+/// (`LaunchdSimError` 124, "Domain is tearing down").
+fn launchd_settling(out: &Output) -> bool {
+    let text = format!("{}{}", out.stderr, out.stdout);
+    out.status == Some(124) || text.contains("code=124") || text.contains("Domain is tearing down")
 }
 
 /// `Unable to … in current state: Booted`.

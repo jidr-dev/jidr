@@ -10,7 +10,9 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
+futures.workspace = true
 jidr-core.workspace = true
+jidr-sdk.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true

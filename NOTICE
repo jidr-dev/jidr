@@ -35,3 +35,9 @@ Third-party attributions:
   includes musl libc from Rust's `*-unknown-linux-musl` targets, Copyright ©
   2005-2020 Rich Felker, et al., licensed under the MIT License
   (https://musl.libc.org, COPYRIGHT file).
+- crates/jidr-simctl/src/slim.rs: the allowlist of launchd labels that a
+  slim iOS simulator turns off, and its categories, are ported from simslim,
+  Copyright (c) 2026 Interlap, licensed under the MIT License
+  (https://github.com/MobAI-App/simslim). The method (one `launchctl
+  disable` per label through `simctl spawn`, a reboot, a `print-disabled`
+  read-back) and the `phys_footprint` measurement follow simslim's.
