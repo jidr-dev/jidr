@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.0](https://github.com/jidr-dev/jidr/compare/v0.8.3...v0.9.0) (2026-12-02)
+
+
+### Features
+
+* **sdk:** support Android 17 and minor API versions ([#123](https://github.com/jidr-dev/jidr/issues/123)) ([7a283cb](https://github.com/jidr-dev/jidr/commit/7a283cb7abd3d3f4e521e9401422a356bfa01ebd))
+
 ## [0.8.3](https://github.com/jidr-dev/jidr/compare/v0.8.2...v0.8.3) (2026-12-01)
 
 
