@@ -34,7 +34,7 @@ Each release also publishes Jidr to the [MCP Registry](https://registry.modelcon
 | `command_run {command, params, timeout_s?}` | may be destructive | Runs any command; long-running ones (boot, image install) are waited for, up to `timeout_s` (900 s), then returned as a job |
 | `pool_get {base, ttl_s?, timeout_s?}` | interacts | A throwaway device of your own: a copy-on-write clone of a base, resumed from its snapshot in seconds. Returns `{lease, device, serial, connect}`. Without `ttl_s` the lease lasts as long as this MCP session, plus 2 minutes |
 | `pool_release {lease \| device}` | destructive (your clone only) | Gives the clone back: it is stopped and deleted |
-| `simulator_lease {device_type?, runtime?, ttl_s?}` | interacts | A fresh iOS simulator of your own (macOS with Xcode), created and booted, with input ready. Returns `{lease, udid, simulator, input}`. Without `ttl_s` it lasts as long as this MCP session, plus 2 minutes |
+| `simulator_lease {device_type?, runtime?, ttl_s?, slim?}` | interacts | A fresh iOS simulator of your own (macOS with Xcode), created and booted, with input ready. Returns `{lease, udid, simulator, input}`. Without `ttl_s` it lasts as long as this MCP session, plus 2 minutes. Slim by default (D51): about 170 background services are off, so it uses about 1 GB of RAM instead of 4; needs iOS 18.5 or later. Pass `slim: false` for remote push from APNs, StoreKit, iCloud or Siri |
 | `simulator_release {lease \| device}` | destructive (your simulator only) | Gives the simulator back: it is shut down and deleted |
 | `jobs_list {all?}`, `jobs_cancel {job}` | read-only / idempotent | Long-running operations |
 | `screenshot {device}` | read-only | PNG of the screen fitted in 1024×1024, plus the screen size and scale |

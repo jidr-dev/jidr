@@ -244,16 +244,20 @@ On a Mac with full Xcode, `jidr sim` shows and drives the simulators in Xcode's 
 
 ```bash
 jidr sim list                                   # booted ones first; JIDR says jidr, agent or lease
-jidr sim lease                                  # a fresh, booted simulator of your own; prints its UDID
+jidr sim lease --slim                           # a fresh, booted, slim simulator of your own; prints its UDID
 jidr sim screenshot <udid> -o shot.png
 jidr sim install <udid> build/MyApp.app         # a simulator build, or a zip of one
 jidr sim launch <udid> com.example.app
 jidr sim tap <udid> 600 1400                    # screenshot pixels; also swipe, text, key, rotate, tree
 jidr sim open <udid>                            # show it in Simulator
+jidr sim slim <udid>                            # turn off ~170 background services: ~1 GB instead of 4 (reboots it)
+jidr sim unslim <udid>                          # turn them back on (reboots it)
 jidr sim release <udid>                         # shut it down and delete it
 ```
 
 Every command takes the UDID, or the name when only one simulator has it. `jidr sim lease` lasts 2 hours by default (`--ttl`); agents use the MCP tool `simulator_lease` instead, whose lease ends with their session. Jidr only erases or deletes simulators it created, unless you pass `--force`. Input (`tap`, `swipe`, `text`, `key`, `rotate`, `tree`) goes through Jidr's XCTest runner, which is built on this Mac the first time (a minute or two, once per Xcode version). There's also `runtimes`, `runtime-download`, `create`, `clone`, `boot`, `shutdown`, `apps`, `push`, `pull`, `log`, `open-url`, `location`, `route` (GPX or KML), `appearance`, `status-bar`, `privacy`, `notify` (push notifications), `pasteboard`, `add-media` and `trust-cert`; `jidr sim --help` lists them. Under the hood these are the `simulator.*` protocol commands.
+
+**Slim simulators (D51).** A stock simulator runs about 180 background services (Siri, Spotlight, iCloud, widgets, photo analysis…) and uses about 4 GB of RAM. `jidr sim slim` turns off the ones an app test doesn't need, using simslim's list, so it uses about 1 GB and a 16 GB Mac runs several more. It runs one `launchctl disable` per service inside the simulator, reboots it and checks the result; a shut-down simulator is booted for it and shut down again (`--force` boots it past the RAM budget). The services stay off across reboots, which only iOS 18.5 and later do, so older runtimes are refused (exit 2). Everything `jidr sim` does still works slim; what doesn't is remote push from APNs, StoreKit, iCloud, Siri, Spotlight, Health, Home, Wallet and Apple Account sign-in (`jidr sim unslim` turns them back on). `--slim` on `create`, `clone` and `lease` does it in one step; a clone doesn't keep its source's slimming. `jidr sim list` and `details` show which are slim, and `jidr budget` shows each booted simulator's measured footprint.
 
 ## Licenses (D8)
 

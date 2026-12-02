@@ -80,7 +80,7 @@ jidr call device.hibernate '{"device":"agent-phone"}'
 
 ## iOS: a simulator of your own
 
-On a Mac with Xcode, `jidr --json sim lease` (MCP: `simulator_lease`) creates and boots a fresh iOS simulator for you and returns its `udid`; use only that UDID, and `jidr sim release` with it (MCP: `simulator_release`) when done. A CLI lease lasts 2 hours by default (`--ttl 30m`); an MCP lease ends with your session plus 2 minutes, and the simulator is deleted then. A booted simulator counts 4 GB against the same RAM budget, so a full machine refuses it with exit 9 like an emulator.
+On a Mac with Xcode, `jidr --json sim lease` (MCP: `simulator_lease`) creates and boots a fresh iOS simulator for you and returns its `udid`; use only that UDID, and `jidr sim release` with it (MCP: `simulator_release`) when done. A CLI lease lasts 2 hours by default (`--ttl 30m`); an MCP lease ends with your session plus 2 minutes, and the simulator is deleted then. A lease is slim with `--slim` (MCP: slim by default): about 170 background services an app test doesn't need are off, so it uses about 1 GB instead of 4 and more fit (iOS 18.5 or later; slimming adds a minute or two). Ask for a stock one (`slim: false`, or leave out `--slim`) only when the test needs remote push from APNs, StoreKit, iCloud or Siri. Booted simulators count against the same RAM budget at the larger of 1 GB slim or 4 GB stock and what they really use, so a full machine refuses one with exit 9 like an emulator.
 
 ## Don't
 
