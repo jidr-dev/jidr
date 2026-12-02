@@ -649,6 +649,11 @@ pub fn sim_vm(s: &jidr_core::Simulator) -> crate::SimVm {
         lease: lease.into(),
         owner: owner.into(),
         note: note.into(),
+        slim: s.slim,
+        can_slim: jidr_simctl::slim::supported(
+            &s.platform,
+            s.runtime.rsplit(' ').next().unwrap_or_default(),
+        ),
     }
 }
 
@@ -1013,6 +1018,7 @@ mod tests {
             jidr_owned: owned,
             agent_owned: owned,
             lease: None,
+            slim: false,
             data_path: None,
             hint: None,
         };

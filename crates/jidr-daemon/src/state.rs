@@ -203,15 +203,8 @@ impl State {
                 expected_mb: self.expected_mb(d),
                 measured_mb: samples.get(&d.id).map(|f| f.current).filter(|m| *m > 0),
             })
-            .chain(self.sims.booted().into_iter().filter_map(|(udid, name)| {
-                // Booted iOS simulators count too (D50), at their expected cost.
-                Some(DeviceUse {
-                    id: Uuid::parse_str(&udid).ok()?,
-                    name,
-                    expected_mb: crate::simulator::SIM_EXPECTED_MB,
-                    measured_mb: None,
-                })
-            }))
+            // Booted iOS simulators count too (D50, D51).
+            .chain(self.sims.budget_uses())
             .collect();
         Ok(Budget::new(mem, self.settings().budget_percent, used))
     }
@@ -277,9 +270,10 @@ impl State {
         r
     }
 
-    /// Samples every running device's footprint (the daemon does this every
-    /// 30 s while serving).
+    /// Samples every running device's footprint, and every booted
+    /// simulator's (the daemon does this every 30 s while serving).
     pub async fn sample_footprints(&self) {
+        self.sims.sample_footprints().await;
         let running: Vec<(Uuid, InstanceInfo)> = lock(&self.instances)
             .iter()
             .map(|(id, i)| (*id, i.clone()))

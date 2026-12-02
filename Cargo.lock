@@ -3178,7 +3178,9 @@ dependencies = [
 name = "jidr-simctl"
 version = "0.9.0"
 dependencies = [
+ "futures",
  "jidr-core",
+ "jidr-sdk",
  "schemars",
  "serde",
  "serde_json",

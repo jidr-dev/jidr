@@ -17,6 +17,11 @@
 //! Tap, swipe, text, keys, rotation and the UI tree go through Jidr's XCTest
 //! runner (`sim_runner`), built on this Mac on first use. Coordinates are
 //! screenshot pixels, like the rest of Jidr; the runner works in points.
+//!
+//! `simulator.slim` turns off the background services a test simulator
+//! doesn't need (D51, `jidr_simctl::slim`), so it uses about 1 GB instead of
+//! 4. Booted simulators count against the RAM budget at the larger of that
+//! expectation and their measured footprint.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -32,19 +37,23 @@ use jidr_core::{
     JidrError, JidrResult, SimConnectInfo, SimDeviceTypeInfo, SimHolder, SimLease, SimRuntimeInfo,
     SimState, Simulator,
 };
-use jidr_simctl::{SimDevice, Simctl, StatusBar};
+use jidr_simctl::{SimDevice, Simctl, StatusBar, slim};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
+use crate::budget::DeviceUse;
 use crate::sim_runner::{KeyAction, to_points};
 use crate::state::State;
 
 /// What a booted simulator is expected to cost (simslim measured ~4 GB
 /// `phys_footprint` for a stock iOS 26.5 simulator on an M1 Pro).
 pub const SIM_EXPECTED_MB: u64 = 4096;
+/// What a slim simulator is expected to cost (D51: simslim measured 0.9 GB;
+/// 904 MB for an iOS 26.1 iPhone 17 Pro on this Mac).
+pub const SIM_SLIM_EXPECTED_MB: u64 = 1024;
 /// How often the poller lists simulators.
 const POLL_EVERY: Duration = Duration::from_secs(3);
 /// A TTL lease's default lifetime (the CLI's).
@@ -77,6 +86,11 @@ pub struct CreateParams {
     /// MCP sets this for simulators an agent creates.
     #[serde(default)]
     pub agent_owned: bool,
+    /// Slim it (D51): turn off about 170 background services a test
+    /// simulator doesn't need, so it uses about 1 GB instead of 4. Needs
+    /// iOS 18.5 or later; it boots and reboots the simulator.
+    #[serde(default)]
+    pub slim: bool,
     /// Start even past the host RAM budget.
     #[serde(default)]
     pub force: bool,
@@ -98,6 +112,11 @@ pub struct LeaseParams {
     /// client connection, plus 2 minutes.
     #[serde(default)]
     pub ttl_s: Option<u64>,
+    /// Slim it (D51): turn off about 170 background services a test
+    /// simulator doesn't need, so it uses about 1 GB instead of 4. Needs
+    /// iOS 18.5 or later; it boots and reboots the simulator.
+    #[serde(default)]
+    pub slim: bool,
     /// Start even past the host RAM budget.
     #[serde(default)]
     pub force: bool,
@@ -120,6 +139,23 @@ pub struct CloneParams {
     pub device: String,
     /// The copy's name.
     pub name: String,
+    /// Slim the copy (a copy doesn't keep its source's slimming): it is
+    /// booted for that and shut down again. Needs iOS 18.5 or later.
+    #[serde(default)]
+    pub slim: bool,
+    /// Boot it for slimming even past the host RAM budget.
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SlimParams {
+    pub device: String,
+    /// A shut-down simulator is booted for it (and shut down again): boot
+    /// it even past the host RAM budget.
+    #[serde(default)]
+    pub force: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -443,6 +479,9 @@ struct OwnedFile {
     simulators: Vec<Owned>,
     #[serde(default)]
     leases: Vec<SimLease>,
+    /// UDIDs of the simulators Jidr slimmed (or found slim), D51.
+    #[serde(default)]
+    slim: Vec<String>,
 }
 
 /// Simulator state the daemon keeps: what Jidr created, leases, the last
@@ -454,6 +493,8 @@ pub struct SimHub {
     owned: Mutex<OwnedFile>,
     /// The last listing (for the RAM budget and events).
     listing: Mutex<Vec<SimDevice>>,
+    /// The last measured footprint of each booted simulator, in MB (D51).
+    footprints: Mutex<HashMap<String, u64>>,
     recordings: Mutex<HashMap<String, Arc<Notify>>>,
     watching: Mutex<bool>,
     cache: PathBuf,
@@ -491,6 +532,7 @@ impl SimHub {
             simctl: tokio::sync::Mutex::new(None),
             owned: Mutex::new(owned),
             listing: Mutex::new(Vec::new()),
+            footprints: Mutex::new(HashMap::new()),
             recordings: Mutex::new(HashMap::new()),
             watching: Mutex::new(false),
             cache,
@@ -554,7 +596,63 @@ impl SimHub {
         self.update(|f| {
             f.simulators.retain(|o| o.udid != udid);
             f.leases.retain(|l| l.udid != udid);
+            f.slim.retain(|u| u != udid);
         });
+    }
+
+    pub fn is_slim(&self, udid: &str) -> bool {
+        lock(&self.owned).slim.iter().any(|u| u == udid)
+    }
+
+    /// Records whether `udid` is slim (saved only when it changes).
+    fn set_slim(&self, udid: &str, slim: bool) {
+        if self.is_slim(udid) != slim {
+            self.update(|f| {
+                f.slim.retain(|u| u != udid);
+                if slim {
+                    f.slim.push(udid.to_string());
+                }
+            });
+        }
+    }
+
+    /// What booting `udid` is expected to cost.
+    pub fn expected_mb(&self, udid: &str) -> u64 {
+        if self.is_slim(udid) {
+            SIM_SLIM_EXPECTED_MB
+        } else {
+            SIM_EXPECTED_MB
+        }
+    }
+
+    /// Booted simulators as the RAM budget counts them (D42, D51): the
+    /// expected cost, and the last measurement.
+    pub fn budget_uses(&self) -> Vec<DeviceUse> {
+        let measured = lock(&self.footprints).clone();
+        self.booted()
+            .into_iter()
+            .filter_map(|(udid, name)| {
+                Some(DeviceUse {
+                    id: Uuid::parse_str(&udid).ok()?,
+                    name,
+                    expected_mb: self.expected_mb(&udid),
+                    measured_mb: measured.get(&udid).copied().filter(|m| *m > 0),
+                })
+            })
+            .collect()
+    }
+
+    /// Measures the booted simulators (the daemon samples them with the
+    /// Android devices).
+    pub async fn sample_footprints(&self) {
+        let udids = self.booted_udids();
+        let m = jidr_simctl::footprint::measure(&udids).await;
+        *lock(&self.footprints) = m.into_iter().map(|(u, f)| (u, f.mb)).collect();
+    }
+
+    /// Drops `udid`'s measurement (it rebooted, so it's out of date).
+    fn forget_footprint(&self, udid: &str) {
+        lock(&self.footprints).remove(udid);
     }
 
     pub fn leases(&self) -> Vec<SimLease> {
@@ -666,8 +764,19 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new::<NoParams>("simulator.leases", "Simulator leases"),
         CommandSpec::new::<CloneParams>(
             "simulator.clone",
-            "Copy a shut-down simulator (apps, data and settings)",
-        ),
+            "Copy a shut-down simulator (apps, data and settings); slim makes the copy slim",
+        )
+        .long_running(),
+        CommandSpec::new::<SlimParams>(
+            "simulator.slim",
+            "Slim a simulator: turn off about 170 background services it doesn't need, so it uses about 1 GB instead of 4 (iOS 18.5 or later; it reboots)",
+        )
+        .long_running(),
+        CommandSpec::new::<SlimParams>(
+            "simulator.unslim",
+            "Turn a slim simulator's background services back on (it reboots)",
+        )
+        .long_running(),
         CommandSpec::new::<RenameParams>("simulator.rename", "Rename a simulator"),
         CommandSpec::new::<BootParams>("simulator.boot", "Boot a simulator and wait until it's ready")
             .long_running(),
@@ -814,7 +923,17 @@ impl CommandProvider for SimulatorProvider {
             }
             "simulator.details" => {
                 let p: SimParams = parse_params(params)?;
-                to_value(self.pick(&simctl, &p.device).await?)
+                let mut s = self.pick(&simctl, &p.device).await?;
+                // A booted one says whether it's slim (also when something
+                // other than Jidr slimmed it, or erased it).
+                if s.state.is_booted()
+                    && s.platform == "iOS"
+                    && let Ok(off) = simctl.disabled_services(&s.udid).await
+                {
+                    s.slim = slim::is_slim(&off);
+                    hub.set_slim(&s.udid, s.slim);
+                }
+                to_value(s)
             }
             "simulator.connect_info" => {
                 let p: SimParams = parse_params(params)?;
@@ -880,11 +999,25 @@ impl CommandProvider for SimulatorProvider {
                         s.display_name()
                     )));
                 }
+                if p.slim {
+                    slimmable(&s.display_name(), &s.platform, &s.runtime)?;
+                }
                 let udid = simctl.clone_device(&s.udid, &p.name).await?;
                 hub.remember(&udid, false);
                 self.state
                     .emit("simulator.added", json!({ "udid": udid, "name": p.name }));
+                let copy = self.pick(&simctl, &udid).await?;
+                if p.slim {
+                    self.make_slim(ctx, &simctl, &copy, true, p.force, false)
+                        .await?;
+                }
                 to_value(self.pick(&simctl, &udid).await?)
+            }
+            "simulator.slim" | "simulator.unslim" => {
+                let p: SlimParams = parse_params(params)?;
+                let s = self.pick(&simctl, &p.device).await?;
+                self.make_slim(ctx, &simctl, &s, method == "simulator.slim", p.force, false)
+                    .await
             }
             "simulator.rename" => {
                 let p: RenameParams = parse_params(params)?;
@@ -917,6 +1050,8 @@ impl CommandProvider for SimulatorProvider {
                     simctl.shutdown(&s.udid).await?;
                 }
                 simctl.erase(&s.udid).await?;
+                // Erasing also drops launchd's overrides.
+                hub.set_slim(&s.udid, false);
                 Ok(json!({ "erased": s.udid }))
             }
             "simulator.delete" => {
@@ -1350,7 +1485,8 @@ impl SimulatorProvider {
                 s.hint.as_deref().unwrap_or("its runtime is missing")
             )));
         }
-        self.admit(simctl, &s.name, force).await?;
+        self.admit(simctl, &s.name, self.hub().expected_mb(&s.udid), force)
+            .await?;
         ctx.report(Some(0.2), &format!("Booting {}", s.name));
         simctl.boot(&s.udid).await?;
         ctx.report(Some(1.0), "Booted");
@@ -1364,7 +1500,13 @@ impl SimulatorProvider {
     /// Refuses to boot past the host RAM budget (D42) unless `force`. Lists
     /// the simulators first: the budget counts the booted ones from the last
     /// listing, and a daemon that just started hasn't listed any yet.
-    async fn admit(&self, simctl: &Simctl, name: &str, force: bool) -> JidrResult<()> {
+    async fn admit(
+        &self,
+        simctl: &Simctl,
+        name: &str,
+        need_mb: u64,
+        force: bool,
+    ) -> JidrResult<()> {
         if force {
             return Ok(());
         }
@@ -1372,9 +1514,9 @@ impl SimulatorProvider {
             self.hub().set_listing(&devices);
         }
         if let Ok(b) = self.state.budget()
-            && !b.fits(SIM_EXPECTED_MB)
+            && !b.fits(need_mb)
         {
-            return Err(b.refusal(name, SIM_EXPECTED_MB));
+            return Err(b.refusal(name, need_mb));
         }
         Ok(())
     }
@@ -1383,12 +1525,18 @@ impl SimulatorProvider {
         ctx.report(Some(0.05), "Choosing a runtime");
         let (runtime, device_type) =
             choose(simctl, p.runtime.as_deref(), p.device_type.as_deref()).await?;
+        if p.slim {
+            slimmable(&p.name, &runtime.platform, &runtime.name)?;
+        }
         let udid = simctl.create(&p.name, &device_type.id, &runtime.id).await?;
         self.hub().remember(&udid, p.agent_owned);
         self.state
             .emit("simulator.added", json!({ "udid": udid, "name": p.name }));
         let s = self.pick(simctl, &udid).await?;
-        if p.boot {
+        if p.slim {
+            self.make_slim(ctx, simctl, &s, true, p.force, p.boot)
+                .await?;
+        } else if p.boot {
             self.boot(ctx, simctl, &s, p.force).await?;
         }
         to_value(self.pick(simctl, &udid).await?)
@@ -1398,7 +1546,15 @@ impl SimulatorProvider {
         ctx.report(Some(0.05), "Choosing a runtime");
         let (runtime, device_type) =
             choose(simctl, p.runtime.as_deref(), p.device_type.as_deref()).await?;
-        self.admit(simctl, "a simulator", p.force).await?;
+        if p.slim {
+            slimmable("a leased simulator", &runtime.platform, &runtime.name)?;
+        }
+        let need = if p.slim {
+            SIM_SLIM_EXPECTED_MB
+        } else {
+            SIM_EXPECTED_MB
+        };
+        self.admit(simctl, "a simulator", need, p.force).await?;
         let id = Uuid::new_v4();
         let name = p
             .name
@@ -1438,6 +1594,13 @@ impl SimulatorProvider {
             let _ = self.state.release_simulator(id).await;
             return Err(e);
         }
+        if p.slim {
+            let booted = self.pick(simctl, &udid).await?;
+            if let Err(e) = self.make_slim(ctx, simctl, &booted, true, true, true).await {
+                let _ = self.state.release_simulator(id).await;
+                return Err(e);
+            }
+        }
         // Ready for input before the agent's first tap; a failure here
         // doesn't fail the lease (screenshots and simctl commands still work).
         let input = match self.runner(ctx, &udid).await {
@@ -1446,6 +1609,95 @@ impl SimulatorProvider {
         };
         let s = self.pick(simctl, &udid).await?;
         Ok(json!({ "lease": lease, "udid": udid, "simulator": s, "input": input }))
+    }
+
+    /// Slims `s`, or puts it back to stock (D51): one `launchctl` change
+    /// per service, a reboot, then a read-back of what's off. A shut-down
+    /// simulator is booted for it (within the RAM budget unless `force`)
+    /// and shut down again unless `keep_booted`.
+    async fn make_slim(
+        &self,
+        ctx: &CallCtx,
+        simctl: &Simctl,
+        s: &Simulator,
+        to_slim: bool,
+        force: bool,
+        keep_booted: bool,
+    ) -> JidrResult<Value> {
+        if to_slim {
+            slimmable(&s.display_name(), &s.platform, &s.runtime)?;
+        }
+        let hub = self.hub();
+        let was_booted = s.state.is_booted();
+        if !was_booted {
+            let need = if to_slim {
+                SIM_SLIM_EXPECTED_MB
+            } else {
+                SIM_EXPECTED_MB
+            };
+            self.admit(simctl, &s.name, need, force).await?;
+            ctx.report(Some(0.05), &format!("Booting {}", s.name));
+            simctl.boot(&s.udid).await?;
+        }
+        ctx.report(Some(0.2), "Reading its services");
+        let off = simctl.disabled_services(&s.udid).await?;
+        let (disable, enable) = slim::changes(&off, to_slim);
+        let changes = disable.len() + enable.len();
+        if changes > 0 {
+            let verb = if to_slim { "Turning off" } else { "Turning on" };
+            ctx.report(Some(0.25), &format!("{verb} {changes} services"));
+            simctl
+                .set_services(&s.udid, &disable, &enable, &|done, total| {
+                    let f = done as f32 / total.max(1) as f32;
+                    ctx.report(
+                        Some(0.25 + 0.5 * f),
+                        &format!("{verb} services: {done} of {total}"),
+                    );
+                })
+                .await?;
+            ctx.report(Some(0.8), &format!("Rebooting {}", s.name));
+            hub.runners.stop(&s.udid).await;
+            simctl
+                .clone()
+                .with_timeout(Duration::from_secs(120))
+                .shutdown(&s.udid)
+                .await?;
+            hub.forget_footprint(&s.udid);
+            simctl.boot(&s.udid).await?;
+            let after = simctl.disabled_services(&s.udid).await?;
+            let (lost_off, lost_on) = slim::changes(&after, to_slim);
+            let lost = lost_off.len() + lost_on.len();
+            if lost > 0 {
+                return Err(JidrError::sdk(format!(
+                    "{} of {changes} service changes didn't survive the reboot of {}",
+                    lost,
+                    s.display_name()
+                ))
+                .with_data(json!({ "udid": s.udid, "lost": lost })));
+            }
+        }
+        hub.set_slim(&s.udid, to_slim);
+        let booted = was_booted || keep_booted;
+        if !booted {
+            ctx.report(Some(0.95), &format!("Shutting {} down", s.name));
+            simctl
+                .clone()
+                .with_timeout(Duration::from_secs(120))
+                .shutdown(&s.udid)
+                .await?;
+        }
+        self.state.emit(
+            "simulator.changed",
+            json!({ "udid": s.udid, "state": if booted { SimState::Booted } else { SimState::Shutdown }, "slim": to_slim }),
+        );
+        ctx.report(Some(1.0), if to_slim { "Slim" } else { "Stock" });
+        Ok(json!({
+            "udid": s.udid,
+            "slim": to_slim,
+            "changed": changes > 0,
+            "services": changes,
+            "simulator": self.pick(simctl, &s.udid).await?,
+        }))
     }
 
     /// `simulator.record`: `simctl io recordVideo` until stopped, then SIGINT
@@ -1800,6 +2052,26 @@ pub(crate) fn pick_device_type(
         .ok_or_else(|| JidrError::not_found(format!("{} lists no device types", runtime.name)))
 }
 
+/// Refuses to slim what wouldn't stay slim (D51): only iOS 18.5 or later
+/// keeps launchd's overrides across a reboot. `runtime` is a runtime name,
+/// `iOS 26.1`.
+fn slimmable(what: &str, platform: &str, runtime: &str) -> JidrResult<()> {
+    let version = runtime.rsplit(' ').next().unwrap_or_default();
+    if slim::supported(platform, version) {
+        return Ok(());
+    }
+    Err(JidrError::usage(format!(
+        "{what} can't be slimmed: only iOS {} or later keeps its services off after a reboot, and it runs {runtime}; use a newer iOS runtime, or leave out slim",
+        slim::MIN_IOS
+    ))
+    .with_data(json!({
+        "reason": "slim_unsupported",
+        "platform": platform,
+        "runtime": runtime,
+        "minimum": format!("iOS {}", slim::MIN_IOS),
+    })))
+}
+
 /// What `simulator.list` returns for one device.
 fn describe(
     d: &SimDevice,
@@ -1840,6 +2112,7 @@ fn describe(
         jidr_owned: owned.is_some(),
         agent_owned: owned.is_some_and(|o| o.agent),
         lease: hub.lease_of(&d.udid),
+        slim: hub.is_slim(&d.udid),
         data_path: d.data_path.clone(),
         hint: if d.available {
             None
@@ -2154,6 +2427,7 @@ mod tests {
             jidr_owned: false,
             agent_owned: false,
             lease: None,
+            slim: false,
             data_path: None,
             hint: None,
         }
@@ -2329,14 +2603,241 @@ echo '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26-1":[{"udid":"7883BE
         assert!(provider.hub().booted().is_empty(), "nothing listed yet");
         // 75% of 8 GB is 6 GB: the booted one (4 GB) leaves no room for another.
         let e = provider
-            .admit(&simctl, "a simulator", false)
+            .admit(&simctl, "a simulator", SIM_EXPECTED_MB, false)
             .await
             .unwrap_err();
         assert_eq!(e.code, jidr_core::ErrorCode::ResourceExhausted, "{e}");
         assert!(
-            provider.admit(&simctl, "a simulator", true).await.is_ok(),
+            provider
+                .admit(&simctl, "a simulator", SIM_EXPECTED_MB, true)
+                .await
+                .is_ok(),
             "force"
         );
+    }
+
+    fn script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    async fn daemon(dir: &Path, total_mb: u64) -> crate::testing::TestDaemon {
+        crate::testing::TestDaemon::start_with_memory(
+            dir,
+            jidr_sdk::host::HostMemory {
+                total_mb,
+                available_mb: total_mb,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    // #128: the budget counts what a booted simulator really uses, so on a
+    // 16 GB Mac a fourth simulator boots once three are slim.
+    #[tokio::test]
+    async fn measured_slim_simulators_leave_room_for_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let td = daemon(dir.path(), 16384).await;
+        let udids = [
+            "11111111-1111-4111-8111-111111111111",
+            "22222222-2222-4222-8222-222222222222",
+            "33333333-3333-4333-8333-333333333333",
+        ];
+        let devices: Vec<String> = udids
+            .iter()
+            .map(|u| format!(r#"{{"udid":"{u}","name":"S","state":"Booted","isAvailable":true,"deviceTypeIdentifier":"x"}}"#))
+            .collect();
+        let fake = dir.path().join("simctl");
+        script(
+            &fake,
+            &format!(
+                "#!/bin/sh\necho '{{\"devices\":{{\"com.apple.CoreSimulator.SimRuntime.iOS-26-1\":[{}]}}}}'\n",
+                devices.join(",")
+            ),
+        );
+        let simctl = Simctl::new(&fake);
+        let provider = SimulatorProvider::new(td.daemon.state().clone());
+        let hub = provider.hub();
+
+        // Stock: 3 × 4 GB fills the 12 GB budget.
+        let e = provider
+            .admit(&simctl, "a simulator", SIM_SLIM_EXPECTED_MB, false)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, jidr_core::ErrorCode::ResourceExhausted, "{e}");
+
+        // Slim and measured at ~0.9 GB: each counts 1 GB.
+        for u in udids {
+            hub.set_slim(u, true);
+            lock(&hub.footprints).insert(u.to_string(), 904);
+        }
+        provider
+            .admit(&simctl, "a simulator", SIM_SLIM_EXPECTED_MB, false)
+            .await
+            .unwrap();
+        let b = td.daemon.state().budget().unwrap();
+        assert_eq!(b.used_mb, 3 * 1024);
+        assert!(b.devices.iter().all(|d| d.measured_mb == Some(904)));
+
+        // A measurement above the expectation counts (a slim one still
+        // booting stock, say).
+        lock(&hub.footprints).insert(udids[0].to_string(), 2700);
+        assert_eq!(td.daemon.state().budget().unwrap().used_mb, 2700 + 2 * 1024);
+    }
+
+    /// A fake `simctl` for one simulator: `list`, `boot`, `bootstatus`,
+    /// `shutdown`, and launchd's overrides as files. With `volatile` in the
+    /// folder, a boot loses them (as iOS 18.3 does).
+    fn slim_fake(dir: &Path, runtime: &str) -> Simctl {
+        let fake = dir.join("simctl");
+        std::fs::create_dir_all(dir.join("off")).unwrap();
+        script(
+            &fake,
+            &r#"#!/bin/sh
+d="$(dirname "$0")"
+echo "$*" >> "$d/calls"
+state="$(cat "$d/state" 2>/dev/null || echo Shutdown)"
+case "$1" in
+  list)
+    case "$2" in
+      devices) echo '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-RT":[{"udid":"AB23FDD0-7426-4825-836D-D15A7539267D","name":"Probe","state":"'"$state"'","isAvailable":true,"deviceTypeIdentifier":"com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro"}]}}' ;;
+      runtimes) echo '{"runtimes":[]}' ;;
+      devicetypes) echo '{"devicetypes":[]}' ;;
+    esac ;;
+  boot)
+    if [ "$state" = Booted ]; then echo "Unable to boot device in current state: Booted" >&2; exit 149; fi
+    [ -e "$d/volatile" ] && rm -f "$d"/off/*
+    echo Booted > "$d/state" ;;
+  bootstatus) ;;
+  shutdown) echo Shutdown > "$d/state" ;;
+  spawn)
+    case "$4" in
+      disable) touch "$d/off/${5#system/}" ;;
+      enable) rm -f "$d/off/${5#system/}" ;;
+      print-disabled)
+        printf '\tdisabled services = {\n'
+        for f in "$d"/off/*; do [ -e "$f" ] && printf '\t\t"%s" => disabled\n' "$(basename "$f")"; done
+        printf '\t}\n' ;;
+    esac ;;
+esac
+"#
+            .replace("RT", runtime),
+        );
+        Simctl::new(fake)
+    }
+
+    async fn provider_with(td: &crate::testing::TestDaemon, simctl: Simctl) -> SimulatorProvider {
+        let provider = SimulatorProvider::new(td.daemon.state().clone());
+        *provider.hub().simctl.lock().await = Some(simctl);
+        provider
+    }
+
+    const PROBE: &str = "AB23FDD0-7426-4825-836D-D15A7539267D";
+
+    #[tokio::test]
+    async fn slim_reboots_reads_back_and_unslims() {
+        let dir = tempfile::tempdir().unwrap();
+        let td = daemon(dir.path(), 65536).await;
+        let fakes = dir.path().join("fake");
+        let provider = provider_with(&td, slim_fake(&fakes, "26-1")).await;
+        let ctx = CallCtx::new(td.daemon.state().clone());
+
+        let v = provider
+            .call(&ctx, "simulator.slim", json!({ "device": PROBE }))
+            .await
+            .unwrap();
+        assert_eq!(v["slim"], true);
+        assert_eq!(v["changed"], true);
+        assert_eq!(v["services"], slim::profile().len());
+        assert_eq!(v["simulator"]["slim"], true);
+        assert_eq!(v["simulator"]["state"], "shutdown", "shut down again");
+        let calls = std::fs::read_to_string(fakes.join("calls")).unwrap();
+        let order: Vec<&str> = calls
+            .lines()
+            .filter(|l| {
+                l.starts_with("boot ") || l.starts_with("shutdown ") || l.contains("print-disabled")
+            })
+            .collect();
+        assert_eq!(
+            order,
+            [
+                format!("boot {PROBE}"),
+                format!("spawn {PROBE} launchctl print-disabled system"),
+                format!("shutdown {PROBE}"),
+                format!("boot {PROBE}"),
+                format!("spawn {PROBE} launchctl print-disabled system"),
+                format!("shutdown {PROBE}"),
+            ],
+            "boot, read, change, reboot, read back, shut down"
+        );
+        assert!(!fakes.join("off/com.apple.assetsd").exists(), "kept");
+
+        // Already slim: nothing changes, no reboot.
+        let v = provider
+            .call(&ctx, "simulator.slim", json!({ "device": PROBE }))
+            .await
+            .unwrap();
+        assert_eq!(v["changed"], false);
+
+        provider
+            .call(&ctx, "simulator.boot", json!({ "device": PROBE }))
+            .await
+            .unwrap();
+        let d = provider
+            .call(&ctx, "simulator.details", json!({ "device": PROBE }))
+            .await
+            .unwrap();
+        assert_eq!(d["slim"], true, "read from the booted simulator");
+
+        let v = provider
+            .call(&ctx, "simulator.unslim", json!({ "device": PROBE }))
+            .await
+            .unwrap();
+        assert_eq!(v["slim"], false);
+        assert_eq!(v["simulator"]["state"], "booted", "stays booted");
+        assert_eq!(std::fs::read_dir(fakes.join("off")).unwrap().count(), 0);
+        assert!(!provider.hub().is_slim(PROBE));
+    }
+
+    #[tokio::test]
+    async fn overrides_lost_at_the_reboot_are_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let td = daemon(dir.path(), 65536).await;
+        let fakes = dir.path().join("fake");
+        let provider = provider_with(&td, slim_fake(&fakes, "26-1")).await;
+        std::fs::write(fakes.join("volatile"), "").unwrap();
+        let ctx = CallCtx::new(td.daemon.state().clone());
+        let e = provider
+            .call(&ctx, "simulator.slim", json!({ "device": PROBE }))
+            .await
+            .unwrap_err();
+        assert!(e.message.contains("didn't survive the reboot"), "{e}");
+        assert!(!provider.hub().is_slim(PROBE));
+    }
+
+    #[tokio::test]
+    async fn runtimes_before_ios_18_5_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let td = daemon(dir.path(), 65536).await;
+        let fakes = dir.path().join("fake");
+        let provider = provider_with(&td, slim_fake(&fakes, "18-3")).await;
+        let ctx = CallCtx::new(td.daemon.state().clone());
+        let e = provider
+            .call(&ctx, "simulator.slim", json!({ "device": PROBE }))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, jidr_core::ErrorCode::Usage, "{e}");
+        assert_eq!(e.data.as_ref().unwrap()["reason"], "slim_unsupported");
+        assert_eq!(e.data.as_ref().unwrap()["minimum"], "iOS 18.5");
+        let calls = std::fs::read_to_string(fakes.join("calls")).unwrap();
+        assert!(!calls.contains("boot"), "refused before booting");
+        // Unslimming is always allowed.
+        provider
+            .call(&ctx, "simulator.unslim", json!({ "device": PROBE }))
+            .await
+            .unwrap();
     }
 
     #[test]

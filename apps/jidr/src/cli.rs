@@ -552,6 +552,10 @@ pub enum SimCmd {
         /// Boot it once created.
         #[arg(long)]
         boot: bool,
+        /// Slim it: turn off about 170 background services it doesn't need
+        /// (about 1 GB instead of 4; iOS 18.5 or later).
+        #[arg(long)]
+        slim: bool,
     },
     /// Get a fresh, booted simulator of your own; it's shut down and deleted
     /// when the lease ends. Prints its UDID.
@@ -568,6 +572,10 @@ pub enum SimCmd {
         /// Lease lifetime: `90s`, `30m`, `2h`.
         #[arg(long, default_value = "2h")]
         ttl: String,
+        /// Slim it: turn off about 170 background services it doesn't need
+        /// (about 1 GB instead of 4; iOS 18.5 or later).
+        #[arg(long)]
+        slim: bool,
         /// Boot even past the host RAM budget.
         #[arg(long)]
         force: bool,
@@ -577,7 +585,29 @@ pub enum SimCmd {
     /// Current simulator leases.
     Leases,
     /// Copy a shut-down simulator.
-    Clone { sim: String, name: String },
+    Clone {
+        sim: String,
+        name: String,
+        /// Slim the copy (it's booted for that, then shut down).
+        #[arg(long)]
+        slim: bool,
+    },
+    /// Slim a simulator: turn off about 170 background services it doesn't
+    /// need, so it uses about 1 GB instead of 4 (iOS 18.5 or later; it
+    /// reboots).
+    Slim {
+        sim: String,
+        /// Boot it past the host RAM budget if it's shut down.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Turn a slim simulator's background services back on (it reboots).
+    Unslim {
+        sim: String,
+        /// Boot it past the host RAM budget if it's shut down.
+        #[arg(long)]
+        force: bool,
+    },
     /// Rename a simulator.
     Rename { sim: String, name: String },
     /// Boot a simulator and wait until it's ready.

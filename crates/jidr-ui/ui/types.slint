@@ -302,6 +302,10 @@ export struct SimVm {
     owner: string,
     /// A line under the badges.
     note: string,
+    /// Slimmed (D51): its background services are off.
+    slim: bool,
+    /// Can be slimmed (iOS 18.5 or later).
+    can-slim: bool,
 }
 
 /// A USB phone adb sees (`physical.list`), labels computed in Rust.

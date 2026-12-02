@@ -1,5 +1,6 @@
 //! iOS simulators in the launcher (D50): selection, a view-only preview and
-//! the actions (boot, shut down, open in Simulator, screenshot, delete).
+//! the actions (boot, shut down, open in Simulator, screenshot, slim and
+//! unslim (D51), delete).
 //!
 //! The preview is `simctl io screenshot` in a loop, about one or two frames
 //! a second, read with `simctl` directly, as the phone screen reads adb
@@ -207,6 +208,53 @@ fn action(ctx: &Rc<Ctx>, a: &str) {
                 json!({ "device": udid }),
                 report(&w, tr!("Shut down {}", name.clone())),
             );
+        }
+        "slim" | "unslim" => {
+            let to_slim = a == "slim";
+            let (title, body, button) = if to_slim {
+                (
+                    tr!("Slim {}?", name.clone()),
+                    tr!(
+                        "It reboots, and about 170 background services it doesn't need for testing stay off (Siri, Spotlight, iCloud, widgets, Photos analysis…), so it uses about 1 GB of RAM instead of 4. Unslim it to turn them back on."
+                    ),
+                    tr!("Slim it"),
+                )
+            } else {
+                (
+                    tr!("Unslim {}?", name.clone()),
+                    tr!(
+                        "It reboots with all its background services on, and uses about 4 GB of RAM again."
+                    ),
+                    tr!("Unslim"),
+                )
+            };
+            let c2 = ctx.clone();
+            crate::launcher::confirm_with(ctx, &title, &body, &button, false, move || {
+                let w = c2.app.as_weak();
+                toast(
+                    &w,
+                    if to_slim {
+                        tr!("Slimming {}… (a few minutes)", name.clone())
+                    } else {
+                        tr!("Unslimming {}…", name.clone())
+                    },
+                );
+                let (method, done) = if to_slim {
+                    ("simulator.slim", tr!("{} is slim", name.clone()))
+                } else {
+                    ("simulator.unslim", tr!("{} is back to stock", name.clone()))
+                };
+                let w2 = w.clone();
+                c2.bridge.run(
+                    method,
+                    json!({ "device": udid.clone() }),
+                    |_| {},
+                    move |r| match r {
+                        Ok(_) => toast(&w2, done),
+                        Err(e) => toast(&w2, e.message),
+                    },
+                );
+            });
         }
         "delete" if sim.jidr_owned => {
             let c2 = ctx.clone();

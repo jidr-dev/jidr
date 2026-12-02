@@ -59,7 +59,7 @@ Commands take a device as `"device": "<name or id>"`; names are unique, case-ins
 
 ## iOS simulators
 
-`simulator.*` commands work on the iOS, tvOS, watchOS and visionOS simulators in Xcode's own device set, on macOS with full Xcode (D50); elsewhere, or without Xcode, they fail with `sdk` and say what to install. A simulator isn't a Jidr device: it has no id, no root modes, snapshots or sensor widgets, and no lock. It's named by its UDID (or its name, when only one simulator has it) in `device`. Jidr records the simulators it creates (`<data>/simulators.json`); `simulator.erase` and `simulator.delete` refuse others with `usage` unless `force`. Commands that need a booted simulator answer `not_found` with `details: {udid, state}` otherwise. `simulator.lease` creates and boots a fresh simulator and ties it to the calling connection (2 minutes of grace after it closes) or to `ttl_s`, like `pool.get`; when the lease ends the reaper shuts it down and deletes it. Input commands (`simulator.tap`, `swipe`, `text`, `key`, `rotate`, `ui_tree`) start Jidr's XCTest runner on the simulator, building it on first use (a minute or two, once per Xcode version); coordinates are screenshot pixels. The first `simulator.*` call starts a poller of `simctl list devices` that publishes the `simulator.*` events below.
+`simulator.*` commands work on the iOS, tvOS, watchOS and visionOS simulators in Xcode's own device set, on macOS with full Xcode (D50); elsewhere, or without Xcode, they fail with `sdk` and say what to install. A simulator isn't a Jidr device: it has no id, no root modes, snapshots or sensor widgets, and no lock. It's named by its UDID (or its name, when only one simulator has it) in `device`. Jidr records the simulators it creates (`<data>/simulators.json`); `simulator.erase` and `simulator.delete` refuse others with `usage` unless `force`. Commands that need a booted simulator answer `not_found` with `details: {udid, state}` otherwise. `simulator.lease` creates and boots a fresh simulator and ties it to the calling connection (2 minutes of grace after it closes) or to `ttl_s`, like `pool.get`; when the lease ends the reaper shuts it down and deletes it. Input commands (`simulator.tap`, `swipe`, `text`, `key`, `rotate`, `ui_tree`) start Jidr's XCTest runner on the simulator, building it on first use (a minute or two, once per Xcode version); coordinates are screenshot pixels. `simulator.slim` (D51) turns off about 170 background services a test simulator doesn't need (Siri, Spotlight, iCloud, widgets…) with one `launchctl disable` per service through `simctl spawn`, reboots the simulator and reads the result back with `launchctl print-disabled`; `simulator.unslim` turns them back on. Only iOS 18.5 or later keeps them off across a reboot: older runtimes and other platforms answer `usage` with `details: {reason: "slim_unsupported", platform, runtime, minimum: "iOS 18.5"}`. A shut-down simulator is booted for it and shut down again. `simulator.create`, `simulator.clone` and `simulator.lease` take `slim`. Every simulator has `slim` (as Jidr last set or read it; `simulator.details` reads a booted one). `host.budget` counts each booted simulator at the larger of its expected cost (1024 MB slim, 4096 MB stock) and its `phys_footprint` (summed over the processes under its `launchd_sim`, measured every 30 s with the devices) in `measured_mb`. The first `simulator.*` call starts a poller of `simctl list devices` that publishes the `simulator.*` events below.
 
 ## Synced folders
 
@@ -104,7 +104,7 @@ Subscribing again replaces the filter. Topics:
 | `physical.changed` | `{serial, state}`: a phone's state changed (it accepted the RSA prompt, went offline…) |
 | `physical.disconnected` | `{serial}`: the phone is gone (unplugged, rebooting) |
 | `simulator.added` | `{udid, name?, state?}`: a new simulator (created by Jidr or elsewhere) |
-| `simulator.changed` | `{udid, state}`: a simulator's state changed (`booted`, `booting`, `shutdown`, `shutting_down`, `unavailable`) |
+| `simulator.changed` | `{udid, state, slim?}`: a simulator's state changed (`booted`, `booting`, `shutdown`, `shutting_down`, `unavailable`), or `simulator.slim` / `unslim` changed `slim` |
 | `simulator.removed` | `{udid}`: a simulator was deleted |
 | `simulator.leased`, `simulator.released` | `{lease, udid, name?}`: a simulator lease began, or ended (by `simulator.release`, `simulator.delete` or the reaper) |
 | `file.sync.started` | the new sync, as `file.sync.list` shows it |
@@ -1293,12 +1293,14 @@ Boot a simulator and wait until it's ready · long-running (job)
 
 #### `simulator.clone`
 
-Copy a shut-down simulator (apps, data and settings)
+Copy a shut-down simulator (apps, data and settings); slim makes the copy slim · long-running (job)
 
 | Param | Type | Required | Description |
 |---|---|---|---|
 | `device` | string | yes |  |
 | `name` | string | yes | The copy's name. |
+| `slim` | boolean |  | Slim the copy (a copy doesn't keep its source's slimming): it is booted for that and shut down again. Needs iOS 18.5 or later. |
+| `force` | boolean |  | Boot it for slimming even past the host RAM budget. |
 
 #### `simulator.connect_info`
 
@@ -1328,6 +1330,7 @@ Create a simulator · long-running (job)
 | `runtime` | string |  | Runtime id, name or version, e.g. `iOS 26.1` or `26.1` (default: the newest iOS runtime with a regular iPhone, or with `device_type`). |
 | `boot` | boolean |  | Boot it once created. |
 | `agent_owned` | boolean |  | Agents may erase and delete it without `--allow-destructive` (D5). MCP sets this for simulators an agent creates. |
+| `slim` | boolean |  | Slim it (D51): turn off about 170 background services a test simulator doesn't need, so it uses about 1 GB instead of 4. Needs iOS 18.5 or later; it boots and reboots the simulator. |
 | `force` | boolean |  | Start even past the host RAM budget. |
 
 #### `simulator.delete`
@@ -1409,6 +1412,7 @@ Get your own fresh, booted simulator for this session; it's shut down and delete
 | `runtime` | string |  | Runtime id, name or version (default: the newest iOS runtime with a regular iPhone, or with `device_type`). |
 | `name` | string |  | The simulator's name (default `Jidr agent <id>`). |
 | `ttl_s` | integer |  | Lease lifetime in seconds. Without it the lease lasts as long as this client connection, plus 2 minutes. |
+| `slim` | boolean |  | Slim it (D51): turn off about 170 background services a test simulator doesn't need, so it uses about 1 GB instead of 4. Needs iOS 18.5 or later; it boots and reboots the simulator. |
 | `force` | boolean |  | Start even past the host RAM budget. |
 
 #### `simulator.leases`
@@ -1601,6 +1605,15 @@ Shut a simulator down
 |---|---|---|---|
 | `device` | string | yes | The simulator's UDID (`simulator.list`), or its name when only one simulator has it. |
 
+#### `simulator.slim`
+
+Slim a simulator: turn off about 170 background services it doesn't need, so it uses about 1 GB instead of 4 (iOS 18.5 or later; it reboots) · long-running (job)
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `device` | string | yes |  |
+| `force` | boolean |  | A shut-down simulator is booted for it (and shut down again): boot it even past the host RAM budget. |
+
 #### `simulator.status_bar`
 
 Override what the status bar shows (time, signal, battery), or clear it
@@ -1685,6 +1698,15 @@ Uninstall an app
 | `device` | string | yes |  |
 | `bundle` | string | yes | The app's bundle id, e.g. `com.example.app`. |
 
+#### `simulator.unslim`
+
+Turn a slim simulator's background services back on (it reboots) · long-running (job)
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `device` | string | yes |  |
+| `force` | boolean |  | A shut-down simulator is booted for it (and shut down again): boot it even past the host RAM budget. |
+
 ### `snapshot.*`
 
 #### `snapshot.delete`
@@ -1754,3 +1776,4 @@ Save a snapshot of a running device · long-running (job) · locks the device
 | 0.1 (additive) | D50: iOS simulators, from the new `simulator` provider in the daemon (macOS with Xcode; `sdk` elsewhere). `simulator.list` → `[Simulator]` (`{udid, name, state: booted \| booting \| shutdown \| shutting_down \| unavailable, platform, runtime, runtime_id, device_type, device_type_id, jidr_owned, agent_owned, lease?, data_path?, hint?}`), `simulator.details {device}`, `simulator.connect_info {device}` → `{udid, name, platform}`, `simulator.runtimes`, `simulator.device_types`, `simulator.runtime_download {platform?, version?}` (long-running), `simulator.create {name, device_type?, runtime?, boot?, agent_owned?, force?}` (long-running), `simulator.lease {device_type?, runtime?, name?, ttl_s?, force?}` (long-running) → `{lease, udid, simulator, input: {ready, error?}}`, `simulator.release {lease \| device}`, `simulator.leases`, `simulator.clone`, `simulator.rename`, `simulator.boot {device, force?}` (long-running), `simulator.shutdown`, `simulator.erase` and `simulator.delete {device, force?}` (destructive), `simulator.screenshot {device, path?}` → `{path, width, height}`, `simulator.record {device, path?, max_seconds?}` (long-running, QuickTime) and `simulator.record_stop`, `simulator.install {device, app}` (`.app` or a zip of one), `simulator.uninstall`, `simulator.apps`, `simulator.launch`, `simulator.terminate`, `simulator.push_file`, `simulator.pull_file`, `simulator.log`, `simulator.open_url`, `simulator.location_set`, `simulator.location_route {device, file? \| points?, speed_mps?}`, `simulator.location_clear`, `simulator.appearance`, `simulator.content_size`, `simulator.status_bar`, `simulator.privacy`, `simulator.push_notification`, `simulator.pasteboard`, `simulator.add_media`, `simulator.trust_cert`, `simulator.input_prepare` (long-running), `simulator.tap`, `simulator.swipe`, `simulator.text`, `simulator.key`, `simulator.rotate`, `simulator.ui_tree`. Events `simulator.added`, `simulator.changed`, `simulator.removed`, `simulator.leased`, `simulator.released`. `host.budget` counts booted simulators (4096 MB each); `daemon` stays up while a simulator lease exists (D4). No existing command's result changed. |
 | 0.1 (additive) | `simulator.open_url`'s result gains `confirmed` (bool) and, when `false`, `note`: simctl timed out waiting for the simulator to confirm, which used to fail the command with `sdk` although the URL usually opens. Without a named `runtime`, `simulator.create` and `simulator.lease` now pick the newest iOS runtime that has a regular numbered iPhone (or the named `device_type`), not simply the newest one. A lease or boot checks the RAM budget against a fresh simulator listing. No field changed meaning. |
 | 0.1 (additive) | #123 (D23): `ImageRef` (each `image.list` entry, `Device.image`) gains optional `minor` (`android-36.1` → 1, `android-37.0` → 0) and `suffix` (`android-37.2-beta3` → `beta3`), both absent when the package has none, so existing JSON reads and writes the same and `api` stays the API level. `image.list` now includes API 37 and minor versions; previews and `-extN` builds stay out. The `image` selector of `device.create` and `image.install` accepts `36.1`, `37.0:google_apis`, `37.2-beta3:…`, and a bare `37` finds `android-37.0`. `image.install` also installs the latest `emulator` (and `platform-tools` when Jidr's SDK has none) into Jidr's SDK when the image's listed minimum emulator is newer than the one in use (Android 17 images need 37.2); they appear in its `installed` list. No existing field changed meaning. |
+| 0.1 (additive) | #128 (D51): slim iOS simulators. New `simulator.slim {device, force?}` and `simulator.unslim {device, force?}` (long-running) → `{udid, slim, changed, services, simulator}` (`services`: how many `launchctl` changes were made; with `changed: false` there was no reboot). A runtime older than iOS 18.5, or another platform, is `usage` with `details.reason: "slim_unsupported"`; read-back changes lost at the reboot are `sdk` with `details.lost`. `simulator.create` and `simulator.lease` gain `slim`; `simulator.clone` gains `slim` and `force` and **becomes long-running** (it answers with a job, which `jidr-client`, the CLI and MCP follow). `Simulator` gains `slim` (bool). `simulator.erase` clears it. The `simulator.changed` event gains `slim` when slimming changed it. `host.budget` counts a booted simulator at max(1024 MB slim or 4096 MB stock, its measured footprint) and fills its `measured_mb`, which used to be absent. Admission of a slim boot or lease needs 1024 MB. No other field changed meaning. |

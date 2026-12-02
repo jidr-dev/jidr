@@ -47,6 +47,7 @@ fn sims(v: &Value) -> String {
                 s(x, "name"),
                 s(x, "runtime"),
                 owner(x),
+                if x["slim"] == true { "slim" } else { "" }.into(),
             ]
         })
         .collect();
@@ -54,7 +55,7 @@ fn sims(v: &Value) -> String {
         return "No simulators. Create one with `jidr sim create <name>` or `jidr sim lease`."
             .into();
     }
-    table(&["UDID", "STATE", "NAME", "RUNTIME", "JIDR"], rows)
+    table(&["UDID", "STATE", "NAME", "RUNTIME", "JIDR", "SLIM"], rows)
 }
 
 fn sim(v: &Value) -> String {
@@ -64,6 +65,7 @@ fn sim(v: &Value) -> String {
         format!("State:    {}", s(v, "state")),
         format!("Runtime:  {}", s(v, "runtime")),
         format!("Type:     {}", s(v, "device_type")),
+        format!("Slim:     {}", if v["slim"] == true { "yes" } else { "no" }),
     ];
     let who = owner(v);
     if !who.is_empty() {
@@ -83,6 +85,22 @@ fn sim(v: &Value) -> String {
         lines.push(format!("Note:     {h}"));
     }
     lines.join("\n")
+}
+
+/// `jidr sim slim|unslim` (D51).
+async fn slim(c: &Client, out: Out, method: &str, d: &str, force: bool) -> JidrResult<()> {
+    let v = exec(c, out, method, json!({ "device": d, "force": force })).await?;
+    out.ok(&v, |v| {
+        let name = s(&v["simulator"], "name");
+        let n = &v["services"];
+        match (v["slim"] == true, v["changed"] == true) {
+            (true, true) => format!("{name} is slim: {n} background services turned off."),
+            (true, false) => format!("{name} is already slim."),
+            (false, true) => format!("{name} is back to stock: {n} background services turned on."),
+            (false, false) => format!("{name} isn't slim."),
+        }
+    });
+    Ok(())
 }
 
 pub async fn run(c: &Client, out: Out, cmd: SimCmd) -> JidrResult<()> {
@@ -136,12 +154,13 @@ pub async fn run(c: &Client, out: Out, cmd: SimCmd) -> JidrResult<()> {
             device_type,
             runtime,
             boot,
+            slim,
         } => {
             let v = exec(
                 c,
                 out,
                 "simulator.create",
-                json!({ "name": name, "device_type": device_type, "runtime": runtime, "boot": boot }),
+                json!({ "name": name, "device_type": device_type, "runtime": runtime, "boot": boot, "slim": slim }),
             )
             .await?;
             out.ok(&v, |v| {
@@ -153,6 +172,7 @@ pub async fn run(c: &Client, out: Out, cmd: SimCmd) -> JidrResult<()> {
             runtime,
             name,
             ttl,
+            slim,
             force,
         } => {
             let ttl_s = parse_duration(&ttl).map_err(JidrError::usage)?;
@@ -160,7 +180,7 @@ pub async fn run(c: &Client, out: Out, cmd: SimCmd) -> JidrResult<()> {
                 c,
                 out,
                 "simulator.lease",
-                json!({ "device_type": device_type, "runtime": runtime, "name": name, "ttl_s": ttl_s, "force": force }),
+                json!({ "device_type": device_type, "runtime": runtime, "name": name, "ttl_s": ttl_s, "slim": slim, "force": force }),
             )
             .await?;
             out.ok(&v, |v| s(v, "udid"));
@@ -196,18 +216,20 @@ pub async fn run(c: &Client, out: Out, cmd: SimCmd) -> JidrResult<()> {
                 }
             });
         }
-        SimCmd::Clone { sim: d, name } => {
+        SimCmd::Clone { sim: d, name, slim } => {
             let v = exec(
                 c,
                 out,
                 "simulator.clone",
-                json!({ "device": d, "name": name }),
+                json!({ "device": d, "name": name, "slim": slim }),
             )
             .await?;
             out.ok(&v, |v| {
                 format!("Created {} ({}).", s(v, "name"), s(v, "udid"))
             });
         }
+        SimCmd::Slim { sim: d, force } => slim(c, out, "simulator.slim", &d, force).await?,
+        SimCmd::Unslim { sim: d, force } => slim(c, out, "simulator.unslim", &d, force).await?,
         SimCmd::Rename { sim: d, name } => {
             let v = exec(
                 c,

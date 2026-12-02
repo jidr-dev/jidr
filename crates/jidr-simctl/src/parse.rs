@@ -232,9 +232,37 @@ pub fn version_key(v: &str) -> Vec<u32> {
     v.split('.').map(|p| p.parse().unwrap_or(0)).collect()
 }
 
+/// `launchctl print-disabled system`: the labels whose line ends in
+/// `=> disabled` (`=> true` on older launchd). `=> enabled` lines are
+/// overrides that were turned back on.
+pub fn disabled_services(text: &str) -> std::collections::BTreeSet<String> {
+    text.lines()
+        .filter_map(|line| {
+            let (label, state) = line.split_once("=>")?;
+            let state = state.trim();
+            (state.starts_with("disabled") || state.starts_with("true"))
+                .then(|| label.trim().trim_matches('"').to_string())
+        })
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn print_disabled() {
+        // As iOS 26.1 prints it (Xcode 27.1).
+        let d = disabled_services(
+            "\n\tdisabled services = {\n\t\t\"com.apple.searchd\" => disabled\n\t\t\"com.apple.tipsd\" => enabled\n\t\t\"com.apple.newsd\" => true\n\t}\n",
+        );
+        assert_eq!(
+            d.into_iter().collect::<Vec<_>>(),
+            ["com.apple.newsd", "com.apple.searchd"]
+        );
+        assert!(disabled_services("\n\tdisabled services = (no disabled services)\n").is_empty());
+    }
 
     const DEVICES: &str = r#"{"devices":{
       "com.apple.CoreSimulator.SimRuntime.iOS-26-1":[

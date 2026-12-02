@@ -27,11 +27,21 @@ export component SidebarSim inherits Rectangle {
         icon: Icons.wand-sparkles;
         text: @tr("Agent");
     }
+    property <length> badges: (sim.agent ? badge.width + 6px : 0px) + (sim.slim ? slim-badge.width + 6px : 0px);
+    slim-badge := Pill {
+        visible: sim.slim;
+        x: Theme.rtl ? 8px + (sim.agent ? badge.width + 6px : 0px) : parent.width - 8px - self.width - (sim.agent ? badge.width + 6px : 0px);
+        y: 8px;
+        small: true;
+        tone: Tone.positive;
+        icon: Icons.minimize-2;
+        text: @tr("Slim");
+    }
     T {
-        x: Theme.rtl ? (sim.agent ? badge.x + badge.width + 6px : 8px) : 8px;
+        x: Theme.rtl ? 8px + root.badges : 8px;
         y: 8px;
         height: 20px;
-        width: parent.width - 22px - (sim.agent ? badge.width : 0px);
+        width: parent.width - 16px - root.badges;
         text: sim.name;
         role: Role.label;
         font-weight: 600;
@@ -83,13 +93,14 @@ component H inherits T {
 /// A selected simulator in the library.
 export component SimDetail inherits Rectangle {
     in property <SimVm> sim;
-    /// "sim-open", "simulator", "screenshot", "boot", "shutdown", "delete".
+    /// "sim-open", "simulator", "screenshot", "boot", "shutdown", "slim",
+    /// "unslim", "delete".
     callback action(string);
     background: Theme.surface-base;
     property <length> px: 32px;
     property <length> cw: self.width - 2 * px;
     Scroll {
-        content-height: 520px;
+        content-height: 546px;
         sil := Rectangle {
             x: Theme.rtl ? px + cw - self.width : px;
             y: 28px;
@@ -172,6 +183,11 @@ export component SimDetail inherits Rectangle {
                 icon: Icons.wand-sparkles;
                 text: sim.lease;
             }
+            if sim.slim: Pill {
+                tone: Tone.positive;
+                icon: Icons.minimize-2;
+                text: @tr("Slim");
+            }
         }
         T {
             x: tx;
@@ -187,7 +203,7 @@ export component SimDetail inherits Rectangle {
             x: px;
             y: 172px;
             width: cw;
-            height: 152px;
+            height: 178px;
             H {
                 x: 16px;
                 y: 14px;
@@ -204,27 +220,34 @@ export component SimDetail inherits Rectangle {
                 KV { key: @tr("Device"); value: sim.device-type; key-width: 96px; }
                 KV { key: @tr("UDID"); value: sim.udid; mono: true; key-width: 96px; }
                 KV { key: @tr("Created by"); value: sim.owner; key-width: 96px; }
+                KV {
+                    key: @tr("Services");
+                    value: sim.slim ? @tr("Slim: about 170 background services off (about 1 GB of RAM)") : @tr("All on (about 4 GB of RAM)");
+                    key-width: 96px;
+                }
             }
         }
 
         H {
             x: Theme.rtl ? px + cw - self.preferred-width : px;
-            y: 352px;
+            y: 378px;
             width: self.preferred-width;
             text: @tr("Tools");
         }
         HorizontalLayout {
             x: Theme.rtl ? px + cw - self.preferred-width : px;
-            y: 382px;
+            y: 408px;
             height: 30px;
             spacing: 8px;
             if sim.booted: Button { has-icon: true; icon: Icons.camera; text: @tr("Screenshot"); clicked => { root.action("screenshot"); } }
             if sim.booted: Button { has-icon: true; icon: Icons.power; text: @tr("Shut down"); clicked => { root.action("shutdown"); } }
+            if !sim.busy && !sim.slim && sim.can-slim: Button { has-icon: true; icon: Icons.minimize-2; text: @tr("Slim…"); clicked => { root.action("slim"); } }
+            if !sim.busy && sim.slim: Button { has-icon: true; icon: Icons.maximize-2; text: @tr("Unslim…"); clicked => { root.action("unslim"); } }
             if sim.jidr-owned: Button { has-icon: true; kind: ButtonKind.tertiary; icon: Icons.trash-2; text: @tr("Delete…"); clicked => { root.action("delete"); } }
         }
         T {
             x: px;
-            y: 426px;
+            y: 452px;
             width: cw;
             height: 36px;
             text: @tr("Agents get their own simulator with the simulator_lease MCP tool or `jidr sim lease`; it's deleted when their session ends.");
