@@ -1292,6 +1292,46 @@ msgid "Shut down {}"
 msgstr ""
 
 #: src/simulators.rs
+msgid "Slim {}?"
+msgstr ""
+
+#: src/simulators.rs
+msgid "It reboots, and about 170 background services it doesn't need for testing stay off (Siri, Spotlight, iCloud, widgets, Photos analysis…), so it uses about 1 GB of RAM instead of 4. Unslim it to turn them back on."
+msgstr ""
+
+#: src/simulators.rs
+msgid "Slim it"
+msgstr ""
+
+#: src/simulators.rs
+msgid "Unslim {}?"
+msgstr ""
+
+#: src/simulators.rs
+msgid "It reboots with all its background services on, and uses about 4 GB of RAM again."
+msgstr ""
+
+#: src/simulators.rs
+msgid "Unslim"
+msgstr ""
+
+#: src/simulators.rs
+msgid "Slimming {}… (a few minutes)"
+msgstr ""
+
+#: src/simulators.rs
+msgid "Unslimming {}…"
+msgstr ""
+
+#: src/simulators.rs
+msgid "{} is slim"
+msgstr ""
+
+#: src/simulators.rs
+msgid "{} is back to stock"
+msgstr ""
+
+#: src/simulators.rs
 msgid "An agent is using it: its lease ends and its session loses the simulator. Its apps and data are deleted."
 msgstr ""
 
@@ -2220,6 +2260,10 @@ msgid "Agent"
 msgstr ""
 
 #: ui/simulators.slint
+msgid "Slim"
+msgstr ""
+
+#: ui/simulators.slint
 msgid "Simulators"
 msgstr ""
 
@@ -2252,7 +2296,27 @@ msgid "Created by"
 msgstr ""
 
 #: ui/simulators.slint
+msgid "Services"
+msgstr ""
+
+#: ui/simulators.slint
+msgid "Slim: about 170 background services off (about 1 GB of RAM)"
+msgstr ""
+
+#: ui/simulators.slint
+msgid "All on (about 4 GB of RAM)"
+msgstr ""
+
+#: ui/simulators.slint
 msgid "Shut down"
+msgstr ""
+
+#: ui/simulators.slint
+msgid "Slim…"
+msgstr ""
+
+#: ui/simulators.slint
+msgid "Unslim…"
 msgstr ""
 
 #: ui/simulators.slint
