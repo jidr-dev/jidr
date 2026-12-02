@@ -139,6 +139,13 @@ struct SimLeaseArgs {
     /// this MCP session ends (plus 2 minutes).
     #[serde(default)]
     ttl_s: Option<u64>,
+    /// Slim it (default true): about 170 background services an app test
+    /// doesn't need (Siri, Spotlight, iCloud, widgets…) are off, so it uses
+    /// about 1 GB instead of 4 and more agents fit on this Mac. Needs iOS
+    /// 18.5 or later; pass false for push from APNs, StoreKit, iCloud or
+    /// Siri.
+    #[serde(default)]
+    slim: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -399,7 +406,7 @@ impl JidrMcp {
             ),
             tool::<SimLeaseArgs>(
                 "simulator_lease",
-                "Get your own fresh iOS simulator (needs Xcode on this Mac): created and booted for you, with input ready (a minute or two; up to several minutes the first time or on a busy Mac). Returns its UDID; pass that as `device` to screenshot/tap/swipe/type_text/press_key/ui_dump, never another simulator's. It's deleted when this session ends; call simulator_release when done. Other simulator.* commands (install, launch, open_url, location, appearance, privacy…) go through command_run.",
+                "Get your own fresh iOS simulator (needs Xcode on this Mac): created, booted and slimmed for you (about 1 GB of RAM; `slim: false` for a stock one), with input ready (a few minutes; longer the first time or on a busy Mac). Returns its UDID; pass that as `device` to screenshot/tap/swipe/type_text/press_key/ui_dump, never another simulator's. It's deleted when this session ends; call simulator_release when done. Other simulator.* commands (install, launch, open_url, location, appearance, privacy…) go through command_run.",
                 ToolAnnotations::new()
                     .read_only(false)
                     .destructive(false)
@@ -673,6 +680,7 @@ impl JidrMcp {
                         "device_type": a.device_type,
                         "runtime": a.runtime,
                         "ttl_s": a.ttl_s,
+                        "slim": a.slim.unwrap_or(true),
                     })),
                     timeout_s: Some(900),
                 };
