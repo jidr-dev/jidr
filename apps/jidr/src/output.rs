@@ -109,6 +109,20 @@ fn hint(e: &JidrError) -> Option<&'static str> {
     }
 }
 
+/// An image as a `--image` selector: `35:google_apis`, `37.0:google_apis`,
+/// from a serialized `ImageRef` (#123: with its minor version and suffix).
+pub fn image_selector(i: &Value) -> String {
+    let minor = i["minor"]
+        .as_u64()
+        .map(|m| format!(".{m}"))
+        .unwrap_or_default();
+    let suffix = i["suffix"]
+        .as_str()
+        .map(|x| format!("-{x}"))
+        .unwrap_or_default();
+    format!("{}{minor}{suffix}:{}", i["api"], s(i, "tag"))
+}
+
 fn s(v: &Value, key: &str) -> String {
     match v.get(key) {
         Some(Value::String(x)) => x.clone(),
@@ -159,7 +173,7 @@ pub fn devices(v: &Value) -> String {
                     vec![
                         s(d, "name"),
                         device_status(d),
-                        format!("{}:{}", d["image"]["api"], s(&d["image"], "tag")),
+                        image_selector(&d["image"]),
                         s(&d["root"], "mode"),
                         s(&d["runtime"], "adb_serial"),
                     ]
@@ -286,11 +300,10 @@ pub fn budget(v: &Value) -> String {
 
 pub fn device(d: &Value) -> String {
     format!(
-        "{}  {}  {}:{}  root {}{}",
+        "{}  {}  {}  root {}{}",
         s(d, "name"),
         device_status(d),
-        d["image"]["api"],
-        s(&d["image"], "tag"),
+        image_selector(&d["image"]),
         s(&d["root"], "mode"),
         d["runtime"]["adb_serial"]
             .as_str()
@@ -307,7 +320,7 @@ pub fn images(v: &Value) -> String {
                 .map(|i| {
                     let size = i["size"].as_u64().unwrap_or(0);
                     vec![
-                        format!("{}:{}", i["api"], s(i, "tag")),
+                        image_selector(i),
                         s(i, "abi"),
                         s(i, "revision"),
                         if size > 0 {
@@ -746,5 +759,24 @@ mod tests {
         assert!(t.contains("crashed (boom)"));
         assert!(t.contains("35:google_apis"));
         assert!(devices(&json!([])).contains("No devices"));
+    }
+
+    /// #123: the selector keeps the minor version and suffix, so it can be
+    /// passed back to `--image`.
+    #[test]
+    fn image_selectors_keep_minor_versions() {
+        let sel = |v: Value| image_selector(&v);
+        assert_eq!(
+            sel(json!({"api": 35, "tag": "google_apis"})),
+            "35:google_apis"
+        );
+        assert_eq!(
+            sel(json!({"api": 37, "minor": 0, "tag": "google_apis"})),
+            "37.0:google_apis"
+        );
+        assert_eq!(
+            sel(json!({"api": 37, "minor": 2, "suffix": "beta3", "tag": "google_apis_ps16k"})),
+            "37.2-beta3:google_apis_ps16k"
+        );
     }
 }

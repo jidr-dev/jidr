@@ -265,6 +265,8 @@ impl AvdManager {
             ("hw.sdCard", "no".into()),
             ("image.sysdir.1", i.sysdir()),
             ("tag.id", i.tag.clone()),
+            // The API level alone, also for `android-37.0` images: the
+            // emulator reads the image's own level from its build.prop.
             ("target", format!("android-{}", i.api)),
             ("PlayStore.enabled", i.tag.contains("playstore").to_string()),
             ("disk.dataPartition.size", format!("{}M", p.data_mb)),
@@ -333,17 +335,7 @@ impl AvdManager {
     pub fn info(&self, name: &str) -> JidrResult<AvdInfo> {
         let dir = self.require(name)?;
         let c = ConfigIni::read(&dir.join("config.ini"))?;
-        let image = c.get("image.sysdir.1").and_then(|s| {
-            let parts: Vec<&str> = s.trim_end_matches('/').split('/').collect();
-            match parts.as_slice() {
-                ["system-images", api, tag, abi] => Some(ImageRef {
-                    api: api.strip_prefix("android-")?.parse().ok()?,
-                    tag: tag.to_string(),
-                    abi: abi.to_string(),
-                }),
-                _ => None,
-            }
-        });
+        let image = c.get("image.sysdir.1").and_then(ImageRef::parse_sysdir);
         Ok(AvdInfo {
             name: name.to_string(),
             display_name: c.get("avd.ini.displayname").map(str::to_string),
@@ -799,13 +791,30 @@ odd=no-spaces
             name: name.into(),
             display_name: format!("{name} display"),
             profile: profile(),
-            image: ImageRef {
-                api: 31,
-                tag: "google_apis".into(),
-                abi: "arm64-v8a".into(),
-            },
+            image: ImageRef::new(31, "google_apis", "arm64-v8a"),
             overrides: BTreeMap::from([("hw.keyboard".to_string(), "no".to_string())]),
         }
+    }
+
+    /// #123: an `android-37.1` image keeps its minor version in the AVD.
+    #[test]
+    fn create_with_a_minor_version_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = AvdManager::new(dir.path());
+        let image = ImageRef::with_version("37.1", "google_apis_ps16k", "arm64-v8a").unwrap();
+        let info = m
+            .create(&AvdSpec {
+                image: image.clone(),
+                ..spec("m1")
+            })
+            .unwrap();
+        assert_eq!(info.image, Some(image));
+        let c = m.config("m1").unwrap();
+        assert_eq!(
+            c.get("image.sysdir.1"),
+            Some("system-images/android-37.1/google_apis_ps16k/arm64-v8a/")
+        );
+        assert_eq!(c.get("target"), Some("android-37"));
     }
 
     #[test]

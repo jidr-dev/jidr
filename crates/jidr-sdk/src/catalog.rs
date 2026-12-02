@@ -1,5 +1,8 @@
 //! The system-image catalog shown to users: remote listings merged with what
 //! is installed, filtered to the host ABI and the supported API range (D23).
+//! Minor versions (`android-36.1`, `android-37.0`) and 16 KB page-size tags
+//! (`google_apis_ps16k`) are listed like any image; previews (`-betaN`) and
+//! SDK-extension builds (`-extN`) aren't (#123).
 
 use std::collections::BTreeMap;
 
@@ -31,7 +34,7 @@ impl Default for CatalogFilter {
 impl CatalogFilter {
     fn accepts(&self, image: &ImageRef) -> bool {
         image.abi == self.abi
-            && match Support::for_api(image.api) {
+            && match image.support() {
                 Support::Supported => true,
                 Support::BestEffort => self.include_best_effort,
                 Support::Unsupported => false,
@@ -61,7 +64,7 @@ pub fn image_catalog(repo: &Repository, sdks: &SdkSet, filter: &CatalogFilter) -
                     image: image.clone(),
                     display: pkg.display.clone(),
                     revision: pkg.revision.to_string(),
-                    support: Support::for_api(image.api),
+                    support: image.support(),
                     size: pkg.archive_for_host().map(|a| a.size).unwrap_or(0),
                     license: pkg.license.clone(),
                     installed_in: None,
@@ -78,9 +81,9 @@ pub fn image_catalog(repo: &Repository, sdks: &SdkSet, filter: &CatalogFilter) -
             .filter(|i| filter.accepts(i))
         {
             let entry = by_ref.entry(image.clone()).or_insert_with(|| SystemImage {
-                display: format!("Android API {} ({})", image.api, image.tag),
+                display: format!("Android API {} ({})", image.version(), image.tag),
                 revision: String::new(),
-                support: Support::for_api(image.api),
+                support: image.support(),
                 size: 0,
                 license: None,
                 installed_in: None,
@@ -157,11 +160,7 @@ mod tests {
     fn installed_images_show_offline() {
         let dir = tempfile::tempdir().unwrap();
         let studio = dir.path().join("studio");
-        let img = ImageRef {
-            api: 31,
-            tag: "google_apis".into(),
-            abi: "arm64-v8a".into(),
-        };
+        let img = ImageRef::new(31, "google_apis", "arm64-v8a");
         let d = studio.join(img.sysdir());
         std::fs::create_dir_all(&d).unwrap();
         for f in ["source.properties", "system.img", "ramdisk.img"] {
@@ -189,5 +188,72 @@ mod tests {
         );
         let missing = ImageRef { api: 30, ..img };
         assert_eq!(pristine_ramdisk_sha256(&sdks, &missing), None);
+    }
+
+    /// Regression (#123): Android 16 QPR2 (`android-36.1`) and Android 17
+    /// (`android-37.0`) were dropped from the catalog. Package names as in
+    /// Google's arm64 listings.
+    #[test]
+    fn keeps_minor_versions_and_drops_previews() {
+        let pkg = |p: &str| {
+            format!(
+                r#"<remotePackage path="system-images;android-{p};arm64-v8a"><revision><major>1</major></revision><archives/></remotePackage>"#
+            )
+        };
+        let xml = format!(
+            "<r>{}</r>",
+            [
+                "36;google_apis",
+                "36.1;google_apis",
+                "36.1;google_apis_ps16k",
+                "36-ext19;google_apis",
+                "37.0;google_apis",
+                "37.0;default",
+                "37.1;google_apis_playstore_ps16k",
+                "37.2;google_apis_ps16k",
+                "37.2-beta3;google_apis_ps16k",
+                "38.0;google_apis",
+            ]
+            .map(pkg)
+            .join("")
+        );
+        let repo = Repository::parse(&xml, "file:///x.xml").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let sdks = SdkSet {
+            private: Sdk::private(&JidrPaths::under(dir.path())),
+            studio: None,
+        };
+        let filter = CatalogFilter {
+            abi: "arm64-v8a".into(),
+            include_best_effort: true,
+            max_channel: 0,
+        };
+        let cat = image_catalog(&repo, &sdks, &filter);
+        let listed: Vec<String> = cat
+            .iter()
+            .map(|i| format!("{};{}", i.image.version(), i.image.tag))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                "37.2;google_apis_ps16k",
+                "37.1;google_apis_playstore_ps16k",
+                "37.0;google_apis",
+                "37.0;default",
+                "36.1;google_apis_ps16k",
+                "36.1;google_apis",
+                "36;google_apis",
+            ]
+        );
+        assert!(cat.iter().all(|i| i.support == Support::Supported));
+        // An installed preview isn't offered either.
+        let beta = ImageRef::with_version("37.2-beta3", "google_apis_ps16k", "arm64-v8a").unwrap();
+        let d = sdks.private.image_dir(&beta);
+        std::fs::create_dir_all(&d).unwrap();
+        for f in ["source.properties", "system.img", "ramdisk.img"] {
+            std::fs::write(d.join(f), b"x").unwrap();
+        }
+        assert_eq!(sdks.private.installed_images(), [beta]);
+        assert_eq!(image_catalog(&Repository::default(), &sdks, &filter), []);
     }
 }

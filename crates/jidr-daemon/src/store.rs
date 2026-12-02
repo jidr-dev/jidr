@@ -172,11 +172,7 @@ mod tests {
             name: name.into(),
             avd: name.replace(' ', "_"),
             profile: "phone-6.1-fhd".into(),
-            image: ImageRef {
-                api: 35,
-                tag: "google_apis".into(),
-                abi: "arm64-v8a".into(),
-            },
+            image: ImageRef::new(35, "google_apis", "arm64-v8a"),
             sdk_root: "/sdk".into(),
             root: Default::default(),
             agent_owned: false,

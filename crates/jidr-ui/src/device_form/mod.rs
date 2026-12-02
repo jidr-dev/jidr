@@ -10,24 +10,27 @@ use crate::model::{self, DeviceInfo};
 use crate::{DeviceForm, ImageRowVm, OptionVm, RootChoice};
 
 /// Images users can pick: supported or best-effort API levels (D23),
-/// newest first, Google APIs before Play Store before AOSP.
+/// newest first (`37.0` before `36.1` before `36`), Google APIs before Play
+/// Store before AOSP, each before its 16 KB page-size twin.
 pub fn sorted_images(images: &[SystemImage]) -> Vec<SystemImage> {
     let mut v: Vec<SystemImage> = images
         .iter()
         .filter(|i| i.support != Support::Unsupported)
         .cloned()
         .collect();
-    let tag_rank = |t: &str| match t {
-        "google_apis" => 0,
-        "google_apis_playstore" => 1,
-        "default" => 2,
-        _ => 3,
+    let tag_rank = |i: &jidr_core::ImageRef| {
+        let base = match i.tag.strip_suffix("_ps16k").unwrap_or(&i.tag) {
+            "google_apis" => 0,
+            "google_apis_playstore" => 1,
+            "default" => 2,
+            _ => 3,
+        };
+        (base, i.is_16k())
     };
     v.sort_by(|a, b| {
-        b.image
-            .api
-            .cmp(&a.image.api)
-            .then(tag_rank(&a.image.tag).cmp(&tag_rank(&b.image.tag)))
+        (b.image.api, b.image.minor)
+            .cmp(&(a.image.api, a.image.minor))
+            .then(tag_rank(&a.image).cmp(&tag_rank(&b.image)))
     });
     v
 }
@@ -44,7 +47,7 @@ fn install_job<'a>(img: &SystemImage, jobs: &'a [Job]) -> Option<&'a Job> {
 pub fn image_label(img: &SystemImage) -> String {
     format!(
         "{} · {}",
-        model::android_label(img.image.api),
+        model::image_android_label(&img.image),
         model::image_tag(&img.image)
     )
 }
@@ -450,11 +453,7 @@ mod tests {
 
     fn img(api: u32, tag: &str, installed: bool) -> SystemImage {
         SystemImage {
-            image: ImageRef {
-                api,
-                tag: tag.into(),
-                abi: "arm64-v8a".into(),
-            },
+            image: ImageRef::new(api, tag, "arm64-v8a"),
             display: String::new(),
             revision: "1".into(),
             support: Support::for_api(api),
@@ -488,6 +487,39 @@ mod tests {
                 "Android 15 · API 35 · Google APIs",
                 "Android 15 · API 35 · Play Store",
                 "Android 13 · API 33 · Play Store"
+            ]
+        );
+    }
+
+    /// #123: minor versions sort and read as their full API version, and a
+    /// 16 KB page-size image follows its regular twin.
+    #[test]
+    fn minor_versions_and_16k_images_sort_and_label() {
+        let v = |version: &str, tag: &str| {
+            let image = ImageRef::with_version(version, tag, "arm64-v8a").unwrap();
+            SystemImage {
+                support: image.support(),
+                image,
+                ..img(0, tag, false)
+            }
+        };
+        let sorted = sorted_images(&[
+            v("36", "google_apis"),
+            v("36.1", "google_apis_ps16k"),
+            v("37.0", "google_apis_playstore"),
+            v("36.1", "google_apis"),
+            v("37.0", "google_apis"),
+            v("37.2-beta3", "google_apis_ps16k"),
+        ]);
+        let labels: Vec<_> = sorted.iter().map(image_label).collect();
+        assert_eq!(
+            labels,
+            [
+                "Android 17 · API 37.0 · Google APIs",
+                "Android 17 · API 37.0 · Play Store",
+                "Android 16 · API 36.1 · Google APIs",
+                "Android 16 · API 36.1 · Google APIs · 16 KB",
+                "Android 16 · API 36 · Google APIs",
             ]
         );
     }

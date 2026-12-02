@@ -45,11 +45,12 @@ fn test_image() -> String {
     })
 }
 
-/// The image's API level (`JIDR_TEST_API`, default 31 like the image).
+/// The image's API level (`JIDR_TEST_API`, default 31 like the image); `37`
+/// for a minor version such as `37.0`.
 fn test_api() -> u32 {
     std::env::var("JIDR_TEST_API")
         .ok()
-        .and_then(|a| a.parse().ok())
+        .and_then(|a| a.split('.').next()?.parse().ok())
         .unwrap_or(31)
 }
 

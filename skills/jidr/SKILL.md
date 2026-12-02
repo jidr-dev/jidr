@@ -27,7 +27,7 @@ jidr -q device create Phone --image 35 --profile phone-6.1-fhd --agent-owned
 jidr -q device start Phone --timeout 300    # waits for boot, prints the line with the adb serial
 ```
 
-- `--image` takes `35`, `35:google_apis`, `35:google_apis_playstore` or a full `system-images;…` package.
+- `--image` takes `35`, `35:google_apis`, `35:google_apis_playstore` or a full `system-images;…` package. Android 17 is `37` (or `37.0`); point releases have a minor version, like `36.1` or `37.1:google_apis_ps16k` (16 KB page size). `jidr image list` prints what to pass.
 - `--agent-owned` marks the device as yours, so you (or the MCP server) may delete it later (D5).
 - Installing a new image downloads 1–2 GB and needs the user to accept Google's SDK license. Ask before `jidr image install`, and never pass `--accept-licenses` for them.
 

@@ -6,11 +6,12 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::emulator::{Emu, name};
+use common::emulator::{Emu, name, test_image};
 use serde_json::json;
 
 /// The lean profile boots the test image (API 35 by default) and stays under
-/// 4.5 GB of host memory; the daemon measures it and keeps the peak.
+/// 4.5 GB of host memory (5 GB from Android 17); the daemon measures it and
+/// keeps the peak.
 #[tokio::test(flavor = "multi_thread")]
 async fn budget_lean_footprint() {
     let h = Emu::start().await;
@@ -38,7 +39,10 @@ async fn budget_lean_footprint() {
     // The daemon's own 30 s sampler may have caught a higher sample.
     let stored = d["footprint_mb"].as_u64().unwrap_or(0);
     assert!(stored >= peak, "stored {stored} < sampled {peak}");
-    assert!(stored <= 4608, "lean device used {stored} MB (> 4.5 GB)");
+    // Android 17 (API 37) peaked at 4.7–4.9 GB on CI's x86_64 KVM runners,
+    // where API 35 stays under 4.5 GB (#123).
+    let cap = if test_image().api >= 37 { 5120 } else { 4608 };
+    assert!(stored <= cap, "lean device used {stored} MB (> {cap} MB)");
     c.ok("device.delete", json!({ "device": lean })).await;
     h.stop().await;
 }

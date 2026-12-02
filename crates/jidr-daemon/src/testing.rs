@@ -16,11 +16,7 @@ use crate::{Daemon, DaemonConfig};
 /// The image the fake SDK provides (API 35 `google_apis`, host ABI), plus its
 /// Play Store twin.
 pub fn fake_image() -> ImageRef {
-    ImageRef {
-        api: 35,
-        tag: "google_apis".into(),
-        abi: jidr_sdk::host::host_abi().into(),
-    }
+    ImageRef::new(35, "google_apis", jidr_sdk::host::host_abi())
 }
 
 fn write_exec(path: &Path, body: &str) -> std::io::Result<()> {
