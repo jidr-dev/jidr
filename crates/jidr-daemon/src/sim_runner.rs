@@ -15,6 +15,8 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use jidr_core::{JidrError, JidrResult};
@@ -213,12 +215,18 @@ pub struct Screen {
 }
 
 /// A running runner on one simulator.
+///
+/// xcodebuild outlives the runner's app (`simctl install` over it kills the
+/// app, for one), so a running xcodebuild alone doesn't mean the runner is
+/// there: a closed connection counts as dead too.
 pub struct Runner {
     child: Mutex<Option<Child>>,
     conn: Mutex<Conn>,
     pub port: u16,
     last_used: std::sync::Mutex<Instant>,
     screen: std::sync::Mutex<Option<Screen>>,
+    /// The connection closed or broke; set once, never cleared.
+    closed: AtomicBool,
 }
 
 impl std::fmt::Debug for Runner {
@@ -231,6 +239,7 @@ struct Conn {
     reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
     writer: tokio::net::tcp::OwnedWriteHalf,
     next: u64,
+    closed: bool,
 }
 
 impl Conn {
@@ -238,15 +247,33 @@ impl Conn {
         let stream = TcpStream::connect(("127.0.0.1", port))
             .await
             .map_err(|e| JidrError::unexpected(format!("runner connect: {e}")))?;
-        let (r, w) = stream.into_split();
-        let mut c = Self {
-            reader: BufReader::new(r),
-            writer: w,
-            next: 1,
-        };
+        let mut c = Self::new(stream);
         c.request("ping", json!({}), Some(token), Duration::from_secs(10))
             .await?;
         Ok(c)
+    }
+
+    fn new(stream: TcpStream) -> Self {
+        let (r, w) = stream.into_split();
+        Self {
+            reader: BufReader::new(r),
+            writer: w,
+            next: 1,
+            closed: false,
+        }
+    }
+
+    /// Whether the runner has already closed its end: EOF or an error is
+    /// waiting. Doesn't block or consume anything.
+    async fn peer_closed(&self) -> bool {
+        if !self.reader.buffer().is_empty() {
+            return false;
+        }
+        let stream: &TcpStream = self.reader.get_ref().as_ref();
+        let mut b = [0u8; 1];
+        let mut buf = tokio::io::ReadBuf::new(&mut b);
+        let peeked = std::future::poll_fn(|cx| Poll::Ready(stream.poll_peek(cx, &mut buf))).await;
+        matches!(peeked, Poll::Ready(Ok(0) | Err(_)))
     }
 
     async fn request(
@@ -264,8 +291,20 @@ impl Conn {
         }
         let mut line = req.to_string();
         line.push('\n');
+        const RESTART: &str = "Jidr starts a new runner on the next call";
+        if self.peer_closed().await {
+            self.closed = true;
+            return Err(JidrError::unexpected(format!(
+                "the simulator runner had quit (was its app reinstalled?); {RESTART}"
+            )));
+        }
+        if let Err(e) = self.writer.write_all(line.as_bytes()).await {
+            self.closed = true;
+            return Err(JidrError::unexpected(format!(
+                "simulator runner: {e}; {RESTART}"
+            )));
+        }
         let io = |e: std::io::Error| JidrError::unexpected(format!("simulator runner: {e}"));
-        self.writer.write_all(line.as_bytes()).await.map_err(io)?;
         let mut reply = String::new();
         loop {
             reply.clear();
@@ -277,11 +316,15 @@ impl Conn {
                         timeout.as_secs()
                     ))
                 })?
-                .map_err(io)?;
+                .map_err(|e| {
+                    self.closed = true;
+                    io(e)
+                })?;
             if n == 0 {
-                return Err(JidrError::unexpected(
-                    "the simulator runner closed the connection",
-                ));
+                self.closed = true;
+                return Err(JidrError::unexpected(format!(
+                    "the simulator runner closed the connection; {RESTART}"
+                )));
             }
             let v: Value = serde_json::from_str(reply.trim())
                 .map_err(|e| JidrError::unexpected(format!("simulator runner reply: {e}")))?;
@@ -360,19 +403,32 @@ impl Runner {
             tokio::time::sleep(Duration::from_millis(500)).await;
         };
         tracing::info!(%udid, port, ms = started.elapsed().as_millis() as u64, "simulator runner started");
-        Ok(Arc::new(Self {
+        Ok(Self::new(child, conn, port))
+    }
+
+    fn new(child: Child, conn: Conn, port: u16) -> Arc<Self> {
+        Arc::new(Self {
             child: Mutex::new(Some(child)),
             conn: Mutex::new(conn),
             port,
             last_used: std::sync::Mutex::new(Instant::now()),
             screen: std::sync::Mutex::new(None),
-        }))
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    /// The connection to the runner closed or broke.
+    pub fn closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
     }
 
     pub async fn call(&self, method: &str, params: Value) -> JidrResult<Value> {
         *self.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
         let mut c = self.conn.lock().await;
         let v = c.request(method, params, None, CALL_TIMEOUT).await;
+        if c.closed {
+            self.closed.store(true, Ordering::Relaxed);
+        }
         if method == "rotate" {
             *self.screen.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
@@ -401,7 +457,18 @@ impl Runner {
         Ok(s)
     }
 
+    /// xcodebuild is running and the runner hasn't closed the connection.
+    /// A connection busy with a call counts as open.
     pub async fn alive(&self) -> bool {
+        if self.closed() {
+            return false;
+        }
+        if let Ok(c) = self.conn.try_lock()
+            && c.peer_closed().await
+        {
+            self.closed.store(true, Ordering::Relaxed);
+            return false;
+        }
         let mut child = self.child.lock().await;
         match child.as_mut() {
             Some(c) => matches!(c.try_wait(), Ok(None)),
@@ -409,15 +476,23 @@ impl Runner {
         }
     }
 
-    /// Asks the runner to stop, then makes sure xcodebuild is gone.
+    /// Asks the runner to stop, then makes sure xcodebuild is gone. With
+    /// the connection gone there's no one to ask, and xcodebuild won't
+    /// exit by itself, so it's killed.
     pub async fn stop(&self) {
-        if let Ok(mut c) = tokio::time::timeout(Duration::from_secs(2), self.conn.lock()).await {
+        let ok = !self.closed();
+        if ok
+            && let Ok(mut c) = tokio::time::timeout(Duration::from_secs(2), self.conn.lock()).await
+        {
             let _ = c
                 .request("stop", json!({}), None, Duration::from_secs(5))
                 .await;
         }
-        if let Some(mut child) = self.child.lock().await.take()
-            && tokio::time::timeout(Duration::from_secs(15), child.wait())
+        let Some(mut child) = self.child.lock().await.take() else {
+            return;
+        };
+        if !ok
+            || tokio::time::timeout(Duration::from_secs(15), child.wait())
                 .await
                 .is_err()
         {
@@ -449,7 +524,17 @@ impl Runners {
         if r.alive().await {
             return Some(r);
         }
-        self.by_udid.lock().await.remove(udid);
+        let dead = {
+            let mut map = self.by_udid.lock().await;
+            match map.get(udid) {
+                Some(x) if Arc::ptr_eq(x, &r) => map.remove(udid),
+                _ => None,
+            }
+        };
+        if let Some(r) = dead {
+            tracing::info!(%udid, port = r.port, "simulator runner is gone, stopping it");
+            r.stop().await;
+        }
         None
     }
 
@@ -504,13 +589,13 @@ impl Runners {
         }
     }
 
-    /// Stops runners idle past [`IDLE`] or on simulators that aren't
-    /// booted any more.
+    /// Stops runners idle past [`IDLE`], on simulators that aren't booted
+    /// any more, or whose connection is gone.
     pub async fn sweep(&self, booted: &[String]) {
         let stale: Vec<(String, Arc<Runner>)> = {
             let map = self.by_udid.lock().await;
             map.iter()
-                .filter(|(u, r)| r.idle_for() > IDLE || !booted.contains(u))
+                .filter(|(u, r)| r.idle_for() > IDLE || !booted.contains(u) || r.closed())
                 .map(|(u, r)| (u.clone(), r.clone()))
                 .collect()
         };
@@ -600,6 +685,81 @@ mod tests {
     #[test]
     fn the_runner_gets_minutes_to_start() {
         assert!(START_TIMEOUT >= Duration::from_secs(600));
+    }
+
+    /// A fake runner with `sleep` as its xcodebuild. It answers `replies`
+    /// requests, then hangs up as the runner's app does when it dies: right
+    /// away, or once the next request arrives (`in_next_call`).
+    async fn fake_runner(replies: usize, in_next_call: bool) -> Arc<Runner> {
+        let l = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let mut s = BufReader::new(s);
+            for _ in 0..replies {
+                let mut line = String::new();
+                if s.read_line(&mut line).await.unwrap() == 0 {
+                    return;
+                }
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let reply = json!({ "id": req["id"],
+                    "result": { "width": 402.0, "height": 874.0, "scale": 3.0 } });
+                let reply = format!("{reply}\n");
+                s.get_mut().write_all(reply.as_bytes()).await.unwrap();
+            }
+            if in_next_call {
+                let mut line = String::new();
+                let _ = s.read_line(&mut line).await;
+            }
+        });
+        let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let xcodebuild = tokio::process::Command::new("sleep")
+            .arg("600")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        Runner::new(xcodebuild, Conn::new(stream), port)
+    }
+
+    // Regression: `jidr sim install` of the runner app over itself killed the
+    // app but not xcodebuild. Jidr kept handing out the dead runner, and
+    // every input call failed with "Broken pipe" until the simulator rebooted.
+    #[tokio::test]
+    async fn a_runner_whose_app_quit_is_stopped_and_replaced() {
+        let r = fake_runner(1, false).await;
+        assert_eq!(r.screen().await.unwrap().scale, 3.0);
+        let runners = Runners::default();
+        runners.by_udid.lock().await.insert("SIM".into(), r.clone());
+        // Let the reactor see the hang-up.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        assert!(runners.running("SIM").await.is_none(), "dead runner reused");
+        assert!(runners.by_udid.lock().await.is_empty());
+        assert!(r.closed());
+        assert!(r.child.lock().await.is_none(), "xcodebuild left running");
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_breaks_in_a_call_kills_the_runner() {
+        let r = fake_runner(0, true).await;
+        let err = r.call("tap", json!({ "x": 1, "y": 2 })).await.unwrap_err();
+        assert!(err.to_string().contains("closed the connection"), "{err}");
+        assert!(r.closed());
+        assert!(!r.alive().await);
+        r.stop().await;
+        assert!(r.child.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_working_runner_stays() {
+        let r = fake_runner(1, true).await;
+        let runners = Runners::default();
+        runners.by_udid.lock().await.insert("SIM".into(), r.clone());
+        assert!(runners.running("SIM").await.is_some());
+        assert_eq!(r.screen().await.unwrap().width, 402.0);
+        assert!(runners.running("SIM").await.is_some());
     }
 
     #[test]
