@@ -8,7 +8,7 @@
     "url": "https://github.com/jidr-dev/jidr",
     "source": "github"
   },
-  "version": "0.8.3",
+  "version": "0.9.0",
   "packages": [
     {
       "registryType": "mcpb",
