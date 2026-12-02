@@ -88,6 +88,11 @@ pub struct Simulator {
     pub agent_owned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease: Option<SimLease>,
+    /// Slimmed (D51): about 170 background services it doesn't need for
+    /// testing are off, so it uses about 1 GB instead of 4. As Jidr last
+    /// set or read it (`simulator.details` reads a booted one).
+    #[serde(default)]
+    pub slim: bool,
     /// The device's folder on this Mac (`…/CoreSimulator/Devices/<udid>/data`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_path: Option<std::path::PathBuf>,

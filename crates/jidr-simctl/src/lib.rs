@@ -558,10 +558,10 @@ impl Simctl {
         enable: &[&str],
         progress: &(dyn Fn(usize, usize) + Send + Sync),
     ) -> JidrResult<()> {
-        let mut pending: Vec<(&str, bool)> = disable
+        let mut pending: Vec<(String, bool)> = disable
             .iter()
-            .map(|l| (*l, true))
-            .chain(enable.iter().map(|l| (*l, false)))
+            .map(|l| (l.to_string(), true))
+            .chain(enable.iter().map(|l| (l.to_string(), false)))
             .collect();
         let total = pending.len();
         let mut done = 0;
@@ -574,8 +574,12 @@ impl Simctl {
                 tokio::time::sleep(Duration::from_secs(2 * pass)).await;
             }
             let mut changes = futures::stream::iter(std::mem::take(&mut pending))
-                .map(|(label, off)| async move {
-                    (label, off, self.set_service(udid, label, off).await)
+                .map(|(label, off)| {
+                    let (me, udid) = (self.clone(), udid.to_string());
+                    async move {
+                        let r = me.set_service(&udid, &label, off).await;
+                        (label, off, r)
+                    }
                 })
                 .buffer_unordered(LAUNCHCTL_WORKERS);
             while let Some((label, off, r)) = changes.next().await {

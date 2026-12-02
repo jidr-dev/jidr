@@ -1013,6 +1013,7 @@ mod tests {
             jidr_owned: owned,
             agent_owned: owned,
             lease: None,
+            slim: false,
             data_path: None,
             hint: None,
         };
