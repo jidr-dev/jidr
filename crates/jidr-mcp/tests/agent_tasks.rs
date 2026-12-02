@@ -76,6 +76,9 @@ fn find(xml: &str, label: &str) -> Option<(u32, u32)> {
 /// The app drawer's search field. Its label differs by image (Pixel
 /// launcher on arm64, Launcher3 on the x86_64 CI images), so an agent
 /// would fall back to "the text field" or "the thing with search in its id".
+/// Not the home screen's search widget (`search_container_workspace`): on
+/// Android 17 CI that widget was picked whenever the drawer hadn't opened,
+/// and tapping it opened a Google sign-in, then Calendar.
 fn find_search_field(xml: &str) -> Option<(u32, u32)> {
     find(xml, "Search your phone and more")
         .or_else(|| find(xml, "Search apps"))
@@ -86,7 +89,9 @@ fn find_search_field(xml: &str) -> Option<(u32, u32)> {
         })
         .or_else(|| {
             find_node(xml, |node| {
-                attr(node, "resource-id").is_some_and(|id| id.contains("search"))
+                attr(node, "resource-id").is_some_and(|id| {
+                    id.contains("search") && !id.contains("workspace") && !id.contains("hotseat")
+                })
             })
         })
 }
@@ -124,9 +129,29 @@ async fn dismiss_anr(mcp: &Mcp, dev: &str, xml: &str) -> bool {
     true
 }
 
-/// The start of a ui_dump, for a failure message.
+/// A ui_dump for a failure message: one line per node that has an id, a
+/// text or a description, with its bounds. (The raw dump's first 4000
+/// characters showed only the launcher's outer layouts, never the drawer.)
 fn excerpt(xml: &str) -> String {
-    xml.chars().take(4000).collect()
+    let lines: Vec<String> = xml
+        .split("<node ")
+        .skip(1)
+        .filter_map(|node| {
+            let id = attr(node, "resource-id").unwrap_or_default();
+            let id = id.rsplit(":id/").next().unwrap_or_default().to_string();
+            let text = attr(node, "text").unwrap_or_default();
+            let desc = attr(node, "content-desc").unwrap_or_default();
+            if id.is_empty() && text.is_empty() && desc.is_empty() {
+                return None;
+            }
+            let bounds = attr(node, "bounds").unwrap_or_default();
+            let pkg = attr(node, "package").unwrap_or_default();
+            Some(format!(
+                "{pkg} id={id} text={text:?} desc={desc:?} {bounds}"
+            ))
+        })
+        .collect();
+    lines.join("\n").chars().take(8000).collect()
 }
 
 /// Polls ui_dump for up to `secs` until `pred` holds, answering any "isn't
@@ -170,8 +195,11 @@ async fn open_drawer(mcp: &Mcp, dev: &str, (w, h): (f64, f64), label: &str) -> S
         println!("  the launcher showed no hotseat after 90 s; swiping anyway");
     }
     let mut drawer = String::new();
-    for _ in 0..4 {
-        mcp.ok("swipe", json!({ "device": dev, "x1": w / 2.0, "y1": h * 0.85, "x2": w / 2.0, "y2": h * 0.2, "duration_ms": 400 })).await;
+    // Start some swipes higher up, on the workspace rather than the hotseat:
+    // on Android 17 CI a run of swipes from the hotseat all left the home
+    // screen showing, though the same swipe opened the drawer on a retry.
+    for from in [0.85, 0.6, 0.85, 0.6, 0.85, 0.6] {
+        mcp.ok("swipe", json!({ "device": dev, "x1": w / 2.0, "y1": h * from, "x2": w / 2.0, "y2": h * 0.15, "duration_ms": 400 })).await;
         tokio::time::sleep(Duration::from_secs(2)).await;
         drawer = common::text(&mcp.call("ui_dump", json!({ "device": dev })).await);
         if find(&drawer, label).is_some() {
@@ -267,7 +295,6 @@ async fn five_agent_tasks() {
         sc["width"].as_f64().unwrap(),
         sc["height"].as_f64().unwrap(),
     );
-    let (w, h) = size;
     let mut settings = None;
     for attempt in 1..=3 {
         let drawer = open_drawer(&mcp, dev, size, "Settings").await;
@@ -306,23 +333,12 @@ async fn five_agent_tasks() {
     let t = Instant::now();
     let mut typed = None;
     for attempt in 1..=3 {
-        mcp.ok("press_key", json!({ "device": dev, "key": "GoHome" }))
-            .await;
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        // As in task 2, one swipe doesn't always open the drawer.
-        let mut xml = String::new();
-        let mut field = None;
+        // Open the drawer as in task 2, and look for the field only once the
+        // drawer shows an app: on the home screen the search widget was taken
+        // for the field (Android 17 CI).
+        let xml = open_drawer(&mcp, dev, size, "Clock").await;
+        let field = find(&xml, "Clock").and_then(|_| find_search_field(&xml));
         let mut last = String::new();
-        for _ in 0..3 {
-            mcp.ok("swipe", json!({ "device": dev, "x1": w / 2.0, "y1": h * 0.85, "x2": w / 2.0, "y2": h * 0.2, "duration_ms": 400 })).await;
-            tokio::time::sleep(Duration::from_millis(1500)).await;
-            xml = common::text(&mcp.call("ui_dump", json!({ "device": dev })).await);
-            field = find_search_field(&xml);
-            if field.is_some() {
-                break;
-            }
-            dismiss_anr(&mcp, dev, &xml).await;
-        }
         if let Some((fx, fy)) = field {
             // Tap the field and wait for it to take focus before typing; a
             // tap on a busy first-boot launcher can be dropped (API 33 CI),
@@ -465,6 +481,11 @@ fn search_field_falls_back_to_the_text_field() {
     assert_eq!(find_search_field(launcher3), Some((200, 60)));
     let by_id = r#"<node text="" resource-id="com.example:id/search_container" class="android.view.View" bounds="[0,0][10,10]" />"#;
     assert_eq!(find_search_field(by_id), Some((5, 5)));
+    // Regression (Android 17 CI): the home screen's search widget is not the
+    // drawer's field, even when it comes first in the dump.
+    let home = r#"<node text="" resource-id="com.google.android.apps.nexuslauncher:id/search_container_workspace" class="android.widget.FrameLayout" bounds="[50,93][1030,354]" />"#;
+    assert_eq!(find_search_field(home), None);
+    assert_eq!(find_search_field(&format!("{home}{by_id}")), Some((5, 5)));
     assert_eq!(
         find_search_field(r#"<node text="Clock" bounds="[0,0][2,2]" />"#),
         None
