@@ -15,10 +15,10 @@ const en = {
   dir: "ltr",
   home: "/",
   ogLocale: "en_US",
-  title: "Jidr: Android on your Mac, rooted in a minute",
+  title: "Jidr: rooted Android emulators and slim iOS simulators for Mac",
   description: {
-    soon: "Jidr (جذر) is a free, open-source Android emulator for Apple Silicon Macs with one-click rooted devices, a CLI and an MCP server for AI agents. Coming soon.",
-    launch: "Jidr (جذر) is a free, open-source Android emulator for Apple Silicon Macs with one-click rooted devices, a CLI and an MCP server for AI agents.",
+    soon: "Jidr (جذر) is a free, open-source Android emulator for Apple Silicon Macs with one-click rooted devices, a CLI and an MCP server for AI agents. It also drives Xcode's iOS simulators, slimmed to about 1 GB of RAM each. Coming soon.",
+    launch: "Jidr (جذر) is a free, open-source Android emulator for Apple Silicon Macs with one-click rooted devices, a CLI and an MCP server for AI agents. It also drives Xcode's iOS simulators, slimmed to about 1 GB of RAM each.",
   },
   ogImageAlt: "Jidr جذر: the Jidr symbol, a root growing into a phone outline",
   skip: "Skip to content",
@@ -26,6 +26,7 @@ const en = {
     label: "Site",
     features: "Features",
     root: "Root",
+    ios: "iOS",
     agents: "Agents",
     docs: "Docs",
     star: "Star",
@@ -35,7 +36,7 @@ const en = {
   hero: {
     pill: { soon: "Coming soon · free and open source", launch: "Free and open source" },
     titleHtml: "Android on your Mac.<br />Rooted in a minute.",
-    lede: "Jidr creates and runs virtual Android phones and tablets on Apple Silicon. Pick Full root and Magisk is set up and verified for you. Desktop app, CLI and MCP server.",
+    lede: "Jidr creates and runs virtual Android phones and tablets on Apple Silicon. Pick Full root and Magisk is set up and verified for you. Building for iOS too? Jidr drives your Xcode simulators, slimmed to about 1 GB each. Desktop app, CLI and MCP server.",
     star: "Star on GitHub",
     sponsor: "Sponsor",
     download: "Download for Mac",
@@ -70,7 +71,28 @@ const en = {
       ["history", "Snapshots", "Save and restore states. Each snapshot remembers the root mode it was taken in."],
       ["bot", "Agent-native", "Every button is a CLI command and an MCP tool: screenshot, tap, type, read logs."],
       ["shell", "CLI with JSON", "Create, boot, test and destroy headless in CI. Every command has <code>--json</code>."],
+      ["smartphone", "iOS simulators", "On a Mac with Xcode: boot your simulators, install builds, tap, type and read the UI tree from the CLI or an agent, and watch them in the app."],
+      ["slim", "Slim simulators", "Turn off about 170 background services a test doesn't need: about 1 GB of RAM instead of about 4 GB. iOS 18.5 or later."],
+      ["plug", "Your USB phones", "Android phones with USB debugging show up next to the emulators: screenshots, installs, logcat and a shell."],
     ],
+  },
+  simulators: {
+    eyebrow: "iOS simulators",
+    title: "Building for iOS too? Slim simulators, about 1 GB each.",
+    lead: "On a Mac with Xcode, Jidr lists, boots and drives your iOS simulators from the same app, CLI and MCP server as your Android devices. Slim turns off about 170 background services a test run doesn't need, so a simulator uses about 1 GB of RAM instead of about 4 GB, and more of them fit on one Mac.",
+    usageLabel: "RAM per booted simulator",
+    stock: "Stock simulator",
+    stockSize: "~4 GB",
+    badge: "Slim",
+    slim: "simulator",
+    slimSize: "~1 GB",
+    proof: [
+      ["Mac", "16 GB, Apple Silicon"],
+      ["Booted at once", "4 slim + 1 stock"],
+      ["RAM budget used", "8.6 of 12 GB"],
+    ],
+    works: "Tap, swipe, type, the UI tree, installs, screenshots, recordings, location, permissions and simulated push notifications all work slim. The RAM budget counts what each simulator really uses.",
+    needs: "Needs a Mac with Xcode and iOS 18.5 or later. Unslim it when a test needs push from APNs, StoreKit, iCloud or Siri.",
   },
   compare: {
     title: "Genymotion's paid features, free",
@@ -85,7 +107,7 @@ const en = {
   agents: {
     eyebrow: "MCP server",
     title: "Let an agent drive. Watch it work.",
-    lead: "Add Jidr to Claude or any MCP client and the agent can see and operate a device while you watch the device window. The device shows Busy · in use by agent.",
+    lead: "Add Jidr to Claude or any MCP client and the agent can see and operate a device while you watch the device window. The device shows Busy · in use by agent. On a Mac with Xcode, simulator_lease gives each session a slim iOS simulator of its own.",
     tools: [
       ["screenshot", "PNG of the screen"],
       ["tap", "x, y on the screenshot"],
@@ -117,6 +139,7 @@ const en = {
       ["docs/root.md", "Root modes", "None, Shell root, Full root, and what Play Integrity means for you."],
       ["docs/cli.md", "CLI reference", "Every command, flag and JSON shape."],
       ["docs/mcp.md", "MCP tools", "Connect Claude and other agents. Tool list and examples."],
+      ["docs/cli.md#ios-simulators", "iOS simulators", "Lease, drive and slim Xcode's simulators."],
     ],
   },
   sponsors: {
@@ -145,7 +168,11 @@ const en = {
       "Map data © OpenStreetMap contributors, ODbL",
     ],
     trademarks: "Trademarks",
-    trademarkItems: ["Android is a trademark of Google LLC.", "Jidr is not affiliated with Google or Genymotion."],
+    trademarkItems: [
+      "Android is a trademark of Google LLC.",
+      "Apple and Xcode are trademarks of Apple Inc.",
+      "Jidr is not affiliated with Apple, Google or Genymotion.",
+    ],
   },
 };
 
@@ -156,10 +183,10 @@ const ar: Strings = {
   dir: "rtl",
   home: "/ar/",
   ogLocale: "ar_AR",
-  title: "جذر: أندرويد على جهاز ماك، بصلاحيات الجذر في دقيقة",
+  title: "جذر: محاكيات أندرويد بصلاحيات الجذر ومحاكيات iOS مُخفَّفة لأجهزة ماك",
   description: {
-    soon: "جذر (Jidr) محاكي أندرويد مجاني ومفتوح المصدر لأجهزة ماك بمعالج Apple Silicon، مع أجهزة بصلاحيات الجذر بنقرة واحدة، وأداة سطر أوامر، وخادم MCP لوكلاء الذكاء الاصطناعي. قريبًا.",
-    launch: "جذر (Jidr) محاكي أندرويد مجاني ومفتوح المصدر لأجهزة ماك بمعالج Apple Silicon، مع أجهزة بصلاحيات الجذر بنقرة واحدة، وأداة سطر أوامر، وخادم MCP لوكلاء الذكاء الاصطناعي.",
+    soon: "جذر (Jidr) محاكي أندرويد مجاني ومفتوح المصدر لأجهزة ماك بمعالج Apple Silicon، مع أجهزة بصلاحيات الجذر بنقرة واحدة، وأداة سطر أوامر، وخادم MCP لوكلاء الذكاء الاصطناعي. ويشغّل أيضًا محاكيات iOS من Xcode مُخفَّفةً إلى نحو 1 GB من الذاكرة لكل منها. قريبًا.",
+    launch: "جذر (Jidr) محاكي أندرويد مجاني ومفتوح المصدر لأجهزة ماك بمعالج Apple Silicon، مع أجهزة بصلاحيات الجذر بنقرة واحدة، وأداة سطر أوامر، وخادم MCP لوكلاء الذكاء الاصطناعي. ويشغّل أيضًا محاكيات iOS من Xcode مُخفَّفةً إلى نحو 1 GB من الذاكرة لكل منها.",
   },
   ogImageAlt: "جذر Jidr: رمز جذر، جذرٌ ينمو على هيئة هاتف",
   skip: "انتقل إلى المحتوى",
@@ -167,6 +194,7 @@ const ar: Strings = {
     label: "الموقع",
     features: "الميزات",
     root: "الجذر",
+    ios: "iOS",
     agents: "الوكلاء",
     docs: "التوثيق",
     star: "نجمة",
@@ -175,7 +203,7 @@ const ar: Strings = {
   hero: {
     pill: { soon: "قريبًا · مجاني ومفتوح المصدر", launch: "مجاني ومفتوح المصدر" },
     titleHtml: "أندرويد على جهاز ماك.<br />بصلاحيات الجذر في دقيقة.",
-    lede: "جذر ينشئ هواتف وأجهزة لوحية أندرويد افتراضية ويشغّلها على Apple Silicon. اختر «جذر كامل» ويُثبَّت Magisk ويُتحقَّق منه نيابةً عنك. تطبيق سطح مكتب وأداة سطر أوامر وخادم MCP.",
+    lede: "جذر ينشئ هواتف وأجهزة لوحية أندرويد افتراضية ويشغّلها على Apple Silicon. اختر «جذر كامل» ويُثبَّت Magisk ويُتحقَّق منه نيابةً عنك. تطوّر لـ iOS أيضًا؟ يشغّل جذر محاكيات Xcode لديك مُخفَّفةً إلى نحو 1 GB لكل منها. تطبيق سطح مكتب وأداة سطر أوامر وخادم MCP.",
     star: "ضع نجمة على GitHub",
     sponsor: "ادعم جذر",
     download: "نزّله لجهاز ماك",
@@ -210,7 +238,28 @@ const ar: Strings = {
       ["history", "اللقطات", "احفظ حالات الجهاز واستعدها. كل لقطة تتذكر وضع الجذر الذي التُقطت فيه."],
       ["bot", "مصمَّم للوكلاء", "كل زر هو أمر في سطر الأوامر وأداة MCP: لقطة شاشة، ونقر، وكتابة، وقراءة السجلات."],
       ["shell", "سطر أوامر بمخرجات JSON", "أنشئ الأجهزة وشغّلها واختبرها واحذفها دون واجهة في CI. كل أمر يقبل <code>--json</code>."],
+      ["smartphone", "محاكيات iOS", "على جهاز ماك مع Xcode: شغّل محاكياتك وثبّت تطبيقاتك وانقر واكتب واقرأ شجرة الواجهة من سطر الأوامر أو عبر وكيل، وتابعها في التطبيق."],
+      ["slim", "محاكيات مُخفَّفة", "أوقف نحو 170 خدمة خلفية لا يحتاجها الاختبار: نحو 1 GB من الذاكرة بدل نحو 4 GB. يتطلب iOS 18.5 أو أحدث."],
+      ["plug", "هواتفك عبر USB", "تظهر هواتف أندرويد التي فُعّل فيها تصحيح USB بجانب المحاكيات: لقطات الشاشة وتثبيت التطبيقات وlogcat وواجهة الأوامر."],
     ],
+  },
+  simulators: {
+    eyebrow: "محاكيات iOS",
+    title: "تطوّر لـ iOS أيضًا؟ محاكيات مُخفَّفة، نحو 1 GB لكل منها.",
+    lead: "على جهاز ماك مع Xcode، يعرض جذر محاكيات iOS لديك ويشغّلها ويتحكم بها من التطبيق وسطر الأوامر وخادم MCP نفسها التي تدير بها أجهزة أندرويد. يوقف التخفيف نحو 170 خدمة خلفية لا يحتاجها الاختبار، فيستهلك المحاكي نحو 1 GB من الذاكرة بدل نحو 4 GB، ويتسع جهاز ماك واحد لعدد أكبر منها.",
+    usageLabel: "الذاكرة لكل محاكٍ قيد التشغيل",
+    stock: "محاكٍ عادي",
+    stockSize: "~4 GB",
+    badge: "مُخفَّف",
+    slim: "محاكٍ",
+    slimSize: "~1 GB",
+    proof: [
+      ["جهاز ماك", "16 GB، Apple Silicon"],
+      ["قيد التشغيل معًا", "4 مُخفَّفة + 1 عادي"],
+      ["المستخدَم من ميزانية الذاكرة", "8.6 من 12 GB"],
+    ],
+    works: "النقر والسحب والكتابة وشجرة الواجهة وتثبيت التطبيقات ولقطات الشاشة والتسجيل والموقع والأذونات والإشعارات المحاكاة كلها تعمل على المحاكي المُخفَّف. وتحسب ميزانية الذاكرة ما يستهلكه كل محاكٍ فعلًا.",
+    needs: "يتطلب جهاز ماك مع Xcode وiOS 18.5 أو أحدث. ألغِ التخفيف حين يحتاج الاختبار إشعارات APNs أو StoreKit أو iCloud أو Siri.",
   },
   compare: {
     title: "ميزات Genymotion المدفوعة، مجانًا",
@@ -225,7 +274,7 @@ const ar: Strings = {
   agents: {
     eyebrow: "خادم MCP",
     title: "دع وكيلًا يقود، وراقبه وهو يعمل.",
-    lead: "أضف جذر إلى Claude أو أي عميل MCP، فيرى الوكيل الجهاز ويشغّله بينما تتابع نافذة الجهاز. ويظهر على الجهاز أن الوكيل يستخدمه.",
+    lead: "أضف جذر إلى Claude أو أي عميل MCP، فيرى الوكيل الجهاز ويشغّله بينما تتابع نافذة الجهاز. ويظهر على الجهاز أن الوكيل يستخدمه. وعلى جهاز ماك مع Xcode، تمنح simulator_lease كل جلسة محاكي iOS مُخفَّفًا خاصًا بها.",
     tools: [
       ["screenshot", "صورة PNG للشاشة"],
       ["tap", "نقرة عند x وy على اللقطة"],
@@ -257,6 +306,7 @@ const ar: Strings = {
       ["docs/root.md", "أوضاع الجذر", "بلا جذر، وجذر Shell، وجذر كامل، وما يعنيه Play Integrity لك."],
       ["docs/cli.md", "مرجع سطر الأوامر", "كل أمر وخيار وبنية JSON."],
       ["docs/mcp.md", "أدوات MCP", "اربط Claude والوكلاء الآخرين. قائمة الأدوات وأمثلة."],
+      ["docs/cli.md#ios-simulators", "محاكيات iOS", "احجز محاكيات Xcode وتحكّم بها وخفّفها."],
     ],
   },
   sponsors: {
@@ -285,7 +335,11 @@ const ar: Strings = {
       "بيانات الخريطة © مساهمو OpenStreetMap، ODbL",
     ],
     trademarks: "العلامات التجارية",
-    trademarkItems: ["Android علامة تجارية لشركة Google LLC.", "جذر غير تابع لـ Google ولا لـ Genymotion."],
+    trademarkItems: [
+      "Android علامة تجارية لشركة Google LLC.",
+      "Apple وXcode علامتان تجاريتان لشركة Apple Inc.",
+      "جذر غير تابع لـ Apple ولا لـ Google ولا لـ Genymotion.",
+    ],
   },
 };
 

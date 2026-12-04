@@ -35,6 +35,7 @@ const rows: { feature: string; genymotion: string; source?: string; jidr: Status
   { feature: "Screenshots and screen recording", genymotion: "Free", jidr: { kind: "yes" } },
   { feature: "Snapshots tagged with their root mode", genymotion: "Not offered", jidr: { kind: "yes" } },
   { feature: "MCP server for AI agents", genymotion: "Not offered", jidr: { kind: "yes", note: "screenshot, tap, type, UI tree, logs" } },
+  { feature: "iOS simulators, slimmed to about 1 GB each", genymotion: "Not offered", jidr: { kind: "partly", note: "on a Mac with Xcode; slim needs iOS 18.5+" } },
 ];
 const label = { yes: "Yes", partly: "Partly", planned: "Planned", no: "No" };
 
@@ -79,7 +80,7 @@ const description =
           <div class="fgrid">
             <div class="feat">
               <h4 aria-level="3">Choose Jidr if</h4>
-              <p>You're on an Apple Silicon Mac and want rooted devices (including Magisk), CLI or CI automation, or an AI agent driving the device, without a paid plan or an account.</p>
+              <p>You're on an Apple Silicon Mac and want rooted devices (including Magisk), CLI or CI automation, or an AI agent driving the device, without a paid plan or an account. Or you build for iOS too: on a Mac with Xcode, Jidr drives your iOS simulators and slims them to about 1 GB of RAM each.</p>
             </div>
             <div class="feat">
               <h4 aria-level="3">Choose Genymotion if</h4>
