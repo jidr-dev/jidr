@@ -284,3 +284,53 @@ laptop                                            server (Linux box or Mac mini)
 6. **Naming:** `host/device`, `host:device` (which clashes with adb's `127.0.0.1:5555` serials), or `--host` only?
 7. **USB phones on servers:** include remote `physical.*` in phase 1 (nearly free once paths and screens move into the daemon) or later?
 8. **Windows clients:** in scope once #50 ships a Windows app? Windows has OpenSSH built in, so the SSH transport would work there too.
+
+## 13. Draft GitHub issue
+
+> Not posted. For the maintainer to edit and open.
+
+---
+
+**Title:** Remote hosts: use emulators and simulators on your own Linux server or Mac mini
+
+**Labels:** `upcoming feature`
+
+### What
+
+Connect your own servers to Jidr (a Linux x86_64 box running emulators under KVM, or a Mac mini running emulators and iOS simulators) and use their devices from the desktop app, the CLI and MCP on your laptop as if they were local. Research: `docs/research/remote-devices.md`. Proposed decision: D52.
+
+### Why
+
+Emulators and simulators are heavy: a few of them fill a laptop's RAM (D42). A spare Linux box or a Mac mini can run many more, keep agent pools warm all day, and serve a small team. Agents (MCP) and CI get a stable place to run devices, and a Mac mini with phones plugged in becomes a small device lab.
+
+### Proposal
+
+- **Each server runs its own `jidr daemon`**, which keeps owning its devices, RAM budget, locks, jobs and leases. Clients keep a list of hosts (`hosts.json`) and name remote devices `host/device`; unqualified names stay local.
+- **Transport: the user's own SSH first.** `ssh <host> jidr daemon dial` bridges to the server's socket, like Docker's `DOCKER_HOST=ssh://`. No open port and no new credentials; works with `~/.ssh/config`, `ProxyJump` and Tailscale. A native TLS listener with pairing codes may come later. No hosted relay (D17, D25).
+- **Protocol:** the wire format doesn't change. New commands: `transfer.*` (upload and download through a transfers folder, so `file.install`, `push`, `pull`, `record` and the rest keep their params), `stream.open` (binary streams for screens and adb pipes), and emulator `input.tap/swipe/text` and `ui.dump` (so MCP stops reaching the emulator's gRPC and adb directly). Optional `hello.remote` and `hello.host`. Remote connections require an equal protocol version instead of an equal release.
+- **Screens are encoded on the server:** JPEG first (raw frames are 84 MB/s at 400 px, ADR-0001), H.264 later (VideoToolbox on a Mac server, openh264 as an opt-in on Linux). Phone and simulator previews move into the daemon too.
+- **Security:** adb, the emulator console and gRPC, and the simulator runner stay on the server's loopback. Only the daemon is reachable, only over SSH or mutual TLS, and path params from remote connections are confined to the transfers folder. A dedicated unprivileged account on the server, never root.
+- **Server setup:** `jidr server install` writes a systemd user unit (Linux, with `loginctl enable-linger`) or a LaunchAgent (Mac, with automatic login, because simulators need a GUI session) and turns on server mode (no idle exit; amends D4 for servers).
+- **Licensing:** everything in Apache-2.0 crates; the GUI only consumes it. No x264 or GPL FFmpeg in Apache crates (D18).
+
+### Phases
+
+0. Decision and spike: SSH round-trip cost; JPEG and H.264 sizes and fps on a LAN and over a 50 ms link; `-gpu host` on a Mac mini with no display and on a headless Linux GPU box; simulators from a LaunchAgent; `simctl io recordVideo` into a pipe.
+1. CLI and MCP over SSH: `jidr daemon dial`, `jidr remote add/ls/rm/test`, `--host` and `JIDR_HOST`, transfers, emulator input through the daemon, path confinement, `jidr server install/status`, docs and skills.
+2. Desktop app: Settings › Hosts, a sidebar section per host, the remote player (JPEG stream), phone and simulator previews, uploads on drop.
+3. H.264; `jidr remote adb <host/device>` for IDEs and `flutter run`; remote shells; client-side synced folders.
+4. A native TLS listener with pairing and revocation.
+5. Agents across hosts: multi-host MCP, `host: "any"` placement by RAM budget, leases that survive reconnects.
+
+### Open questions
+
+1. Ship phase 1 (CLI and MCP) on its own, or wait for the app?
+2. An equal protocol version for remote connections, or equal releases?
+3. Confine paths for SSH users too (recommended), or trust them fully?
+4. Shared servers: one service account per server for now?
+5. H.264 on Linux through openh264 (Cisco's binary, opt-in), or JPEG only?
+6. `host/device` naming, or `--host` only?
+7. Remote USB phones (`physical.*`) in phase 1?
+8. Windows clients once #50 lands?
+
+---
