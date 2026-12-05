@@ -410,6 +410,13 @@ fn select_backend() -> Result<(), slint::PlatformError> {
             .with_fullsize_content_view(true)
             .with_title_hidden(true)
     });
+    // The Wayland app ID and X11 class: desktops match them to
+    // `ly.jidr.Jidr.desktop` for the dock icon (D52).
+    #[cfg(target_os = "linux")]
+    let selector = selector.with_winit_window_attributes_hook(|attrs| {
+        use slint::winit_030::winit::platform::wayland::WindowAttributesExtWayland;
+        attrs.with_name("ly.jidr.Jidr", "jidr")
+    });
     selector.select()
 }
 
