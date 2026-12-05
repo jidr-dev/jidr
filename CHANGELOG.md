@@ -1,5 +1,45 @@
 # Changelog
 
+## [0.11.0](https://github.com/jidr-dev/jidr/compare/v0.10.0...v0.11.0) (2026-12-05)
+
+
+### Features
+
+* **backend:** emulator discovery on Windows ([b35e9ee](https://github.com/jidr-dev/jidr/commit/b35e9ee30f9fce168f1e14a90cf68fcbf82739b7))
+* **backend:** has_clients on Windows ([6783d12](https://github.com/jidr-dev/jidr/commit/6783d128b531cb61df9ab678f77d4e74f2951759))
+* **backend:** read discovery files from %LOCALAPPDATA%\Temp too ([30412de](https://github.com/jidr-dev/jidr/commit/30412de96a1cdbab9429e817b1e530e2dbc0313c))
+* **backend:** stop the emulator on Windows ([68f40dd](https://github.com/jidr-dev/jidr/commit/68f40dd70fce83ce6e0a93c82ae2d7a0f7bb853a))
+* **client,daemon:** named-pipe transport on Windows ([#50](https://github.com/jidr-dev/jidr/issues/50), D54) ([712e316](https://github.com/jidr-dev/jidr/commit/712e3167b74fa9c007135f3f2aab81b46c8ba748))
+* **cli:** jidr doctor ([b0f22e7](https://github.com/jidr-dev/jidr/commit/b0f22e76abd69d23664038053dca305faf20f4c6))
+* **cli:** jidr finger touch, remove and scenario ([e26bd7a](https://github.com/jidr-dev/jidr/commit/e26bd7aad1cd9a588067420a93d584c2788db726))
+* **cli:** uninstall and Claude Desktop config on Windows ([fe30eec](https://github.com/jidr-dev/jidr/commit/fe30eece827fcec1fa53c76efeea2b423554a9d2))
+* **core:** hide console windows for child processes on Windows ([85b7dba](https://github.com/jidr-dev/jidr/commit/85b7dba2c30f47cf719f6446966513b2bacc1a75))
+* **core:** Windows folders, the daemon Endpoint and Windows-safe capture names ([#50](https://github.com/jidr-dev/jidr/issues/50)) ([98e495e](https://github.com/jidr-dev/jidr/commit/98e495e74925fd83de482f7986052d304ef32f1e))
+* fingerprint scenarios without a HAL override (D52, [#22](https://github.com/jidr-dev/jidr/issues/22)) ([d5e382f](https://github.com/jidr-dev/jidr/commit/d5e382f65decff8592282a34568e79328ea7bd99))
+* **sdk:** check WHPX on Windows and say how to turn it on ([e65ce4c](https://github.com/jidr-dev/jidr/commit/e65ce4c4a9de51835ac81d7a6f8fe5251341ecf6))
+* **sdk:** find the SDK's tools and Android Studio's SDK on Windows ([e89c35a](https://github.com/jidr-dev/jidr/commit/e89c35ae1f9887950bf36a9fb760eba892f381e7))
+* **sdk:** process control on Windows with sysinfo ([2b01a4a](https://github.com/jidr-dev/jidr/commit/2b01a4a6cc8a07537f6874a0986434c5ed971024))
+* **sdk:** the process tree on Windows takes in every descendant ([6543547](https://github.com/jidr-dev/jidr/commit/65435472576e94a9b34ec6a1dd579dc1892e0ae9))
+* **site:** pitch Jidr to iOS and Android developers and add a slim simulators section ([c14f52f](https://github.com/jidr-dev/jidr/commit/c14f52fb85bf7473eb8859a8b0f1a4fd12758ee1))
+* the Jidr desktop app on Linux x86_64 ([#50](https://github.com/jidr-dev/jidr/issues/50), D55) ([ff864f3](https://github.com/jidr-dev/jidr/commit/ff864f3b39d31dc7ade5d3acc27ff47400fae40c))
+* **ui:** file pickers, clipboard, links and a terminal on Linux ([4c13c24](https://github.com/jidr-dev/jidr/commit/4c13c24cda3084aa12352ab8c4e0caf0ee210f2b))
+* **ui:** fingerprint scenario buttons in the player's fingerprint panel ([4364d15](https://github.com/jidr-dev/jidr/commit/4364d157ef7227dba8adfac5676ac5e42e3be517))
+* **ui:** native title bars, Ctrl shortcut labels and no Simulators off macOS ([447812d](https://github.com/jidr-dev/jidr/commit/447812d6673046d373e15b293f3c76666fd1915a))
+* **widgets:** emulator input, UI dump and inline screenshots through the daemon ([e75496e](https://github.com/jidr-dev/jidr/commit/e75496e27e7e6192e3093f0dd3d4125c5d2d228b))
+* **widgets:** emulator input, UI dump and inline screenshots through the daemon ([b4b151b](https://github.com/jidr-dev/jidr/commit/b4b151b5985c47a7eda291b67a53a59284d3183e))
+* **widgets:** fingerprint.scenario through Android's biometric test session ([#22](https://github.com/jidr-dev/jidr/issues/22)) ([fa0b7a5](https://github.com/jidr-dev/jidr/commit/fa0b7a56564433bda0766ee4817279d597f58298))
+* **widgets:** read game controllers on Linux ([2f5f73f](https://github.com/jidr-dev/jidr/commit/2f5f73f0c1a9e8648a15bab44902b2ea0af94c47))
+* **widgets:** record the screen to WebM off macOS ([cf7c94a](https://github.com/jidr-dev/jidr/commit/cf7c94a2ba9a1ab00118eb799abbd465259dd1f7))
+* Windows named-pipe transport and folders ([#50](https://github.com/jidr-dev/jidr/issues/50) W2+W3, D54) ([53a9ba0](https://github.com/jidr-dev/jidr/commit/53a9ba007d208276c59f34ccc48a4a828d5b5f59))
+* Windows process control, SDK, backend and CLI (W4–W6, [#50](https://github.com/jidr-dev/jidr/issues/50)) ([75ee1ad](https://github.com/jidr-dev/jidr/commit/75ee1adf2bcc87911e97a99c6d3c2b7531622dcb))
+* **xtask:** ship the Linux desktop app as a tarball, AppImage and .deb ([877e9fd](https://github.com/jidr-dev/jidr/commit/877e9fd4f6afb446c65c2db3d9757832d1349d51))
+
+
+### Bug Fixes
+
+* **backend:** stop using the deprecated swiftshader_indirect GPU mode ([99fc561](https://github.com/jidr-dev/jidr/commit/99fc5619e1bb3c8ea61ca6ad366f3836f1f1428e))
+* **packaging:** run the AppImage smoke check with an absolute dist path ([07e8e27](https://github.com/jidr-dev/jidr/commit/07e8e27eb01477ce7d7beee9e1f7ba8ff83ac2f0))
+
 ## [0.10.0](https://github.com/jidr-dev/jidr/compare/v0.9.0...v0.10.0) (2026-12-02)
 
 
