@@ -20,17 +20,22 @@ In CI, add `--json` and check the exit code:
 jidr --json device start Phone --timeout 300 || exit $?
 ```
 
-## Linux (headless)
+## Linux
 
-On x86_64 Linux, Jidr ships as the `jidr` binary alone: the CLI, the daemon and the MCP server, with no desktop app. The desktop app is macOS-only for now (D49, #50). Everything above works the same way.
+On x86_64 Linux, Jidr ships the desktop app (`jidr-gui`) and the `jidr` binary: the CLI, the daemon and the MCP server (D49, D52). Everything above works the same way.
 
 You need:
 
 - an x86_64 machine with glibc 2.35 or later (Ubuntu 22.04, Debian 12, Fedora 36 or newer);
 - KVM (see below);
-- about 10 GB of free disk space for the SDK and one system image.
+- about 10 GB of free disk space for the SDK and one system image;
+- for the app, a desktop session (X11 or Wayland). File pickers use the XDG desktop portal (`xdg-desktop-portal` and your desktop's backend), and "type a path" prompts use `zenity` or `kdialog`.
 
-Install the tarball from the [latest release](https://github.com/jidr-dev/jidr/releases/latest):
+The [latest release](https://github.com/jidr-dev/jidr/releases/latest) has three packages, each with a `.sha256`:
+
+- **AppImage** (`Jidr-<version>-x86_64.AppImage`): `chmod +x` it and run it. The first run copies `jidr` and the on-device helper to `~/.local/share/Jidr/appimage/<version>`, so the daemon keeps running after the app quits; use that `jidr` for the CLI and MCP.
+- **`.deb`** (`jidr_<version>_amd64.deb`, Debian and Ubuntu): `sudo apt install ./jidr_<version>_amd64.deb`. It installs to `/usr/lib/jidr`, links `jidr` and `jidr-gui` into `/usr/bin`, and adds Jidr to the app menu.
+- **Tarball**, for any distribution:
 
 ```bash
 version=X.Y.Z   # the latest release, without the v
@@ -41,10 +46,12 @@ sha256sum --check $name.tar.gz.sha256
 mkdir -p ~/.local/opt ~/.local/bin
 tar -xzf $name.tar.gz -C ~/.local/opt
 ln -sf ~/.local/opt/$name/jidr ~/.local/bin/jidr
+ln -sf ~/.local/opt/$name/jidr-gui ~/.local/bin/jidr-gui
+cp -r ~/.local/opt/$name/share/. ~/.local/share/   # Jidr in the app menu
 jidr --version
 ```
 
-Link `jidr` onto your `PATH`, don't copy it on its own: the daemon finds the on-device helper in `helper/` next to the binary's real path. `~/.local/bin` is on the `PATH` of most distributions; if it isn't, add it. To upgrade, unpack the new release the same way and run the `ln -sf` line again; if a daemon of the old version is still running, the next command says so and `--restart-stale` replaces it.
+Link `jidr` and `jidr-gui` onto your `PATH`, don't copy them on their own: the daemon finds the on-device helper in `helper/` next to the binary's real path, and the app finds `jidr` next to its own. `~/.local/bin` is on the `PATH` of most distributions; if it isn't, add it. To upgrade, unpack the new release the same way and run the `ln -sf` line again; if a daemon of the old version is still running, the next command says so and `--restart-stale` replaces it.
 
 **KVM.** The emulator needs hardware virtualization through `/dev/kvm`:
 
@@ -63,9 +70,9 @@ jidr device create Phone --image 35
 jidr device start Phone
 ```
 
-**What's different from the Mac.** Devices render in software (`-gpu swiftshader`) on a host without a display, so they need no GL drivers. With a display (`DISPLAY` or `WAYLAND_DISPLAY`) they use the host GPU, and fall back to `swiftshader` once if it fails. Screen recordings of a device (`jidr record`, `media.record`) are WebM (VP9 video, Vorbis audio) made by the emulator itself, saved to `~/Videos/Jidr`, and stop at 180 s, the emulator's limit. A `-o` path must end in `.webm`. Screenshots work as on the Mac, and so does `phone record` for USB phones. Logs are in `~/.local/share/Jidr/logs`.
+**What's different from the Mac.** The app uses your desktop's title bar, and shortcuts use Ctrl where the Mac uses ⌘. iOS simulators need a Mac, so their section isn't there. Devices render in software (`-gpu swiftshader`) on a host without a display, so they need no GL drivers. With a display (`DISPLAY` or `WAYLAND_DISPLAY`) they use the host GPU, and fall back to `swiftshader` once if it fails. Screen recordings of a device (`jidr record`, `media.record`) are WebM (VP9 video, Vorbis audio) made by the emulator itself, saved to `~/Videos/Jidr`, and stop at 180 s, the emulator's limit. A `-o` path must end in `.webm`. Screenshots work as on the Mac, and so does `phone record` for USB phones. Game controllers work if your user can read their `/dev/input/event*` device, as desktop sessions allow. USB phones need the usual udev rules (`android-sdk-platform-tools-common` on Debian and Ubuntu). Logs are in `~/.local/share/Jidr/logs`.
 
-**MCP.** Add Jidr to Claude Code with `claude mcp add jidr -- jidr mcp` (or the full path, `~/.local/bin/jidr`, if Claude Code doesn't see your `PATH`). The `.mcpb` bundle for Claude Desktop is macOS-only. See [mcp.md](mcp.md).
+**MCP.** Add Jidr to Claude Code with `claude mcp add jidr -- jidr mcp` (or the full path, `~/.local/bin/jidr`, if Claude Code doesn't see your `PATH`). The `.mcpb` bundle for Claude Desktop is macOS-only, since Claude Desktop has no official Linux build. See [mcp.md](mcp.md).
 
 ## Commands
 
