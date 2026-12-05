@@ -56,6 +56,8 @@ jobs:
             release:
               - 'xtask/src/release.rs'
               - 'xtask/src/helper.rs'
+              - 'xtask/src/fingerprint_dex.rs'
+              - 'helpers/jidr-fingerprint/**'
               - 'packaging/linux/**'
               - '.github/workflows/release.yml'
 
@@ -94,6 +96,12 @@ jobs:
       - uses: arduino/setup-protoc@v3
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/setup-java@v4
+        # The fingerprint scenario injector is a dex (D52): javac, then D8 from
+        # R8's Maven release. Nothing from the Android SDK is needed.
+        with:
+          distribution: temurin
+          java-version: "17"
       - run: cargo xtask release --scan --out dist
       - run: packaging/linux/smoke.sh dist
 
@@ -190,6 +198,14 @@ jobs:
         run: |
           cargo build -p jidr-fake-tool --locked
           echo "JIDR_FAKE_TOOL=$PWD/target/debug/jidr-fake-tool" >> "$GITHUB_ENV"
+      - uses: actions/setup-java@v4
+        # The fingerprint scenario injector is a dex (D52): javac, then D8 from
+        # R8's Maven release. Nothing from the Android SDK is needed.
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Build the fingerprint scenario injector (D52)
+        run: cargo xtask fingerprint-dex
       - name: Emulator tests
         # Only this shard's tests, all of which boot a device; the check job
         # already runs the offline tests. `--no-fail-fast` so one flaky test

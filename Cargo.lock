@@ -7920,8 +7920,10 @@ dependencies = [
  "anyhow",
  "clap",
  "clap_complete",
+ "hex",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

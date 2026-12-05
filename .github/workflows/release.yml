@@ -71,6 +71,12 @@ jobs:
       - uses: arduino/setup-protoc@v3
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/setup-java@v4
+        # The fingerprint scenario injector is a dex (D52): javac, then D8 from
+        # R8's Maven release. Nothing from the Android SDK is needed.
+        with:
+          distribution: temurin
+          java-version: "17"
 
       - name: Import the Developer ID certificate
         if: env.HAVE_SIGNING == 'true'
@@ -145,6 +151,12 @@ jobs:
       - uses: arduino/setup-protoc@v3
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/setup-java@v4
+        # The fingerprint scenario injector is a dex (D52): javac, then D8 from
+        # R8's Maven release. Nothing from the Android SDK is needed.
+        with:
+          distribution: temurin
+          java-version: "17"
       - name: Build, package and scan
         run: cargo xtask release --scan --out dist
       - name: Check the version matches the tag

@@ -1,6 +1,6 @@
 # Research: remote emulators and simulators
 
-- **Status:** proposal, not decided. Proposed decision text is in §11 (D53: D52 is proposed by the Linux and Windows research in #134; take the next free number if that changes).
+- **Status:** decided as D53 on 2026-12-05 (§11); the phased plan is [`remote-devices-plan.md`](remote-devices-plan.md), which records where the decision differs from this note's proposals.
 - **Date:** 2026-12-04
 - **Question:** can people connect their own servers to Jidr, such as a Linux x86_64 box running emulators under KVM or a Mac mini running emulators and iOS simulators, and use those devices from the desktop app, the CLI and MCP on their laptop as if they were local? How would that fit the daemon, the protocol, security and licensing?
 
@@ -268,22 +268,24 @@ laptop                                            server (Linux box or Mac mini)
 | 4. Native TLS listener | `jidr server listen`, pairing with a one-time code, pinned certificates, `jidr server clients` and revocation | L |
 | 5. Agents across hosts | Multi-host MCP (`host/device` everywhere), `host: "any"` placement by budget, lease re-binding after reconnects | M |
 
-**Recommendation:** decide phases 0–2 together and ship phase 1 first: it gives agents and CI a remote Mac mini or Linux box almost at once. Phase 2 follows. Phase 3 depends on demand, and phase 4 only happens if people ask for a path without SSH.
+**Decided (D53):** lease re-binding moves into phase 1, H.264 on Linux is dropped, and the spike is split into gates 0a and 0b ([the plan](remote-devices-plan.md)). **Recommendation:** decide phases 0–2 together and ship phase 1 first: it gives agents and CI a remote Mac mini or Linux box almost at once. Phase 2 follows. Phase 3 depends on demand, and phase 4 only happens if people ask for a path without SSH.
 
-## 11. Proposed decision text
+## 11. Decision text
 
-> **D53** Remote hosts (2026-12, research in `docs/research/remote-devices.md`): Jidr's clients (the app, the CLI and MCP) can use devices on the user's own servers, a Linux x86_64 box (D49) or a Mac, each running its own `jidr daemon`, which keeps owning its devices, RAM budget (D42), locks, jobs and leases. Clients keep a list of hosts (`hosts.json` in Jidr's data directory) and name remote devices `host/device`; unqualified names stay local. The first transport is the user's own `ssh` running `jidr daemon dial` on the server, with no open port; a native TLS listener with pairing may follow. The wire format is unchanged: remote use adds commands (`transfer.*`, `stream.open`, emulator `input.*` and `ui.dump`) and optional `hello` fields, and remote connections require an equal protocol version instead of an equal release. Screens are encoded on the server (JPEG first, then H.264). adb, the emulator console and gRPC, and the simulator runner stay on the server's loopback, and path parameters from remote connections are confined to a transfers folder. Servers run in server mode (no idle exit; amends D4 for servers): a systemd user unit on Linux, a LaunchAgent with automatic login on a Mac, since simulators need a GUI session. No hosted relay (D17, D25). All of it lives in Apache-2.0 crates (D18).
+> **D53** Remote hosts (2026-12-05, research in `docs/research/remote-devices.md`, plan in `docs/research/remote-devices-plan.md`, #136): Jidr's clients can use devices on the user's own servers, a Linux x86_64 box (D49) or a Mac, each running its own `jidr daemon`, which keeps owning its devices, RAM budget (D42), locks, jobs and leases; one daemon per server, under one service account. Clients keep a list of hosts (`hosts.json` in Jidr's data directory) and name remote devices `host/device` (remote only when the prefix is a known host), or pick a host with `--host` / `JIDR_HOST`; unqualified names stay local. The transport is the user's own `ssh` running `jidr daemon dial` on the server, which marks the connection as remote; no open port, and no hosted relay (D17, D25); a native TLS listener with pairing may follow. Remote connections need an equal protocol version instead of an equal release; local ones stay strict. The wire format is unchanged: remote use adds commands (`transfer.*`, emulator `input.tap/swipe/text` and `ui.dump`, inline screenshots, `simulator.renew`, later `stream.open`), an optional `hello.host`, and `pool.renew` re-binding a lease after a reconnect. MCP drives emulators through these daemon commands on every host instead of the emulator's gRPC and adb. Path parameters on remote connections are confined to the server's transfers folder unless the server lifts it, and the docs recommend an SSH key limited to `jidr daemon dial`. adb, the emulator console and gRPC, and the simulator runner stay on the server's loopback. Servers run `jidr daemon --server` (no idle exit; amends D4 for servers): a systemd user unit on Linux, a LaunchAgent with automatic login on a Mac, since simulators need a GUI session. Screens are encoded on the server: JPEG, then VideoToolbox H.264 on Mac servers; Linux servers stay JPEG. The first release is the CLI and MCP (USB phones on servers included); the desktop app follows. Windows clients come with the Windows app (#50). All of it lives in Apache-2.0 crates (D18).
 
 ## 12. Open questions for the maintainer
 
-1. **First release:** CLI and MCP only (phase 1), or wait for the app (phase 2)?
-2. **Version rule:** is "equal protocol version" acceptable for remote connections, given that `protocol-v0.1` has only grown additively? Or should remote connections also require equal releases (simpler, but every laptop update then needs a server update)?
-3. **Paths over SSH:** confine them by default (the same on every transport; recommended) or trust SSH users fully?
-4. **Shared servers:** one service account per server (recommended for a first version), or per-user daemons and a shared budget later?
-5. **H.264 on Linux:** openh264 behind an opt-in with Cisco's binary, or JPEG only on Linux servers?
-6. **Naming:** `host/device`, `host:device` (which clashes with adb's `127.0.0.1:5555` serials), or `--host` only?
-7. **USB phones on servers:** include remote `physical.*` in phase 1 (nearly free once paths and screens move into the daemon) or later?
-8. **Windows clients:** in scope once #50 ships a Windows app? Windows has OpenSSH built in, so the SSH transport would work there too.
+All answered on 2026-12-05; the answers, and the further questions they raised, are §1 of [the plan](remote-devices-plan.md).
+
+1. **First release:** CLI and MCP only (phase 1), or wait for the app (phase 2)? → Phase 1 ships on its own; the app follows as a feature issue.
+2. **Version rule:** is "equal protocol version" acceptable for remote connections, given that `protocol-v0.1` has only grown additively? Or should remote connections also require equal releases (simpler, but every laptop update then needs a server update)? → Equal protocol for remote connections.
+3. **Paths over SSH:** confine them by default (the same on every transport; recommended) or trust SSH users fully? → Confined by default, marked by `dial`, with a restricted-key recipe.
+4. **Shared servers:** one service account per server (recommended for a first version), or per-user daemons and a shared budget later? → One service account.
+5. **H.264 on Linux:** openh264 behind an opt-in with Cisco's binary, or JPEG only on Linux servers? → JPEG only on Linux.
+6. **Naming:** `host/device`, `host:device` (which clashes with adb's `127.0.0.1:5555` serials), or `--host` only? → `host/device` plus `--host`.
+7. **USB phones on servers:** include remote `physical.*` in phase 1 (nearly free once paths and screens move into the daemon) or later? → In phase 1.
+8. **Windows clients:** in scope once #50 ships a Windows app? Windows has OpenSSH built in, so the SSH transport would work there too. → With the Windows app (#50), not ruled out here.
 
 ## 13. Draft GitHub issue
 
