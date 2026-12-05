@@ -1,0 +1,21 @@
+[package]
+name = "jidr-testkit"
+description = "Tests only: installs jidr-fake-tool as a fake adb, emulator or simctl, with its rules or a Rust handler."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+serde_json.workspace = true
+# Builds jidr-fake-tool when $JIDR_FAKE_TOOL isn't set (MIT/Apache-2.0).
+escargot.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
