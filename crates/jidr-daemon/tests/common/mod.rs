@@ -1,18 +1,16 @@
 //! A raw-socket client on top of `jidr_daemon::testing::TestDaemon`.
 #![allow(dead_code)]
 
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use jidr_backend::fake::FakeBackend;
-use jidr_core::JidrPaths;
+use jidr_client::transport::{Reader, Writer};
+use jidr_core::{Endpoint, JidrPaths};
 use jidr_daemon::Daemon;
 use jidr_daemon::testing::TestDaemon;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 #[cfg(feature = "emulator")]
 pub mod emulator;
@@ -56,7 +54,7 @@ impl Harness {
     }
 
     pub async fn conn(&self) -> Conn {
-        Conn::open(&self.paths.socket()).await
+        Conn::open(&self.paths.endpoint()).await
     }
 
     /// A connection that already said hello.
@@ -78,17 +76,16 @@ impl Harness {
 }
 
 pub struct Conn {
-    reader: BufReader<OwnedReadHalf>,
-    writer: OwnedWriteHalf,
+    reader: BufReader<Reader>,
+    writer: Writer,
     next: u64,
     /// How long one read may wait (real emulators stop and boot slowly).
     pub read_timeout: Duration,
 }
 
 impl Conn {
-    pub async fn open(path: &Path) -> Self {
-        let s = UnixStream::connect(path).await.unwrap();
-        let (r, w) = s.into_split();
+    pub async fn open(endpoint: &Endpoint) -> Self {
+        let (r, w) = jidr_client::transport::connect(endpoint).await.unwrap();
         Self {
             reader: BufReader::new(r),
             writer: w,

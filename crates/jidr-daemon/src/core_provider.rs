@@ -1000,7 +1000,7 @@ impl CommandProvider for CoreProvider {
                     "uptime_s": self.state.started_at.elapsed().as_secs(),
                     "devices": devices.len(),
                     "running": self.state.running_count(),
-                    "socket": self.state.paths.socket(),
+                    "socket": self.state.paths.endpoint().to_string(),
                 }))
             }
             "sdk.status" => {

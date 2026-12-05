@@ -100,7 +100,7 @@ async fn setup(dumpsys: &str, dex: bool) -> Setup {
         fake_adb(&dir, call, reply)
     })
     .unwrap();
-    let c = Client::connect(&d.paths.socket(), "test").await.unwrap();
+    let c = Client::connect(&d.paths.endpoint(), "test").await.unwrap();
     c.call("device.create", json!({ "name": "P", "image": "35" }))
         .await
         .unwrap();

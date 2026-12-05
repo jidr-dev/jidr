@@ -3037,9 +3037,11 @@ dependencies = [
  "async-trait",
  "chrono",
  "dirs",
+ "hex",
  "schemars",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
  "tokio",
  "uuid",
@@ -3064,6 +3066,7 @@ dependencies = [
  "chrono",
  "jidr-adb",
  "jidr-backend",
+ "jidr-client",
  "jidr-core",
  "jidr-daemon",
  "jidr-sdk",
@@ -3078,6 +3081,7 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "windows-sys 0.61.2",
  "zip",
 ]
 

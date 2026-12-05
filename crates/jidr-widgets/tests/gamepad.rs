@@ -16,7 +16,7 @@ async fn gamepad_commands_check_the_device_and_report_no_controller() {
     let d = TestDaemon::start_with_providers(tmp.path(), vec![jidr_widgets::provider()])
         .await
         .unwrap();
-    let c = Client::connect(&d.paths.socket(), "test").await.unwrap();
+    let c = Client::connect(&d.paths.endpoint(), "test").await.unwrap();
 
     let list = c.call("commands.list", json!({})).await.unwrap();
     let spec = |id: &str| {

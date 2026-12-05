@@ -465,7 +465,7 @@ fn refresh_log(ctx: &Rc<Ctx>) {
 /// Follows the device log on a connection of its own (`logcat.follow`
 /// pushes until the connection closes).
 fn follow_logcat(ctx: &Rc<Ctx>, device: Uuid) -> JoinHandle<()> {
-    let socket = ctx.paths.socket();
+    let endpoint = ctx.paths.endpoint();
     let c = ctx.clone();
     let token_base = std::sync::Arc::new(());
     let _ = token_base;
@@ -497,7 +497,7 @@ fn follow_logcat(ctx: &Rc<Ctx>, device: Uuid) -> JoinHandle<()> {
     let _ = c;
     ctx.bridge.handle().spawn(async move {
         let _ui = AbortOnDrop(ui);
-        let Ok(client) = jidr_client::Client::connect(&socket, "gui-logcat").await else {
+        let Ok(client) = jidr_client::Client::connect(&endpoint, "gui-logcat").await else {
             return;
         };
         let mut events = client.events();
