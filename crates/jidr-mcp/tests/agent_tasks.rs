@@ -228,10 +228,32 @@ async fn open_drawer(
             println!("  KEYCODE_ALL_APPS: {e}");
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
+        // The key opens the drawer with its search field focused, and the
+        // keyboard then covers the lower icons: on Android 17 CI the tap on
+        // Settings typed "o" into the search. Back hides the keyboard and
+        // leaves the drawer open.
+        if adb
+            .shell("dumpsys input_method")
+            .await
+            .is_ok_and(|out| keyboard_shown(&out))
+        {
+            println!("  the keyboard is up over the drawer; pressing Back");
+            if let Err(e) = adb.shell("input keyevent KEYCODE_BACK").await {
+                println!("  KEYCODE_BACK: {e}");
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
         drawer = common::text(&mcp.call("ui_dump", json!({ "device": dev })).await);
         dismiss_anr(mcp, dev, &drawer).await;
     }
     drawer
+}
+
+/// Whether `dumpsys input_method` says the soft keyboard is showing.
+fn keyboard_shown(dumpsys: &str) -> bool {
+    dumpsys
+        .split_whitespace()
+        .any(|w| w == "mInputShown=true" || w == "isInputViewShown=true")
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -523,6 +545,18 @@ fn search_field_falls_back_to_the_text_field() {
         find_search_field(r#"<node text="Clock" bounds="[0,0][2,2]" />"#),
         None
     );
+}
+
+/// Regression: on Android 17 CI the all-apps key left the keyboard over the
+/// drawer, and the tap on Settings typed into the search field instead.
+#[test]
+fn keyboard_over_the_drawer_is_seen() {
+    let shown = "InputMethodManagerService:\n  mCurMethodId=com.google.android.inputmethod.latin/.LatinIME\n  mInputShown=true mShowRequested=true\n";
+    assert!(keyboard_shown(shown));
+    assert!(!keyboard_shown(
+        &shown.replace("mInputShown=true", "mInputShown=false")
+    ));
+    assert!(!keyboard_shown(""));
 }
 
 /// Regression: on API 30 CI the launcher hung after boot and its "isn't
