@@ -303,23 +303,26 @@ async fn pool_tools_lease_for_the_session() {
     d.stop().await;
 }
 
-/// adb for one ready USB phone: `exec-out screencap` prints `screen.png`
-/// from the same folder, `wm size` says 1080×2400.
-const PHONE_ADB: &str = r#"#!/bin/bash
-dir="$(dirname "$0")"
-while [ "$1" = -s ]; do shift 2; done
-case "$1" in
-  devices) printf 'List of devices attached\nR5CT1234ABC            device usb:1-1 product:shiba model:Pixel_8 device:shiba transport_id:3\n\n';;
-  track-devices) sleep 30;;
-  exec-out) cat "$dir/screen.png";;
-  shell)
-    case "$2" in
-      "wm size") echo "Physical size: 1080x2400";;
-      *) ;;
-    esac;;
-  *) ;;
-esac
-"#;
+/// adb for one ready USB phone: `exec-out screencap` prints `png`,
+/// `wm size` says 1080×2400.
+fn phone_adb(dir: &std::path::Path, png: Vec<u8>) {
+    jidr_testkit::install_fake_fn(dir, "adb", move |call, reply| {
+        match (call.arg(0), call.arg(1)) {
+            ("devices", _) => reply.out(
+                "List of devices attached\n\
+                 R5CT1234ABC            device usb:1-1 product:shiba model:Pixel_8 device:shiba transport_id:3\n\n",
+            ),
+            ("track-devices", _) => {
+                reply.wait(std::time::Duration::from_secs(30));
+            }
+            ("exec-out", _) => reply.out(&png),
+            ("shell", "wm size") => reply.out("Physical size: 1080x2400\n"),
+            _ => {}
+        }
+        0
+    })
+    .unwrap();
+}
 
 /// A 1080×2400 PNG, as a phone's `screencap` gives it.
 fn phone_screen_png() -> Vec<u8> {
@@ -340,11 +343,7 @@ fn phone_screen_png() -> Vec<u8> {
 #[tokio::test]
 async fn screenshot_returns_an_image_through_the_daemon() {
     let (_t, d, _h, mcp) = setup(McpOptions::default()).await;
-    let tools = d.studio.join("platform-tools");
-    std::fs::write(tools.join("adb"), PHONE_ADB).unwrap();
-    std::fs::write(tools.join("screen.png"), phone_screen_png()).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(tools.join("adb"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    phone_adb(&d.studio.join("platform-tools"), phone_screen_png());
 
     let shot = mcp
         .call("screenshot", json!({ "device": "R5CT1234ABC" }))

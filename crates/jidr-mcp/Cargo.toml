@@ -22,10 +22,11 @@ base64 = "0.22"
 uuid.workspace = true
 
 [dev-dependencies]
-jidr-daemon.workspace = true
+jidr-daemon = { workspace = true, features = ["testing"] }
 jidr-adb.workspace = true
 jidr-backend.workspace = true
 jidr-widgets.workspace = true
+jidr-testkit.workspace = true
 png.workspace = true
 tempfile.workspace = true
 rmcp = { workspace = true, features = ["client", "transport-child-process"] }

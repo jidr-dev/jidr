@@ -1,52 +1,83 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! Slimming against a fake `simctl` that keeps launchd's overrides as files.
 
-use std::os::unix::fs::PermissionsExt;
+use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use jidr_simctl::{Simctl, slim};
+use jidr_testkit::{install_fake, install_fake_fn};
+use serde_json::json;
 
 const UDID: &str = "AB23FDD0-7426-4825-836D-D15A7539267D";
 
 /// `spawn <udid> launchctl disable|enable system/<label>` and `print-disabled
-/// system`. `com.apple.flaky` fails once, and the first `print-disabled`
-/// answers launchd_sim's "tearing down" error, as right after a reboot.
+/// system`, with launchd's overrides as files in `off/`. `com.apple.flaky`
+/// fails once, and the first `print-disabled` answers launchd_sim's "tearing
+/// down" error, as right after a reboot.
 fn fake(dir: &Path) -> Simctl {
-    let script = dir.join("simctl");
     std::fs::create_dir_all(dir.join("off")).unwrap();
-    std::fs::write(
-        &script,
-        r#"#!/bin/sh
-d="$(dirname "$0")"
-echo "$*" >> "$d/calls"
-[ "$1" = spawn ] && [ "$3" = launchctl ] || exit 64
-case "$4" in
-  disable|enable)
-    label="${5#system/}"
-    if [ "$label" = com.apple.flaky ] && [ ! -e "$d/flaked" ]; then
-      touch "$d/flaked"; echo "launchctl failed (code=124)" >&2; exit 1
-    fi
-    if [ "$4" = disable ]; then touch "$d/off/$label"; else rm -f "$d/off/$label"; fi
-    echo "Warning: Please switch to user/foreground/$label service identifier (rdar://78126471)" >&2
-    ;;
-  print-disabled)
-    if [ ! -e "$d/settled" ]; then
-      touch "$d/settled"
-      echo "An error was encountered processing the command (domain=com.apple.CoreSimulator.LaunchdSimError, code=124): Domain is tearing down" >&2
-      exit 124
-    fi
-    printf '\n\tdisabled services = {\n'
-    for f in "$d"/off/*; do [ -e "$f" ] && printf '\t\t"%s" => disabled\n' "$(basename "$f")"; done
-    printf '\t\t"com.apple.tipsd" => enabled\n\t}\n'
-    ;;
-  *) exit 64 ;;
-esac
-"#,
-    )
+    let d = dir.to_path_buf();
+    // The first caller to create `name` gets true (calls run in parallel).
+    let first = |d: &Path, name: &str| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(d.join(name))
+            .is_ok()
+    };
+    let simctl = install_fake_fn(dir, "simctl", move |call, reply| {
+        let mut calls = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(d.join("calls"))
+            .unwrap();
+        calls
+            .write_all(format!("{}\n", call.line()).as_bytes())
+            .unwrap();
+        if call.arg(0) != "spawn" || call.arg(2) != "launchctl" {
+            return 64;
+        }
+        let off = d.join("off");
+        match call.arg(3) {
+            verb @ ("disable" | "enable") => {
+                let label = call.arg(4).strip_prefix("system/").unwrap_or(call.arg(4));
+                if label == "com.apple.flaky" && first(&d, "flaked") {
+                    reply.err("launchctl failed (code=124)\n");
+                    return 1;
+                }
+                if verb == "disable" {
+                    std::fs::write(off.join(label), "").unwrap();
+                } else {
+                    let _ = std::fs::remove_file(off.join(label));
+                }
+                reply.err(format!(
+                    "Warning: Please switch to user/foreground/{label} service identifier (rdar://78126471)\n"
+                ));
+                0
+            }
+            "print-disabled" => {
+                if first(&d, "settled") {
+                    reply.err("An error was encountered processing the command (domain=com.apple.CoreSimulator.LaunchdSimError, code=124): Domain is tearing down\n");
+                    return 124;
+                }
+                let mut labels: Vec<String> = std::fs::read_dir(&off)
+                    .unwrap()
+                    .map(|f| f.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect();
+                labels.sort();
+                reply.out("\n\tdisabled services = {\n");
+                for l in labels {
+                    reply.out(format!("\t\t\"{l}\" => disabled\n"));
+                }
+                reply.out("\t\t\"com.apple.tipsd\" => enabled\n\t}\n");
+                0
+            }
+            _ => 64,
+        }
+    })
     .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    Simctl::new(script)
+    Simctl::new(simctl)
 }
 
 #[tokio::test]
@@ -101,9 +132,12 @@ async fn slims_reads_back_and_unslims() {
 #[tokio::test]
 async fn a_change_that_keeps_failing_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
-    let script = dir.path().join("simctl");
-    std::fs::write(&script, "#!/bin/sh\necho 'Invalid device: x' >&2\nexit 2\n").unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let script = install_fake(
+        dir.path(),
+        "simctl",
+        &json!([{ "stderr": "Invalid device: x\n", "exit": 2 }]),
+    )
+    .unwrap();
     let simctl = Simctl::new(script);
     let e = simctl
         .set_services(UDID, &["com.apple.searchd"], &[], &|_, _| {})

@@ -26,8 +26,13 @@ async-trait.workspace = true
 zip.workspace = true
 notify.workspace = true
 tempfile.workspace = true
+# The `testing` feature: fake tools for `testing::fake_studio`.
+jidr-testkit = { workspace = true, optional = true }
 
 [dev-dependencies]
+# Itself, so its own tests get `testing`.
+jidr-daemon = { workspace = true, features = ["testing"] }
+jidr-testkit.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 proptest.workspace = true
@@ -36,5 +41,7 @@ proptest.workspace = true
 workspace = true
 
 [features]
+# `testing`: `TestDaemon` and the fake SDK, for tests in this and other crates.
+testing = ["dep:jidr-testkit"]
 # Tests that need a running Android emulator (Linux KVM in CI, arm64 on an Apple Silicon Mac).
 emulator = []

@@ -8,20 +8,12 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use common::Harness;
-use serde_json::json;
+use jidr_testkit::install_fake;
+use serde_json::{Value, json};
 
-/// Replaces the fake SDK's `adb` with `body` (a `sh` script).
-fn replace_adb(h: &Harness, body: &str) {
-    let adb = h.tmp.path().join("studio/platform-tools/adb");
-    // Write a sibling and rename: never rewrite a script a shell may be reading.
-    let tmp = adb.with_extension("new");
-    std::fs::write(&tmp, body).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    std::fs::rename(&tmp, &adb).unwrap();
+/// Gives the fake SDK's `adb` new `rules`.
+fn replace_adb(h: &Harness, rules: &Value) {
+    install_fake(&h.tmp.path().join("studio/platform-tools"), "adb", rules).unwrap();
 }
 
 async fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
@@ -51,15 +43,13 @@ async fn stop_syncs_guest_storage_before_shutdown() {
     let release = h.tmp.path().join("release");
     replace_adb(
         &h,
-        &format!(
-            "#!/bin/sh\necho \"$*\" >> '{log}'\n\
-             while [ \"$1\" = -s ]; do shift 2; done\n\
-             if [ \"$1 $2\" = 'shell sync' ]; then\n\
-               i=0; while [ ! -e '{release}' ] && [ $i -lt 500 ]; do sleep 0.02; i=$((i+1)); done\n\
-             fi\necho ok\n",
-            log = log.display(),
-            release = release.display(),
-        ),
+        &json!([
+            {
+                "args": ["shell", "sync"], "skip_serial": true, "log_args_to": log,
+                "wait_for": release, "wait_ms": 10_000, "stdout": "ok\n"
+            },
+            { "log_args_to": log, "stdout": "ok\n" }
+        ]),
     );
 
     let mut c2 = h.client().await;
@@ -90,7 +80,10 @@ async fn stop_goes_ahead_when_the_guest_sync_fails() {
     c.ok("device.create", json!({ "name": "F", "image": "35" }))
         .await;
     c.run("device.start", json!({ "device": "F" })).await;
-    replace_adb(&h, "#!/bin/sh\necho 'error: device offline' >&2\nexit 1\n");
+    replace_adb(
+        &h,
+        &json!([{ "stderr": "error: device offline\n", "exit": 1 }]),
+    );
     let s = c.ok("device.stop", json!({ "device": "F" })).await;
     assert_eq!(s["status"]["state"], "stopped", "{s}");
     assert!(h.backend.running().is_empty());

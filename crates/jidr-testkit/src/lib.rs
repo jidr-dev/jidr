@@ -1,0 +1,315 @@
+//! Fake tools for tests, on every OS (#50: Windows has no `sh`).
+//!
+//! [`install_fake`] copies `jidr-fake-tool` as `<dir>/<name>[.exe]` and
+//! writes its rules next to it, as `<name>.fake.json`: an ordered list of
+//! rules, the first match wins (the fields are documented in
+//! `crates/jidr-fake-tool/src/rules.rs` and `CONTRIBUTING.md`). A fake that
+//! keeps state is a Rust closure instead: [`install_fake_fn`].
+//!
+//! The fake tool is `$JIDR_FAKE_TOOL` (CI and `cargo xtask ci` build it once
+//! and set it), else it is built once per test process with `escargot`.
+
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+/// Names the prebuilt `jidr-fake-tool` executable.
+pub const FAKE_TOOL_ENV: &str = "JIDR_FAKE_TOOL";
+
+/// The `jidr-fake-tool` executable: `$JIDR_FAKE_TOOL`, else built once per
+/// process into `<target>/jidr-testkit` (its own folder, so it never waits
+/// on the build lock of the `cargo test` that runs us).
+pub fn fake_tool() -> io::Result<PathBuf> {
+    static TOOL: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    TOOL.get_or_init(locate).clone().map_err(io::Error::other)
+}
+
+fn locate() -> Result<PathBuf, String> {
+    if let Some(p) = std::env::var_os(FAKE_TOOL_ENV).filter(|p| !p.is_empty()) {
+        let p = PathBuf::from(p);
+        return if p.is_file() {
+            Ok(p)
+        } else {
+            Err(format!(
+                "${FAKE_TOOL_ENV} is {}, which isn't a file",
+                p.display()
+            ))
+        };
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(|t| root.join(t))
+        .unwrap_or_else(|| root.join("target"))
+        .join("jidr-testkit");
+    escargot::CargoBuild::new()
+        .manifest_path(root.join("Cargo.toml"))
+        .package("jidr-fake-tool")
+        .bin("jidr-fake-tool")
+        .target_dir(target)
+        .run()
+        .map(|r| r.path().to_path_buf())
+        .map_err(|e| format!("building jidr-fake-tool (set ${FAKE_TOOL_ENV} to skip it): {e}"))
+}
+
+/// Installs a fake `name` in `dir` acting out `rules` (a JSON list) and
+/// returns its path, `name` plus the platform's executable suffix.
+pub fn install_fake(dir: &Path, name: &str, rules: &Value) -> io::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let exe = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    copy_tool(&fake_tool()?, &exe)?;
+    set_rules(&exe, rules)?;
+    Ok(exe)
+}
+
+/// Replaces the rules of the fake at `fake`. The file is swapped whole, so a
+/// call already running reads either the old rules or the new ones.
+pub fn set_rules(fake: &Path, rules: &Value) -> io::Result<()> {
+    if !rules.is_array() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the rules must be a JSON list",
+        ));
+    }
+    let path = rules_path(fake)?;
+    let tmp = sibling(&path);
+    std::fs::write(&tmp, serde_json::to_vec_pretty(rules)?)?;
+    std::fs::rename(&tmp, &path)
+}
+
+/// `<dir>/<name>.fake.json` for the fake `<dir>/<name>[.exe]`.
+fn rules_path(fake: &Path) -> io::Result<PathBuf> {
+    let file = fake
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a fake needs a file name"))?;
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let name = match file.strip_suffix(suffix) {
+        Some(stem) if !suffix.is_empty() => stem,
+        _ => &file,
+    };
+    Ok(fake.with_file_name(format!("{name}.fake.json")))
+}
+
+/// Copies the tool unless an equal-sized copy is already there; a fresh copy
+/// is renamed into place, so a running fake is never written to.
+fn copy_tool(tool: &Path, exe: &Path) -> io::Result<()> {
+    let len = std::fs::metadata(tool)?.len();
+    if std::fs::metadata(exe).is_ok_and(|m| m.len() == len) {
+        return Ok(());
+    }
+    let tmp = sibling(exe);
+    std::fs::copy(tool, &tmp)?;
+    std::fs::rename(&tmp, exe)
+}
+
+fn sibling(path: &Path) -> PathBuf {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let file = path
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    path.with_file_name(format!(
+        ".{file}.{}-{}.tmp",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+/// A call to a fake installed with [`install_fake_fn`].
+#[derive(Debug, Clone, Default)]
+pub struct Call {
+    /// Every argument, `-s` pairs included.
+    pub args: Vec<String>,
+    /// The fake's environment.
+    pub env: BTreeMap<String, String>,
+}
+
+impl Call {
+    fn from_json(v: &Value) -> Call {
+        let strings = |v: &Value| v.as_str().unwrap_or_default().to_string();
+        Call {
+            args: v["args"]
+                .as_array()
+                .map(|a| a.iter().map(strings).collect())
+                .unwrap_or_default(),
+            env: v["env"]
+                .as_object()
+                .map(|m| m.iter().map(|(k, v)| (k.clone(), strings(v))).collect())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// The serial of the last leading `-s <serial>` pair.
+    pub fn serial(&self) -> Option<&str> {
+        let n = self.args.len() - self.rest().len();
+        (n >= 2).then(|| self.args[n - 1].as_str())
+    }
+
+    /// The arguments after the leading `-s <serial>` pairs.
+    pub fn rest(&self) -> &[String] {
+        let mut rest = &self.args[..];
+        while rest.len() >= 2 && rest[0] == "-s" {
+            rest = &rest[2..];
+        }
+        rest
+    }
+
+    /// `rest()[i]`, or `""` past the end (like `$1`, `$2` … in `sh`).
+    pub fn arg(&self, i: usize) -> &str {
+        self.rest().get(i).map(String::as_str).unwrap_or_default()
+    }
+
+    /// Every argument joined by spaces (`$*` in `sh`).
+    pub fn line(&self) -> String {
+        self.args.join(" ")
+    }
+}
+
+/// What a handler answers with. Writes to a fake that has gone are dropped.
+#[derive(Debug)]
+pub struct Reply {
+    stream: TcpStream,
+}
+
+impl Reply {
+    /// Writes to the fake's stdout.
+    pub fn out(&mut self, text: impl AsRef<[u8]>) {
+        self.frame(b'o', text.as_ref());
+    }
+
+    /// Writes to the fake's stderr.
+    pub fn err(&mut self, text: impl AsRef<[u8]>) {
+        self.frame(b'e', text.as_ref());
+    }
+
+    /// Waits for `d`, as a tool that keeps running. Returns false as soon as
+    /// the fake's process is gone (killed by the code under test).
+    pub fn wait(&mut self, d: Duration) -> bool {
+        let deadline = Instant::now() + d;
+        let mut byte = [0u8; 1];
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return true;
+            }
+            let step = left.min(Duration::from_millis(50));
+            if self.stream.set_read_timeout(Some(step)).is_err() {
+                return false;
+            }
+            match self.stream.peek(&mut byte) {
+                Ok(0) => return false,
+                Ok(_) => std::thread::sleep(step),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => return false,
+            }
+        }
+    }
+
+    fn frame(&mut self, kind: u8, payload: &[u8]) {
+        let len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+        let mut buf = Vec::with_capacity(5 + payload.len());
+        buf.push(kind);
+        buf.extend_from_slice(&len.to_be_bytes());
+        buf.extend_from_slice(payload);
+        let _ = self.stream.write_all(&buf);
+        let _ = self.stream.flush();
+    }
+}
+
+/// A handler: answers one call through the [`Reply`] and returns the exit
+/// code. Calls run on their own threads, so it may block.
+pub type Handler = dyn Fn(&Call, &mut Reply) -> i32 + Send + Sync;
+
+/// Installs a fake `name` in `dir` whose every call runs `handler` in this
+/// process (over a loopback socket), for fakes that keep state. The
+/// listener lives as long as the process.
+pub fn install_fake_fn<F>(dir: &Path, name: &str, handler: F) -> io::Result<PathBuf>
+where
+    F: Fn(&Call, &mut Reply) -> i32 + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let handler: Arc<Handler> = Arc::new(handler);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let handler = handler.clone();
+            std::thread::spawn(move || serve(stream, &*handler));
+        }
+    });
+    install_fake(dir, name, &json!([{ "serve": addr.to_string() }]))
+}
+
+fn serve(stream: TcpStream, handler: &Handler) {
+    let Ok(read) = stream.try_clone() else { return };
+    let mut line = String::new();
+    if BufReader::new(read.take(16 << 20))
+        .read_line(&mut line)
+        .is_err()
+    {
+        return;
+    }
+    let Ok(v) = serde_json::from_str::<Value>(&line) else {
+        return;
+    };
+    let call = Call::from_json(&v);
+    let mut reply = Reply { stream };
+    let code = handler(&call, &mut reply);
+    reply.frame(b'x', &code.to_be_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(args: &[&str]) -> Call {
+        Call {
+            args: args.iter().map(|a| a.to_string()).collect(),
+            ..Call::default()
+        }
+    }
+
+    #[test]
+    fn a_call_skips_its_serials() {
+        let c = call(&["-s", "emulator-5554", "shell", "id"]);
+        assert_eq!(c.serial(), Some("emulator-5554"));
+        assert_eq!(c.rest(), ["shell", "id"]);
+        assert_eq!((c.arg(0), c.arg(1), c.arg(2)), ("shell", "id", ""));
+        assert_eq!(c.line(), "-s emulator-5554 shell id");
+        assert_eq!(call(&["devices"]).serial(), None);
+        assert_eq!(call(&["-s"]).rest(), ["-s"], "a lone -s is an argument");
+    }
+
+    #[test]
+    fn rules_sit_next_to_the_fake() {
+        let exe = format!("adb{}", std::env::consts::EXE_SUFFIX);
+        assert_eq!(
+            rules_path(&Path::new("/sdk/platform-tools").join(exe)).unwrap(),
+            Path::new("/sdk/platform-tools/adb.fake.json")
+        );
+        let dir = std::env::temp_dir().join(format!("jidr-testkit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("tool");
+        set_rules(&fake, &json!([{ "exit": 3 }])).unwrap();
+        let text = std::fs::read_to_string(dir.join("tool.fake.json")).unwrap();
+        assert!(text.contains("\"exit\": 3"), "{text}");
+        assert!(
+            set_rules(&fake, &json!({ "exit": 3 })).is_err(),
+            "not a list"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
