@@ -238,20 +238,79 @@ async fn crash_is_reported_not_restarted() {
 }
 
 #[tokio::test]
-async fn socket_is_private_and_single_instance() {
-    use std::os::unix::fs::PermissionsExt;
+async fn endpoint_is_private_and_single_instance() {
     let h = Harness::start().await;
-    let mode = std::fs::metadata(h.paths.socket())
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(mode, 0o600);
-    let err = jidr_daemon::server::bind(&h.paths.socket()).unwrap_err();
+    let endpoint = h.paths.endpoint();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let jidr_core::Endpoint::Unix(path) = &endpoint else {
+            panic!("a Unix socket on Unix: {endpoint}");
+        };
+        let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let err = jidr_daemon::server::bind(&endpoint).unwrap_err();
     assert_eq!(err.code, jidr_core::ErrorCode::Busy);
-    let socket = h.paths.socket();
+    assert!(endpoint.is_listening());
     h.stop().await;
-    assert!(!socket.exists(), "socket removed on shutdown");
+    assert!(!endpoint.exists(), "endpoint gone on shutdown");
+    assert!(!endpoint.is_listening());
+}
+
+/// D54: two data directories (`JIDR_HOME`s) get two endpoints, so two test
+/// daemons never meet.
+#[tokio::test]
+async fn each_data_dir_has_its_own_endpoint() {
+    let a = Harness::start().await;
+    let b = Harness::start().await;
+    assert_ne!(a.paths.endpoint(), b.paths.endpoint());
+    assert!(a.paths.endpoint().is_listening() && b.paths.endpoint().is_listening());
+    a.stop().await;
+    b.stop().await;
+}
+
+/// D54, ADR-0005: the pipe admits only the user running the daemon. The
+/// default pipe DACL would also give Everyone and the anonymous account read
+/// access.
+#[cfg(windows)]
+#[tokio::test]
+async fn the_pipe_admits_only_the_current_user() {
+    use jidr_daemon::transport::{Listener, pipe_security};
+    let tmp = tempfile::tempdir().unwrap();
+    let endpoint = jidr_core::JidrPaths::under(tmp.path()).endpoint();
+    let listener = Listener::bind(&endpoint).unwrap();
+    let sid = pipe_security::current_user_sid().unwrap();
+    let dacl = listener.pipe_dacl().unwrap();
+    assert!(
+        dacl.starts_with("D:P"),
+        "protected, nothing inherited: {dacl}"
+    );
+    assert_eq!(dacl.matches("(A;").count(), 1, "one allow entry: {dacl}");
+    assert!(
+        dacl.contains(&sid),
+        "the allow entry is the current user: {dacl}"
+    );
+}
+
+/// Regression guard: a client that connects while the daemon is between pipe
+/// instances is retried, not refused, so many clients at once all get in.
+#[tokio::test]
+async fn many_clients_connect_at_once() {
+    let h = Harness::start().await;
+    let mut tasks = Vec::new();
+    for _ in 0..32 {
+        let endpoint = h.paths.endpoint();
+        tasks.push(tokio::spawn(async move {
+            jidr_client::Client::connect(&endpoint, "test")
+                .await
+                .map(|_| ())
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap().unwrap();
+    }
+    h.stop().await;
 }
 
 /// Regression (9e manual check, 2026-10-16): with the emulator from Android

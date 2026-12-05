@@ -14,10 +14,10 @@ use serde_json::json;
 async fn setup(opts: McpOptions) -> (tempfile::TempDir, TestDaemon, jidr_client::Client, Mcp) {
     let tmp = tempfile::tempdir().unwrap();
     let d = TestDaemon::start(tmp.path()).await.unwrap();
-    let human = jidr_client::Client::connect(&d.paths.socket(), "test")
+    let human = jidr_client::Client::connect(&d.paths.endpoint(), "test")
         .await
         .unwrap();
-    let agent = jidr_client::Client::connect(&d.paths.socket(), "mcp")
+    let agent = jidr_client::Client::connect(&d.paths.endpoint(), "mcp")
         .await
         .unwrap();
     let mcp = Mcp::connect(agent, opts).await;
@@ -377,7 +377,7 @@ async fn device_tools_call_commands_the_daemon_has() {
     let d = TestDaemon::start_with_providers(tmp.path(), vec![jidr_widgets::provider()])
         .await
         .unwrap();
-    let c = jidr_client::Client::connect(&d.paths.socket(), "test")
+    let c = jidr_client::Client::connect(&d.paths.endpoint(), "test")
         .await
         .unwrap();
     let list = c.call("commands.list", json!({})).await.unwrap();

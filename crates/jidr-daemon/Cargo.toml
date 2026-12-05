@@ -29,6 +29,15 @@ tempfile.workspace = true
 # The `testing` feature: fake tools for `testing::fake_studio`.
 jidr-testkit = { workspace = true, optional = true }
 
+# The named pipe's owner-only security descriptor (D54, ADR-0005).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 # Itself, so its own tests get `testing`.
 jidr-daemon = { workspace = true, features = ["testing"] }
@@ -36,6 +45,7 @@ jidr-testkit.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 proptest.workspace = true
+jidr-client.workspace = true
 
 [lints]
 workspace = true

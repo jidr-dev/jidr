@@ -423,14 +423,14 @@ async fn before_connect(paths: &JidrPaths, cmd: &Cmd, out: Out) -> JidrResult<bo
         action: Some(DaemonCmd::Stop),
     } = cmd
     {
-        let socket = paths.socket();
-        if !socket.exists() {
+        let endpoint = paths.endpoint();
+        if !endpoint.exists() {
             out.ok(&json!({ "stopped": false }), |_| {
                 "The daemon isn't running.".into()
             });
             return Ok(true);
         }
-        jidr_client::shutdown_daemon(&socket).await?;
+        jidr_client::shutdown_daemon(&endpoint).await?;
         out.ok(&json!({ "stopped": true }), |_| "Daemon stopped.".into());
         return Ok(true);
     }

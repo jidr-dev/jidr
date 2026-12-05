@@ -15,7 +15,7 @@ pub mod track;
 pub use cancel::Cancel;
 pub use error::{ErrorCode, JidrError, JidrResult, ResultExt};
 pub use model::*;
-pub use paths::JidrPaths;
+pub use paths::{Endpoint, JidrPaths};
 pub use physical::{
     PhoneBattery, PhoneConnectInfo, PhoneConnection, PhoneScreen, PhoneState, PhysicalDevice,
 };

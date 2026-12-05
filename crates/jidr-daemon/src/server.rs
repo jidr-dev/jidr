@@ -1,18 +1,17 @@
-//! JSON-RPC 2.0 over newline-delimited JSON on a Unix socket.
+//! JSON-RPC 2.0 over newline-delimited JSON on a Unix socket, or a named
+//! pipe on Windows ([`crate::transport`]).
 
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use jidr_adb::Adb;
 use jidr_core::provider::{BytesFn, CallCtx, DaemonContext, ProgressFn, parse_params};
 use jidr_core::rpc::Notification;
-use jidr_core::{ErrorCode, JidrError, JidrResult, ResultExt};
+use jidr_core::{Endpoint, ErrorCode, JidrError, JidrResult};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -22,44 +21,16 @@ use crate::rpc::{
     self, HelloParams, HelloResult, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR, Request,
     Response, RpcError,
 };
+use crate::transport::{Listener, Reader, Writer};
 
 /// Longest request line we accept (APK paths, not APK bytes, go over the wire).
 pub const MAX_LINE: usize = 4 * 1024 * 1024;
-/// macOS limits Unix socket paths to 104 bytes.
-const MAX_SOCKET_PATH: usize = 100;
 
-/// Binds the daemon socket (mode 0600), replacing a stale one. Fails with
-/// `busy` if another daemon is listening.
-pub fn bind(path: &Path) -> JidrResult<UnixListener> {
-    if path.as_os_str().len() > MAX_SOCKET_PATH {
-        return Err(JidrError::usage(format!(
-            "socket path is too long for a Unix socket ({} bytes): {}",
-            path.as_os_str().len(),
-            path.display()
-        )));
-    }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)
-            .ctx(ErrorCode::Unexpected, format!("creating {}", dir.display()))?;
-    }
-    if path.exists() {
-        if std::os::unix::net::UnixStream::connect(path).is_ok() {
-            return Err(JidrError::busy(format!(
-                "another Jidr daemon is listening on {}",
-                path.display()
-            )));
-        }
-        std::fs::remove_file(path).ctx(ErrorCode::Unexpected, "removing stale socket")?;
-    }
-    let listener = UnixListener::bind(path)
-        .ctx(ErrorCode::Unexpected, format!("binding {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .ctx(ErrorCode::Unexpected, "setting socket permissions")?;
-    }
-    Ok(listener)
+/// Starts listening at `endpoint`: a Unix socket (mode 0600, replacing a
+/// stale one) or an owner-only named pipe on Windows. Fails with `busy` if
+/// another daemon is listening.
+pub fn bind(endpoint: &Endpoint) -> JidrResult<Listener> {
+    Listener::bind(endpoint)
 }
 
 fn line(v: &impl serde::Serialize) -> String {
@@ -68,8 +39,7 @@ fn line(v: &impl serde::Serialize) -> String {
     })
 }
 
-pub(crate) async fn handle_connection(daemon: Arc<Daemon>, stream: UnixStream) {
-    let (r, mut w) = stream.into_split();
+pub(crate) async fn handle_connection(daemon: Arc<Daemon>, r: Reader, mut w: Writer) {
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     let writer = tokio::spawn(async move {
         while let Some(mut l) = rx.recv().await {
