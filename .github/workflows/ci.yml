@@ -14,7 +14,8 @@ env:
   RUST_BACKTRACE: "1"
 
 jobs:
-  # Full gate: fmt, clippy, tests, license-check.
+  # Full gate: fmt, clippy, tests, license-check. `xtask ci` builds
+  # jidr-fake-tool once and sets JIDR_FAKE_TOOL for the tests.
   check:
     name: fmt, clippy, tests, license-check (Linux)
     runs-on: ubuntu-latest
@@ -184,6 +185,11 @@ jobs:
           exit 1
       - name: Build the on-device helper (ADR-0003)
         run: cargo xtask helper --arch x86_64
+      - name: Build the tests' fake tools once (jidr-fake-tool)
+        # Without JIDR_FAKE_TOOL, jidr-testkit builds it in every test process.
+        run: |
+          cargo build -p jidr-fake-tool --locked
+          echo "JIDR_FAKE_TOOL=$PWD/target/debug/jidr-fake-tool" >> "$GITHUB_ENV"
       - name: Emulator tests
         # Only this shard's tests, all of which boot a device; the check job
         # already runs the offline tests. `--no-fail-fast` so one flaky test

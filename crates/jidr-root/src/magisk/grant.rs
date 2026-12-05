@@ -181,25 +181,24 @@ pub async fn grant_shell(ctx: &CallCtx, adb: &Adb, adb_root_allowed: bool) -> Ji
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jidr_testkit::install_fake;
+    use serde_json::json;
     use std::path::Path;
-
-    fn write_exec(path: &Path, body: &str) {
-        std::fs::write(path, body).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-    }
 
     /// A fake adb whose `su -c id` never grants root (the prompt stays pending).
     fn adb_that_never_grants(dir: &Path) -> Adb {
-        let adb = dir.join("adb");
-        write_exec(
-            &adb,
-            "#!/bin/sh\nwhile [ \"$1\" = -s ]; do shift 2; done\ncase \"$1\" in\n  shell)\n    case \"$2\" in\n      \"su -c id\") echo denied >&2; exit 1;;\n      \"id -u\") echo 2000;;\n      *) echo ok;;\n    esac;;\n  *) echo ok;;\nesac\n",
-        );
-        Adb::new(adb)
+        Adb::new(
+            install_fake(
+                dir,
+                "adb",
+                &json!([
+                    { "args": ["shell", "su -c id"], "skip_serial": true, "stderr": "denied\n", "exit": 1 },
+                    { "args": ["shell", "id -u"], "skip_serial": true, "stdout": "2000\n" },
+                    { "stdout": "ok\n" }
+                ]),
+            )
+            .unwrap(),
+        )
     }
 
     #[test]
@@ -225,15 +224,15 @@ mod tests {
         // The first `su -c id` gets no answer (magiskd still holds an older
         // request); the second one is root.
         let dir = tempfile::tempdir().unwrap();
-        let adb = dir.path().join("adb");
-        let tries = dir.path().join("tries");
-        write_exec(
-            &adb,
-            &format!(
-                "#!/bin/sh\nwhile [ \"$1\" = -s ]; do shift 2; done\necho x >> {t}\n[ \"$(wc -l < {t})\" -ge 2 ] || exit 1\necho \"uid=0(root) gid=0(root)\"\n",
-                t = tries.display()
-            ),
-        );
+        let adb = install_fake(
+            &dir.path().join("first-fails"),
+            "adb",
+            &json!([
+                { "unless_exists": "tried", "touch": "tried", "exit": 1 },
+                { "stdout": "uid=0(root) gid=0(root)\n" }
+            ]),
+        )
+        .unwrap();
         let cancel = jidr_core::Cancel::new();
         let adb = Adb::new(adb);
         assert!(
@@ -252,11 +251,15 @@ mod tests {
     #[tokio::test]
     async fn guided_grant_succeeds_once_su_answers_root() {
         let dir = tempfile::tempdir().unwrap();
-        let adb = dir.path().join("adb");
-        write_exec(
-            &adb,
-            "#!/bin/sh\nwhile [ \"$1\" = -s ]; do shift 2; done\ncase \"$1\" in\n  shell) echo \"uid=0(root) gid=0(root)\";;\n  *) echo ok;;\nesac\n",
-        );
+        let adb = install_fake(
+            dir.path(),
+            "adb",
+            &json!([
+                { "args": ["shell"], "skip_serial": true, "stdout": "uid=0(root) gid=0(root)\n" },
+                { "stdout": "ok\n" }
+            ]),
+        )
+        .unwrap();
         let cancel = jidr_core::Cancel::new();
         poll_for_grant(&cancel, &Adb::new(adb), Duration::from_secs(5))
             .await

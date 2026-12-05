@@ -8,22 +8,18 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use common::{Conn, Harness};
+use jidr_testkit::install_fake;
 use serde_json::{Value, json};
 
 /// Replaces the fake SDK's adb with one that logs its arguments.
 fn logging_adb(h: &Harness) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let log = h.tmp.path().join("adb.log");
-    let adb = h.tmp.path().join("studio/platform-tools/adb");
-    std::fs::write(
-        &adb,
-        format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\necho ok\n",
-            log.display()
-        ),
+    install_fake(
+        &h.tmp.path().join("studio/platform-tools"),
+        "adb",
+        &json!([{ "log_args_to": log, "stdout": "ok\n" }]),
     )
     .unwrap();
-    std::fs::set_permissions(&adb, std::fs::Permissions::from_mode(0o755)).unwrap();
     log
 }
 

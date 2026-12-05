@@ -1,63 +1,91 @@
-//! `jidr-adb` against a fake `adb` shell script: argument passing, output
-//! parsing and error classification without a real device.
+//! `jidr-adb` against a fake `adb` (`jidr-testkit`): argument passing,
+//! output parsing and error classification without a real device.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use jidr_adb::{Adb, InstallOptions};
 use jidr_core::ErrorCode;
+use jidr_testkit::{Call, Reply, install_fake_fn};
 
-const FAKE: &str = r#"#!/bin/bash
-echo "$*" >> "$(dirname "$0")/calls.log"
-serial=""
-if [ "$1" = "-s" ]; then serial="$2"; shift 2; fi
-if [ "$serial" = "emulator-9999" ]; then
-  echo "error: device 'emulator-9999' not found" >&2; exit 1
-fi
-case "$1" in
-  version) echo "Android Debug Bridge version 1.0.41";;
-  devices) printf 'List of devices attached\nemulator-5554\tdevice\nemulator-5556\toffline\n\n';;
-  shell)
-    case "$2" in
-      "getprop sys.boot_completed") echo 1;;
-      "exit 3") echo partial; exit 3;;
-      *) echo "ran: $2";;
-    esac;;
-  install)
-    apk="${@: -1}"
-    if [[ "$apk" == *bad-sig* ]]; then
-      echo "Performing Streamed Install"
-      echo "adb: failed to install $apk: Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: Existing package signatures do not match]" >&2
-      exit 1
-    fi
-    echo "Performing Streamed Install"; echo "Success";;
-  uninstall) echo "Success";;
-  push) echo "$2: 1 file pushed";;
-  pull) touch "$3"; echo "$2: 1 file pulled";;
-  root)
-    if [ "$serial" = "emulator-5556" ]; then echo "adbd cannot run as root in production builds"; exit 1; fi
-    echo "restarting adbd as root";;
-  unroot) echo "restarting adbd as non root";;
-  connect) echo "connected to $2";;
-  logcat)
-    if [ "$2" = "-d" ]; then echo "D/tag: one"; echo "D/tag: two";
-    elif [ "$2" = "-c" ]; then :;
-    else echo "I/live: a"; echo "I/live: b"; sleep 30; fi;;
-  slow) sleep 10;;
-  *) echo "unknown command $1" >&2; exit 1;;
-esac
-"#;
+/// adb as it answers for two emulators: `emulator-9999` doesn't exist and
+/// `emulator-5556` can't run adbd as root. Every call lands in `calls.log`.
+fn answer(dir: &Path, call: &Call, reply: &mut Reply) -> i32 {
+    let mut log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("calls.log"))
+        .unwrap();
+    writeln!(log, "{}", call.line()).unwrap();
+    let serial = call.serial().unwrap_or_default();
+    if serial == "emulator-9999" {
+        reply.err("error: device 'emulator-9999' not found\n");
+        return 1;
+    }
+    let (a1, a2) = (call.arg(1), call.arg(2));
+    match call.arg(0) {
+        "version" => reply.out("Android Debug Bridge version 1.0.41\n"),
+        "devices" => {
+            reply.out("List of devices attached\nemulator-5554\tdevice\nemulator-5556\toffline\n\n")
+        }
+        "shell" => match a1 {
+            "getprop sys.boot_completed" => reply.out("1\n"),
+            "exit 3" => {
+                reply.out("partial\n");
+                return 3;
+            }
+            cmd => reply.out(format!("ran: {cmd}\n")),
+        },
+        "install" => {
+            let apk = call.rest().last().map(String::as_str).unwrap_or_default();
+            reply.out("Performing Streamed Install\n");
+            if apk.contains("bad-sig") {
+                reply.err(format!("adb: failed to install {apk}: Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: Existing package signatures do not match]\n"));
+                return 1;
+            }
+            reply.out("Success\n");
+        }
+        "uninstall" => reply.out("Success\n"),
+        "push" => reply.out(format!("{a1}: 1 file pushed\n")),
+        "pull" => {
+            std::fs::write(a2, "").unwrap();
+            reply.out(format!("{a1}: 1 file pulled\n"));
+        }
+        "root" if serial == "emulator-5556" => {
+            reply.out("adbd cannot run as root in production builds\n");
+            return 1;
+        }
+        "root" => reply.out("restarting adbd as root\n"),
+        "unroot" => reply.out("restarting adbd as non root\n"),
+        "connect" => reply.out(format!("connected to {a1}\n")),
+        "logcat" => match a1 {
+            "-d" => reply.out("D/tag: one\nD/tag: two\n"),
+            "-c" => {}
+            _ => {
+                reply.out("I/live: a\nI/live: b\n");
+                reply.wait(Duration::from_secs(30));
+            }
+        },
+        "slow" => {
+            reply.wait(Duration::from_secs(10));
+        }
+        other => {
+            reply.err(format!("unknown command {other}\n"));
+            return 1;
+        }
+    }
+    0
+}
 
 fn fake() -> (tempfile::TempDir, Adb) {
     let dir = tempfile::tempdir().unwrap();
-    let bin = dir.path().join("adb");
-    std::fs::write(&bin, FAKE).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    let d = dir.path().to_path_buf();
+    let bin = install_fake_fn(dir.path(), "adb", move |call, reply| {
+        answer(&d, call, reply)
+    })
+    .unwrap();
     (dir, Adb::new(bin))
 }
 

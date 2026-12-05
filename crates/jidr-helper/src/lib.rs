@@ -24,7 +24,7 @@ pub mod server;
 
 #[cfg(feature = "host")]
 pub mod host;
-#[cfg(feature = "host")]
+#[cfg(feature = "testing")]
 pub mod testing;
 
 /// The helper's version: the Jidr version it was built with.

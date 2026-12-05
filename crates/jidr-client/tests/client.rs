@@ -7,6 +7,7 @@ use std::time::Duration;
 use jidr_client::{Client, SpawnOptions, shutdown_daemon};
 use jidr_core::{ErrorCode, JidrPaths, JobState};
 use jidr_daemon::testing::TestDaemon;
+use jidr_testkit::install_fake;
 use serde_json::json;
 
 #[tokio::test]
@@ -128,14 +129,12 @@ async fn spawns_jidr_daemon_when_none_is_running() {
     let paths = JidrPaths::under(tmp.path().join("j"));
     // A stand-in `jidr` that records how it was called and never listens.
     let marker = tmp.path().join("args.txt");
-    let fake = tmp.path().join("jidr");
-    std::fs::write(
-        &fake,
-        format!("#!/bin/sh\necho \"$@\" > {}\n", marker.display()),
+    let fake = install_fake(
+        tmp.path(),
+        "jidr",
+        &json!([{ "log_args_to": marker.to_str().unwrap() }]),
     )
     .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
     let opts = SpawnOptions {
         program: Some(fake),
         restart_stale: false,
