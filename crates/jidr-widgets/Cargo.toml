@@ -49,6 +49,7 @@ jidr-daemon = { workspace = true, features = ["testing"] }
 jidr-helper = { workspace = true, features = ["host", "testing"] }
 jidr-client.workspace = true
 jidr-sdk.workspace = true
+jidr-testkit.workspace = true
 tempfile.workspace = true
 tracing-subscriber.workspace = true
 
