@@ -39,7 +39,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        run: [1, 2, 3]
+        run: [1]
     steps:
       - name: Host
         run: |
@@ -109,7 +109,7 @@ jobs:
             New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
             $sw = [Diagnostics.Stopwatch]::StartNew()
             $p = Start-Process -PassThru -NoNewWindow -FilePath "$env:ANDROID_SDK_ROOT\emulator\emulator.exe" `
-              -ArgumentList '-avd', $Name, '-no-window', '-gpu', 'swiftshader', '-no-snapshot', '-no-audio', '-no-boot-anim', '-port', '5554' `
+              -ArgumentList '-avd', $Name, '-no-window', '-gpu', 'swiftshader', '-no-snapshot', '-no-audio', '-no-boot-anim', '-port', '5554', '-verbose' `
               -RedirectStandardOutput "$LogDir\stdout.txt" -RedirectStandardError "$LogDir\stderr.txt"
             $booted = $false
             while ($sw.Elapsed.TotalMinutes -lt $TimeoutMin) {
@@ -185,6 +185,22 @@ jobs:
             Get-ChildItem -Path $r -Recurse -Filter 'pid_*.ini' -ErrorAction SilentlyContinue
           }
           if (-not $found) { Add-Summary "- no pid_*.ini under: $($roots -join ', ')" }
+          # Second spike run: the first found nothing above, so search both drives
+          # by name, and every .ini written in the last 20 minutes by content.
+          $since = (Get-Date).AddMinutes(-20)
+          $everywhere = Get-ChildItem -Path 'C:\', 'D:\' -Recurse -Force -Filter 'pid_*.ini' -ErrorAction SilentlyContinue
+          Add-Summary "- pid_*.ini anywhere on C: or D: ($(@($everywhere).Count)):"
+          $everywhere | ForEach-Object { Add-Summary "  - $($_.FullName)" }
+          $recent = Get-ChildItem -Path 'C:\Users', 'C:\Windows\Temp', 'C:\ProgramData', 'D:\' -Recurse -Force -Include '*.ini' -ErrorAction SilentlyContinue |
+            Where-Object { $_.LastWriteTime -gt $since } |
+            Where-Object { Select-String -Path $_.FullName -Pattern 'grpc\.port|port\.serial|avd\.name' -Quiet -ErrorAction SilentlyContinue }
+          Add-Summary "- recent .ini files naming a port or an AVD ($(@($recent).Count)):"
+          $recent | ForEach-Object { Add-Summary "  - $($_.FullName)" }
+          $found = @(@($found) + @($everywhere) + @($recent) | Where-Object { $_ })
+          Add-Summary "- emulator -verbose lines about discovery or the running folder:", '```text'
+          Select-String -Path "$env:RUNNER_TEMP\logs\boot\stdout.txt", "$env:RUNNER_TEMP\logs\boot\stderr.txt" -Pattern 'discover|running|pid_|\.ini' -ErrorAction SilentlyContinue |
+            Select-Object -First 30 | ForEach-Object { Add-Summary $_.Line.Substring(0, [math]::Min(200, $_.Line.Length)) }
+          Add-Summary '```'
           foreach ($f in ($found | Sort-Object FullName -Unique)) {
             Add-Summary "- $($f.FullName)", '```ini'
             Get-Content $f.FullName | Where-Object { $_ -notmatch 'token' } | ForEach-Object { Add-Summary $_ }
@@ -224,7 +240,7 @@ jobs:
           Stop-EverythingEmulator
 
       - name: "Spike 5: awkward AVD path, and killing emulator.exe alone"
-        if: matrix.run == 1
+        if: false # answered by the first spike run
         continue-on-error: true
         run: |
           . "$env:RUNNER_TEMP\spike.ps1"
@@ -274,6 +290,7 @@ jobs:
   build:
     # Spike 6: the C dependencies with MSVC, and whether aws-lc-sys needs NASM or CMake.
     name: cargo build (MSVC)
+    if: false # answered by the first spike run
     runs-on: windows-2025
     timeout-minutes: 60
     steps:
