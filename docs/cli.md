@@ -63,7 +63,7 @@ jidr device create Phone --image 35
 jidr device start Phone
 ```
 
-**What's different from the Mac.** Devices render in software (`-gpu swiftshader_indirect`), so they need no GL drivers. Screen recording of a device (`media.record`) isn't available yet: it fails with exit code 6 and says so. Screenshots work, and so does `phone record` for USB phones. Logs are in `~/.local/share/Jidr/logs`.
+**What's different from the Mac.** Devices render in software (`-gpu swiftshader`) on a host without a display, so they need no GL drivers. With a display (`DISPLAY` or `WAYLAND_DISPLAY`) they use the host GPU, and fall back to `swiftshader` once if it fails. Screen recording of a device (`media.record`) isn't available yet: it fails with exit code 6 and says so. Screenshots work, and so does `phone record` for USB phones. Logs are in `~/.local/share/Jidr/logs`.
 
 **MCP.** Add Jidr to Claude Code with `claude mcp add jidr -- jidr mcp` (or the full path, `~/.local/bin/jidr`, if Claude Code doesn't see your `PATH`). The `.mcpb` bundle for Claude Desktop is macOS-only. See [mcp.md](mcp.md).
 
