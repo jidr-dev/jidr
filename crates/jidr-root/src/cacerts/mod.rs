@@ -576,17 +576,14 @@ mod tests {
     }
 
     /// Regression (API 30 CI run 41492998228): `pidof` printed two pids and
-    /// `nsenter -t $(…)` took the second for the command to run.
+    /// `nsenter -t $(…)` took the second for the command to run. The script
+    /// under test is the guest's `sh`, so this runs where `/bin/sh` does.
     #[cfg(unix)]
     #[test]
     fn finds_one_zygote_when_pidof_prints_several() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("jidr-pidof-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let pidof = dir.join("pidof");
-        let run = |fake: &str| {
-            std::fs::write(&pidof, format!("#!/bin/sh\n{fake}\n")).unwrap();
-            std::fs::set_permissions(&pidof, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run = |rules: serde_json::Value| {
+            jidr_testkit::install_fake(&dir, "pidof", &rules).unwrap();
             let out = std::process::Command::new("/bin/sh")
                 .arg("-c")
                 .arg(format!("{FIND_ZYGOTE}\necho \"[$Z]\""))
@@ -599,15 +596,21 @@ mod tests {
             )
         };
         assert_eq!(
-            run(r#"[ "$1" = zygote64 ] && echo "3726 3727""#),
+            run(json!([
+                { "args": ["zygote64"], "stdout": "3726 3727\n" },
+                { "exit": 1 }
+            ])),
             (true, "[3726]".into())
         );
         assert_eq!(
-            run(r#"[ "$1" = zygote ] && echo 412 || exit 1"#),
+            run(json!([{ "args": ["zygote"], "stdout": "412\n" }, { "exit": 1 }])),
             (true, "[412]".into()),
             "32-bit only"
         );
-        assert_eq!(run("exit 1"), (false, "no zygote is running".into()));
+        assert_eq!(
+            run(json!([{ "exit": 1 }])),
+            (false, "no zygote is running".into())
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

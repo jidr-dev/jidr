@@ -6,10 +6,12 @@
 
 mod common;
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::Harness;
+use jidr_testkit::{Call, Reply, install_fake_fn};
 use serde_json::{Value, json};
 
 const PHONES: &str = "List of devices attached\n\
@@ -19,58 +21,92 @@ emulator-5554          device product:sdk_gphone64_arm64 model:sdk_gphone64_arm6
 XYZ987                 no permissions (missing udev rules? user is in the plugdev group); see [http://developer.android.com/tools/device.html] usb:1-2 transport_id:5\n\n";
 
 /// adb as a phone answers it. `track-devices` re-sends the listing each
-/// time `phones.txt` changes; `screenrecord` runs until `pkill -2`.
-const FAKE_ADB: &str = r#"#!/bin/bash
-dir="$(dirname "$0")"
-echo "$*" >> "$dir/calls.log"
-serial=""
-while [ "$1" = -s ]; do serial="$2"; shift 2; done
-case "$1" in
-  devices) cat "$dir/phones.txt";;
-  track-devices)
-    last=""
-    while true; do
-      body="$(tail -n +2 "$dir/phones.txt" | grep -v '^$')"
-      if [ "$body" != "$last" ]; then
-        payload="$body"$'\n'
-        printf '%04x%s' "${#payload}" "$payload"
-        last="$body"
-      fi
-      sleep 0.1
-    done;;
-  exec-out)
-    printf '\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x04\x38\x00\x00\x09\x60rest';;
-  shell)
-    case "$2" in
-      getprop)
-        printf '[ro.product.model]: [Pixel 8]\n[ro.product.manufacturer]: [Google]\n'
-        printf '[ro.build.version.release]: [14]\n[ro.build.version.sdk]: [34]\n[ro.product.cpu.abi]: [arm64-v8a]\n';;
-      "dumpsys battery") printf '  USB powered: true\n  status: 2\n  level: 87\n  scale: 100\n';;
-      "wm size") echo "Physical size: 1080x2400";;
-      "wm density") echo "Physical density: 420";;
-      screenrecord) echo $$ > "$dir/rec.pid"; sleep 20 & wait;;
-      "pkill -2 screenrecord") [ -f "$dir/rec.pid" ] && kill "$(cat "$dir/rec.pid")";;
-      "exit 3") echo partial; exit 3;;
-      *) echo "ran: $2";;
-    esac;;
-  install) echo "Performing Streamed Install"; echo Success;;
-  push) echo "$2: 1 file pushed";;
-  pull) echo "fake mp4" > "$3"; echo "$2: 1 file pulled";;
-  logcat)
-    if [ "$2" = "-d" ]; then echo "I/phone: one"; echo "I/phone: two";
-    else echo "11-14 10:00:00.000  100  100 I phone   : live"; sleep 20; fi;;
-  reboot) ;;
-  *) echo "unknown command $1" >&2; exit 1;;
-esac
-"#;
+/// time `phones.txt` changes; `screenrecord` runs until `pkill -2`. Every
+/// call lands in `calls.log`.
+fn answer(dir: &Path, call: &Call, reply: &mut Reply) -> i32 {
+    let mut log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("calls.log"))
+        .unwrap();
+    writeln!(log, "{}", call.line()).unwrap();
+    let (a1, a2) = (call.arg(1), call.arg(2));
+    let phones = || std::fs::read_to_string(dir.join("phones.txt")).unwrap_or_default();
+    match call.arg(0) {
+        "devices" => reply.out(phones()),
+        "track-devices" => {
+            let mut last = String::new();
+            loop {
+                let text = phones();
+                let body: Vec<&str> = text.lines().skip(1).filter(|l| !l.is_empty()).collect();
+                let body = body.join("\n");
+                if body != last {
+                    let payload = format!("{body}\n");
+                    reply.out(format!("{:04x}{payload}", payload.len()));
+                    last = body;
+                }
+                if !reply.wait(Duration::from_millis(100)) {
+                    return 0;
+                }
+            }
+        }
+        "exec-out" => reply.out(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x04\x38\x00\x00\x09\x60rest"),
+        "shell" => match a1 {
+            "getprop" => reply.out(
+                "[ro.product.model]: [Pixel 8]\n[ro.product.manufacturer]: [Google]\n\
+                 [ro.build.version.release]: [14]\n[ro.build.version.sdk]: [34]\n[ro.product.cpu.abi]: [arm64-v8a]\n",
+            ),
+            "dumpsys battery" => reply.out("  USB powered: true\n  status: 2\n  level: 87\n  scale: 100\n"),
+            "wm size" => reply.out("Physical size: 1080x2400\n"),
+            "wm density" => reply.out("Physical density: 420\n"),
+            "screenrecord" => {
+                let (pid, stop) = (dir.join("rec.pid"), dir.join("rec.stop"));
+                std::fs::write(&pid, std::process::id().to_string()).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !stop.exists() && Instant::now() < deadline {
+                    if !reply.wait(Duration::from_millis(50)) {
+                        break;
+                    }
+                }
+                let _ = std::fs::remove_file(&stop);
+            }
+            "pkill -2 screenrecord" => {
+                if !dir.join("rec.pid").exists() {
+                    return 1;
+                }
+                std::fs::write(dir.join("rec.stop"), "").unwrap();
+            }
+            "exit 3" => {
+                reply.out("partial\n");
+                return 3;
+            }
+            cmd => reply.out(format!("ran: {cmd}\n")),
+        },
+        "install" => reply.out("Performing Streamed Install\nSuccess\n"),
+        "push" => reply.out(format!("{a1}: 1 file pushed\n")),
+        "pull" => {
+            let _ = std::fs::write(a2, "fake mp4\n");
+            reply.out(format!("{a1}: 1 file pulled\n"));
+        }
+        "logcat" if a1 == "-d" => reply.out("I/phone: one\nI/phone: two\n"),
+        "logcat" => {
+            reply.out("11-14 10:00:00.000  100  100 I phone   : live\n");
+            reply.wait(Duration::from_secs(20));
+        }
+        "reboot" => {}
+        other => {
+            reply.err(format!("unknown command {other}\n"));
+            return 1;
+        }
+    }
+    0
+}
 
 fn fake_adb(h: &Harness) -> PathBuf {
     let dir = h.tmp.path().join("studio/platform-tools");
-    let bin = dir.join("adb");
-    std::fs::write(&bin, FAKE_ADB).unwrap();
     std::fs::write(dir.join("phones.txt"), PHONES).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let d = dir.clone();
+    install_fake_fn(&dir, "adb", move |call, reply| answer(&d, call, reply)).unwrap();
     dir
 }
 

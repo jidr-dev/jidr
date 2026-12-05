@@ -57,7 +57,7 @@ See [docs/clean-room.md](docs/clean-room.md). In short: use only Genymotion's pu
 
 ## Tests
 
-- `cargo nextest run -p <crate>` runs unit and integration tests offline. `jidr_daemon::testing::TestDaemon` gives a daemon with a fake backend and a fake SDK.
+- `cargo nextest run -p <crate>` runs unit and integration tests offline. `jidr_daemon::testing::TestDaemon` (feature `testing`) gives a daemon with a fake backend and a fake SDK.
 - Fake tools are `jidr-fake-tool` copies installed with `jidr_testkit::install_fake` (rules) or `install_fake_fn` (a Rust handler), never `#!/bin/sh` scripts: they must run on Windows. `CONTRIBUTING.md` shows how.
 - Tests that need a running emulator sit behind each crate's `emulator` feature (`cargo nextest run -p <crate> --features emulator`). They read:
   - `JIDR_TEST_SDK`: the SDK root (default `~/Library/Android/sdk`, used read-only);
