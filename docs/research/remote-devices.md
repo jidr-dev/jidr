@@ -1,6 +1,6 @@
 # Research: remote emulators and simulators
 
-- **Status:** proposal, not decided. Proposed decision text is in §11 (D52, or the next free number when this lands).
+- **Status:** proposal, not decided. Proposed decision text is in §11 (D53: D52 is proposed by the Linux and Windows research in #134; take the next free number if that changes).
 - **Date:** 2026-12-04
 - **Question:** can people connect their own servers to Jidr, such as a Linux x86_64 box running emulators under KVM or a Mac mini running emulators and iOS simulators, and use those devices from the desktop app, the CLI and MCP on their laptop as if they were local? How would that fit the daemon, the protocol, security and licensing?
 
@@ -272,7 +272,7 @@ laptop                                            server (Linux box or Mac mini)
 
 ## 11. Proposed decision text
 
-> **D52** Remote hosts (2026-12, research in `docs/research/remote-devices.md`): Jidr's clients (the app, the CLI and MCP) can use devices on the user's own servers, a Linux x86_64 box (D49) or a Mac, each running its own `jidr daemon`, which keeps owning its devices, RAM budget (D42), locks, jobs and leases. Clients keep a list of hosts (`hosts.json` in Jidr's data directory) and name remote devices `host/device`; unqualified names stay local. The first transport is the user's own `ssh` running `jidr daemon dial` on the server, with no open port; a native TLS listener with pairing may follow. The wire format is unchanged: remote use adds commands (`transfer.*`, `stream.open`, emulator `input.*` and `ui.dump`) and optional `hello` fields, and remote connections require an equal protocol version instead of an equal release. Screens are encoded on the server (JPEG first, then H.264). adb, the emulator console and gRPC, and the simulator runner stay on the server's loopback, and path parameters from remote connections are confined to a transfers folder. Servers run in server mode (no idle exit; amends D4 for servers): a systemd user unit on Linux, a LaunchAgent with automatic login on a Mac, since simulators need a GUI session. No hosted relay (D17, D25). All of it lives in Apache-2.0 crates (D18).
+> **D53** Remote hosts (2026-12, research in `docs/research/remote-devices.md`): Jidr's clients (the app, the CLI and MCP) can use devices on the user's own servers, a Linux x86_64 box (D49) or a Mac, each running its own `jidr daemon`, which keeps owning its devices, RAM budget (D42), locks, jobs and leases. Clients keep a list of hosts (`hosts.json` in Jidr's data directory) and name remote devices `host/device`; unqualified names stay local. The first transport is the user's own `ssh` running `jidr daemon dial` on the server, with no open port; a native TLS listener with pairing may follow. The wire format is unchanged: remote use adds commands (`transfer.*`, `stream.open`, emulator `input.*` and `ui.dump`) and optional `hello` fields, and remote connections require an equal protocol version instead of an equal release. Screens are encoded on the server (JPEG first, then H.264). adb, the emulator console and gRPC, and the simulator runner stay on the server's loopback, and path parameters from remote connections are confined to a transfers folder. Servers run in server mode (no idle exit; amends D4 for servers): a systemd user unit on Linux, a LaunchAgent with automatic login on a Mac, since simulators need a GUI session. No hosted relay (D17, D25). All of it lives in Apache-2.0 crates (D18).
 
 ## 12. Open questions for the maintainer
 
@@ -297,7 +297,7 @@ laptop                                            server (Linux box or Mac mini)
 
 ### What
 
-Connect your own servers to Jidr (a Linux x86_64 box running emulators under KVM, or a Mac mini running emulators and iOS simulators) and use their devices from the desktop app, the CLI and MCP on your laptop as if they were local. Research: `docs/research/remote-devices.md`. Proposed decision: D52.
+Connect your own servers to Jidr (a Linux x86_64 box running emulators under KVM, or a Mac mini running emulators and iOS simulators) and use their devices from the desktop app, the CLI and MCP on your laptop as if they were local. Research: `docs/research/remote-devices.md`. Proposed decision: D53.
 
 ### Why
 
