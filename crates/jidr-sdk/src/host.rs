@@ -2,6 +2,7 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::sync::OnceLock;
 
 use jidr_core::{ErrorCode, JidrError, JidrResult, ResultExt};
 
@@ -36,8 +37,10 @@ pub fn host_arch() -> &'static str {
     }
 }
 
-/// True if hardware virtualization is usable (HVF on macOS, KVM on Linux).
-pub fn hypervisor_available() -> bool {
+/// True if hardware virtualization is usable: HVF on macOS, KVM on Linux,
+/// and on Windows what `emulator -accel-check` says (the emulator at
+/// `emulator`; without one it can't be told, so `false`).
+pub fn hypervisor_available(emulator: Option<&Path>) -> bool {
     if cfg!(target_os = "macos") {
         Command::new("sysctl")
             .args(["-n", "kern.hv_support"])
@@ -46,8 +49,23 @@ pub fn hypervisor_available() -> bool {
             .unwrap_or(false)
     } else if cfg!(target_os = "linux") {
         open_kvm().is_ok()
+    } else if cfg!(windows) {
+        emulator
+            .and_then(accel_check)
+            .is_some_and(|c| c.accelerator.is_some())
     } else {
         false
+    }
+}
+
+/// Why the emulator can't use hardware virtualization here and how to fix
+/// it: [`kvm_problem`] on Linux, [`whpx_problem`] on Windows, `None` when it
+/// works and on macOS.
+pub fn hypervisor_problem(emulator: Option<&Path>) -> Option<String> {
+    if cfg!(windows) {
+        whpx_problem(emulator)
+    } else {
+        kvm_problem()
     }
 }
 
@@ -74,6 +92,107 @@ pub fn kvm_advice(kind: std::io::ErrorKind) -> String {
         std::io::ErrorKind::PermissionDenied => "this user can't open /dev/kvm: add it to the kvm group (`sudo usermod -aG kvm $USER`), then log out and back in".into(),
         other => format!("/dev/kvm can't be opened ({other}): check that KVM works with `emulator -accel-check`"),
     }
+}
+
+/// What `emulator -accel-check` said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccelCheck {
+    /// The accelerator the emulator can use (`WHPX`, `AEHD`, `KVM`, `HVF`),
+    /// `None` when there's none.
+    pub accelerator: Option<String>,
+    /// The emulator's own words, on one line.
+    pub message: String,
+}
+
+/// Parses `emulator -accel-check`, which prints the status between
+/// `accel:` and `accel` lines, as in Google's emulator docs:
+///
+/// ```text
+/// accel:
+/// 0
+/// WHPX(10.0.22631) is installed and usable.
+/// accel
+/// ```
+pub fn parse_accel_check(output: &str) -> AccelCheck {
+    let lines: Vec<&str> = output
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !matches!(*l, "accel:" | "accel") && l.parse::<i64>().is_err())
+        .collect();
+    let accelerator = lines
+        .iter()
+        .find(|l| l.contains("is installed and usable"))
+        .and_then(|l| l.split(|c: char| c == '(' || c.is_whitespace()).next())
+        .filter(|name| !name.is_empty())
+        .map(str::to_string);
+    AccelCheck {
+        accelerator,
+        message: lines.join(" "),
+    }
+}
+
+/// Runs `emulator -accel-check` once per process (it takes about a second)
+/// and keeps the answer; `None` when the emulator can't be run. Never call
+/// it per device or per listing.
+pub fn accel_check(emulator: &Path) -> Option<AccelCheck> {
+    static CHECKED: OnceLock<AccelCheck> = OnceLock::new();
+    if let Some(c) = CHECKED.get() {
+        return Some(c.clone());
+    }
+    let out = Command::new(emulator).arg("-accel-check").output().ok()?;
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Some(CHECKED.get_or_init(|| parse_accel_check(&text)).clone())
+}
+
+/// How to turn on the Windows Hypervisor Platform (Jidr never changes
+/// Windows settings itself, D54).
+pub fn whpx_advice() -> String {
+    "turn on \"Windows Hypervisor Platform\" in Windows Features (run `optionalfeatures`), turn on virtualization (Intel VT-x or AMD-V/SVM) in the BIOS/UEFI settings, then restart Windows".into()
+}
+
+/// What to tell the user about `check` on Windows; `None` when the emulator
+/// can use WHPX.
+pub fn whpx_advice_for(check: &AccelCheck) -> Option<String> {
+    match check.accelerator.as_deref() {
+        Some("AEHD") => Some(format!(
+            "the emulator uses AEHD, which Google stops supporting after 2026-12-31: {}",
+            whpx_advice()
+        )),
+        Some(_) => None,
+        None => Some(format!(
+            "the emulator can't use the Windows Hypervisor Platform ({}): {}",
+            check.message,
+            whpx_advice()
+        )),
+    }
+}
+
+/// On Windows, why the emulator at `emulator` can't use WHPX and how to fix
+/// it; `None` when it can, and always `None` on other hosts.
+pub fn whpx_problem(emulator: Option<&Path>) -> Option<String> {
+    if !cfg!(windows) {
+        return None;
+    }
+    match emulator.and_then(accel_check) {
+        Some(check) => whpx_advice_for(&check),
+        None => Some(format!(
+            "Jidr checks the Windows Hypervisor Platform with the emulator, which isn't installed or didn't run (`jidr sdk install`). Meanwhile: {}",
+            whpx_advice()
+        )),
+    }
+}
+
+/// A Windows tip, not a check: Defender's exclusions can't be read without
+/// administrator rights (D54).
+pub fn defender_tip(dir: &Path) -> String {
+    format!(
+        "if devices start or install slowly, Microsoft Defender may be scanning every file the emulator writes: add an exclusion for {} in Windows Security > Virus & threat protection > Manage settings > Exclusions",
+        dir.display()
+    )
 }
 
 /// Bytes available to this user on the volume holding `path` (or its nearest
@@ -324,6 +443,53 @@ Pages purgeable:                                   8.
         assert!(kvm_advice(ErrorKind::Other).contains("-accel-check"));
         if !cfg!(target_os = "linux") {
             assert_eq!(kvm_problem(), None);
+        }
+    }
+
+    #[test]
+    fn accel_check_lines() {
+        let whpx =
+            parse_accel_check("accel:\n0\nWHPX(10.0.22631) is installed and usable.\naccel\n");
+        assert_eq!(whpx.accelerator.as_deref(), Some("WHPX"));
+        assert_eq!(whpx.message, "WHPX(10.0.22631) is installed and usable.");
+        assert_eq!(whpx_advice_for(&whpx), None);
+
+        let aehd = parse_accel_check(
+            "accel:\r\n0\r\nAEHD (version 2.2) is installed and usable.\r\naccel\r\n",
+        );
+        assert_eq!(aehd.accelerator.as_deref(), Some("AEHD"));
+        assert!(whpx_advice_for(&aehd).unwrap().contains("2026-12-31"));
+
+        let kvm =
+            parse_accel_check("accel:\n0\nKVM (version 12) is installed and usable.\naccel\n");
+        assert_eq!(kvm.accelerator.as_deref(), Some("KVM"));
+
+        // Illustrative: the emulator's failure wording varies; the parser
+        // only needs it not to say "is installed and usable".
+        let off = parse_accel_check(
+            "accel:\n7\nWindows Hypervisor Platform (WHPX) is not installed or not enabled.\naccel\n",
+        );
+        assert_eq!(off.accelerator, None);
+        let advice = whpx_advice_for(&off).unwrap();
+        assert!(
+            advice.contains("is not installed or not enabled"),
+            "{advice}"
+        );
+        assert!(advice.contains("Windows Hypervisor Platform"), "{advice}");
+
+        assert_eq!(parse_accel_check("").accelerator, None);
+    }
+
+    #[test]
+    fn whpx_advice_names_the_fix() {
+        let a = whpx_advice();
+        assert!(a.contains("\"Windows Hypervisor Platform\""), "{a}");
+        assert!(a.contains("BIOS/UEFI"), "{a}");
+        assert!(a.contains("restart"), "{a}");
+        assert!(defender_tip(Path::new("C:/Users/me/AppData/Local/Jidr")).contains("Exclusions"));
+        if !cfg!(windows) {
+            assert_eq!(whpx_problem(None), None);
+            assert_eq!(hypervisor_problem(None), kvm_problem());
         }
     }
 
