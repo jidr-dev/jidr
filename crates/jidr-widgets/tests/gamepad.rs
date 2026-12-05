@@ -92,9 +92,10 @@ async fn gamepad_commands_check_the_device_and_report_no_controller() {
         .unwrap_err();
     assert_eq!(e.code, ErrorCode::Usage, "{}", e.message);
 
-    // Controllers are read on macOS only (gilrs needs libudev on Linux).
+    // Controllers are read on macOS and Linux (gilrs: IOKit, evdev, D55),
+    // so the list answers even with none connected; other hosts refuse.
     let listed = c.call("input.gamepad.list", json!({})).await;
-    if cfg!(target_os = "macos") {
+    if cfg!(any(target_os = "macos", target_os = "linux")) {
         assert!(listed.unwrap()["controllers"].is_array());
     } else {
         assert_eq!(listed.unwrap_err().code, ErrorCode::Usage);
