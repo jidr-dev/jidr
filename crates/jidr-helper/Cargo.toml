@@ -24,6 +24,8 @@ jidr-core = { workspace = true, optional = true }
 jidr-adb = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
+# `testing`: the fake guest and its fake `adb`.
+jidr-testkit = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 rustix = { version = "1.1", features = ["net", "process"] }
@@ -34,6 +36,7 @@ tokio.workspace = true
 
 [features]
 host = ["dep:jidr-core", "dep:jidr-adb", "dep:tokio", "dep:tracing"]
+testing = ["host", "dep:jidr-testkit"]
 # Tests that need a running Android emulator (Linux KVM in CI, arm64 on an Apple Silicon Mac).
 emulator = []
 

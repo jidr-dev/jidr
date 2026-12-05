@@ -22,6 +22,8 @@ Jidr is an open-source Genymotion Desktop alternative in Rust with one-click roo
 | `crates/jidr-widgets` | provider for sensors, phone, network, GPS, dev tools, media, snapshots | Apache-2.0 |
 | `crates/jidr-cpio` | ramdisk cpio and gz/lz4/xz codecs | Apache-2.0 |
 | `crates/jidr-root` | provider for root modes (adb, Magisk, verify, revert, build props) | Apache-2.0 |
+| `crates/jidr-fake-tool` | tests only: a fake `adb`, `emulator` or `simctl` driven by a JSON rule file, so fakes need no `sh` | Apache-2.0 |
+| `crates/jidr-testkit` | tests only: installs `jidr-fake-tool` as a fake with its rules or a Rust handler | Apache-2.0 |
 | `crates/jidr-ui` | Slint GUI library | **GPL-3.0-only** |
 | `apps/jidr` | the `jidr` binary: CLI, `daemon` and `mcp` subcommands | Apache-2.0 |
 | `apps/jidr-gui` | the GUI binary | **GPL-3.0-only** |
@@ -56,7 +58,8 @@ See [docs/clean-room.md](docs/clean-room.md). In short: use only Genymotion's pu
 
 ## Tests
 
-- `cargo nextest run -p <crate>` runs unit and integration tests offline. `jidr_daemon::testing::TestDaemon` gives a daemon with a fake backend and a fake SDK.
+- `cargo nextest run -p <crate>` runs unit and integration tests offline. `jidr_daemon::testing::TestDaemon` (feature `testing`) gives a daemon with a fake backend and a fake SDK.
+- Fake tools are `jidr-fake-tool` copies installed with `jidr_testkit::install_fake` (rules) or `install_fake_fn` (a Rust handler), never `#!/bin/sh` scripts: they must run on Windows. `CONTRIBUTING.md` shows how.
 - Tests that need a running emulator sit behind each crate's `emulator` feature (`cargo nextest run -p <crate> --features emulator`). They read:
   - `JIDR_TEST_SDK`: the SDK root (default `~/Library/Android/sdk`, used read-only);
   - `JIDR_TEST_IMAGE`: the sdkmanager package of the image (default on Apple Silicon `system-images;android-31;google_apis;arm64-v8a`);

@@ -1,14 +1,16 @@
-//! A fake guest for offline tests (not used by the product): the real
-//! request loop ([`Server`]) on a host TCP port with fake `ip`, `tc`,
-//! `cmd package`, `stop`/`start` and files, and an `adb`
-//! script whose `forward` points at it. Like a real device, nothing answers
-//! until `jidr-helper start` has run through `adb shell`, and a "reboot"
-//! stops the helper again (keeping what lives in `/data`).
+//! A fake guest for offline tests (the `testing` feature, not used by the
+//! product): the real request loop ([`Server`]) on a host TCP port with
+//! fake `ip`, `tc`, `cmd package`, `stop`/`start` and files, and a fake
+//! `adb` (`jidr-testkit`) whose `forward` points at it. Like a real device,
+//! nothing answers until `jidr-helper start` has run through `adb shell`,
+//! and a "reboot" stops the helper again (keeping what lives in `/data`).
 
 use std::collections::HashMap;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use jidr_testkit::{Call, Reply, install_fake_fn};
 
 use crate::fake::Kernel;
 use crate::identity::{CHMOD, CHOWN, CMD, PIDOF, SETPROP, START, STOP};
@@ -139,38 +141,77 @@ impl Run for Shared {
     }
 }
 
-/// The `adb` the fake guest answers to. `forward` makes one forward per
-/// serial to the guest's port; `push` keeps the file; `shell` knows the
-/// helper's start command (which replaces an older build),
-/// `getprop ro.product.cpu.abi` and `id`; `root` works.
-const FAKE_ADB: &str = r#"#!/bin/sh
-dir="$(dirname "$0")/guest"
-serial=none
-while [ "$1" = -s ]; do serial="$2"; shift 2; done
-case "$1" in
-  root) echo "restarting adbd as root";;
-  unroot) echo "restarting adbd as non root";;
-  forward)
-    if [ "$2" = --list ]; then cat "$dir/forwards" 2>/dev/null; true
-    else echo "$serial tcp:@PORT@ ${3}" >> "$dir/forwards"; echo @PORT@; fi;;
-  push) cp "$2" "$dir/pushed"; echo 1 >> "$dir/pushes"; echo "1 file pushed";;
-  shell)
-    case "$2" in
-      "getprop ro.product.cpu.abi") echo arm64-v8a;;
-      "settings get secure android_id") cat "$dir/android_id";;
-      "settings put secure android_id "*) echo "${2##* }" > "$dir/android_id";;
-      "service call iphonesubinfo 1 s16 com.android.shell") cat "$dir/imei";;
-      "pidof system_server") cat "$dir/system_server";;
-      "getprop service.bootanim.exit") echo 1;;
-      id*) echo "uid=0(root) gid=0(root) groups=0(root)";;
-      *"/data/local/tmp/jidr-helper start"*)
-        rm -f "$dir/older-build"
-        touch "$dir/started"; echo 1 >> "$dir/starts"; echo '{"pid":1}';;
-      *) echo ok;;
-    esac;;
-  *) echo ok;;
-esac
-"#;
+/// The `adb` the fake guest answers to, keeping its files in `dir`.
+/// `forward` makes one forward per serial to the guest's `port`; `push`
+/// keeps the file; `shell` knows the helper's start command (which replaces
+/// an older build), `getprop ro.product.cpu.abi` and `id`; `root` works.
+fn fake_adb(dir: &Path, port: u16, call: &Call, reply: &mut Reply) -> i32 {
+    let cat = |reply: &mut Reply, name: &str| match std::fs::read(dir.join(name)) {
+        Ok(bytes) => {
+            reply.out(bytes);
+            0
+        }
+        Err(e) => {
+            reply.err(format!("cat: {name}: {e}\n"));
+            1
+        }
+    };
+    match call.arg(0) {
+        "root" => reply.out("restarting adbd as root\n"),
+        "unroot" => reply.out("restarting adbd as non root\n"),
+        "forward" if call.arg(1) == "--list" => {
+            reply.out(std::fs::read(dir.join("forwards")).unwrap_or_default());
+        }
+        "forward" => {
+            let serial = call.serial().unwrap_or("none");
+            append(
+                &dir.join("forwards"),
+                &format!("{serial} tcp:{port} {}", call.arg(2)),
+            );
+            reply.out(format!("{port}\n"));
+        }
+        "push" => {
+            let _ = std::fs::copy(call.arg(1), dir.join("pushed"));
+            append(&dir.join("pushes"), "1");
+            reply.out("1 file pushed\n");
+        }
+        "shell" => {
+            let cmd = call.arg(1);
+            match cmd {
+                "getprop ro.product.cpu.abi" => reply.out("arm64-v8a\n"),
+                "settings get secure android_id" => return cat(reply, "android_id"),
+                "service call iphonesubinfo 1 s16 com.android.shell" => return cat(reply, "imei"),
+                "pidof system_server" => return cat(reply, "system_server"),
+                "getprop service.bootanim.exit" => reply.out("1\n"),
+                _ if cmd.starts_with("settings put secure android_id ") => {
+                    let id = cmd.rsplit(' ').next().unwrap_or_default();
+                    let _ = std::fs::write(dir.join("android_id"), format!("{id}\n"));
+                }
+                _ if cmd.starts_with("id") => reply.out("uid=0(root) gid=0(root) groups=0(root)\n"),
+                _ if cmd.contains("/data/local/tmp/jidr-helper start") => {
+                    let _ = std::fs::remove_file(dir.join("older-build"));
+                    let _ = std::fs::write(dir.join("started"), "");
+                    append(&dir.join("starts"), "1");
+                    reply.out("{\"pid\":1}\n");
+                }
+                _ => reply.out("ok\n"),
+            }
+        }
+        _ => reply.out("ok\n"),
+    }
+    0
+}
+
+fn append(path: &Path, line: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "{line}");
+    }
+}
 
 /// A fake guest serving on a host port until the test ends.
 pub struct FakeGuest {
@@ -184,23 +225,29 @@ pub struct FakeGuest {
 }
 
 impl FakeGuest {
-    /// Writes the fake `adb` over `adb` (keeping its working files next to
+    /// Installs the fake `adb` as `adb` (keeping its working files next to
     /// it, in `guest/`) and a fake helper build under `root`, and starts
     /// serving.
     pub fn start(adb: &Path, root: &Path) -> std::io::Result<FakeGuest> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
-        let dir = adb
+        let tools = adb
             .parent()
-            .ok_or_else(|| std::io::Error::other("adb has no folder"))?
-            .join("guest");
+            .ok_or_else(|| std::io::Error::other("adb has no folder"))?;
+        let dir = tools.join("guest");
         std::fs::create_dir_all(&dir)?;
-        std::fs::write(adb, FAKE_ADB.replace("@PORT@", &port.to_string()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(adb, std::fs::Permissions::from_mode(0o755))?;
-        }
+        let name = adb
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let name = name
+            .strip_suffix(std::env::consts::EXE_SUFFIX)
+            .filter(|_| !std::env::consts::EXE_SUFFIX.is_empty())
+            .unwrap_or(&name);
+        let guest = dir.clone();
+        install_fake_fn(tools, name, move |call, reply| {
+            fake_adb(&guest, port, call, reply)
+        })?;
         let helper_dir = root.join("helper");
         for arch in ["aarch64", "x86_64"] {
             std::fs::create_dir_all(helper_dir.join(arch))?;

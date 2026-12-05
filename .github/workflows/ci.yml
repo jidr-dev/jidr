@@ -14,7 +14,8 @@ env:
   RUST_BACKTRACE: "1"
 
 jobs:
-  # Full gate: fmt, clippy, tests, license-check.
+  # Full gate: fmt, clippy, tests, license-check. `xtask ci` builds
+  # jidr-fake-tool once and sets JIDR_FAKE_TOOL for the tests.
   check:
     name: fmt, clippy, tests, license-check (Linux)
     runs-on: ubuntu-latest
@@ -200,6 +201,11 @@ jobs:
           exit 1
       - name: Build the on-device helper (ADR-0003)
         run: cargo xtask helper --arch x86_64
+      - name: Build the tests' fake tools once (jidr-fake-tool)
+        # Without JIDR_FAKE_TOOL, jidr-testkit builds it in every test process.
+        run: |
+          cargo build -p jidr-fake-tool --locked
+          echo "JIDR_FAKE_TOOL=$PWD/target/debug/jidr-fake-tool" >> "$GITHUB_ENV"
       - uses: actions/setup-java@v4
         # The fingerprint scenario injector is a dex (D52): javac, then D8 from
         # R8's Maven release. Nothing from the Android SDK is needed.

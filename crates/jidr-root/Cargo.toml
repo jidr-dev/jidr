@@ -31,7 +31,9 @@ uuid.workspace = true
 
 [dev-dependencies]
 jidr-backend.workspace = true
-jidr-daemon.workspace = true
+jidr-daemon = { workspace = true, features = ["testing"] }
+jidr-helper = { workspace = true, features = ["host", "testing"] }
+jidr-testkit.workspace = true
 # The helper tests also drive `network.shaping.*` (ADR-0003).
 jidr-widgets.workspace = true
 jidr-client.workspace = true
