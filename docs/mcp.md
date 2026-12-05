@@ -22,6 +22,8 @@ Claude Desktop (macOS): download `jidr-mcp-<version>-darwin-arm64.mcpb` from the
 }
 ```
 
+Claude Desktop (Windows, D54): add the same entry to `%APPDATA%\Claude\claude_desktop_config.json`, with the full path to `jidr.exe` and each backslash doubled, e.g. `"command": "C:\\Users\\you\\AppData\\Local\\Programs\\Jidr\\jidr.exe"`. The `.mcpb` bundle is macOS-only.
+
 Cursor (`~/.cursor/mcp.json`) takes the same `mcpServers` entry. `jidr uninstall` removes these entries again (D31).
 
 Each release also publishes Jidr to the [MCP Registry](https://registry.modelcontextprotocol.io) as `io.github.jidr-dev/jidr`, pointing at that `.mcpb`.

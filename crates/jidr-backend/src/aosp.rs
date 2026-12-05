@@ -9,8 +9,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::Utc;
 use jidr_adb::Adb;
+use jidr_core::process::NoConsole;
 use jidr_core::{Cancel, ErrorCode, JidrError, JidrResult, ResultExt};
 use jidr_proto::control::{VmRunState, vm_run_state::RunState};
+use jidr_sdk::host::process::{self, Kill};
 use tokio::process::Command;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout};
@@ -33,6 +35,10 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(120);
 /// `POWER_OFF_PROBE`.
 const POWER_OFF_MISSES: u32 = 3;
 const POWER_OFF_PROBE: Duration = Duration::from_secs(2);
+/// How long the console `kill` may take to connect, and each kill to end
+/// the emulator.
+const CONSOLE_TIMEOUT: Duration = Duration::from_secs(5);
+const KILL_WAIT: Duration = Duration::from_secs(10);
 
 /// Exit status of an emulator we spawned: `None` while running.
 pub type ExitWatch = watch::Receiver<Option<Option<i32>>>;
@@ -202,6 +208,7 @@ impl AospBackend {
         let args = Self::args(spec, opts, ports);
         tracing::info!(avd = %spec.avd, ?ports, "starting emulator: {}", args.join(" "));
         let mut child = Command::new(&spec.emulator)
+            .no_console()
             .args(&args)
             .env("ANDROID_AVD_HOME", &spec.avd_home)
             .env("ANDROID_SDK_ROOT", &spec.sdk_root)
@@ -235,7 +242,8 @@ impl AospBackend {
             .wait_boot(spec, opts, ports, pid, &log_path, &rx, progress, cancel)
             .await;
         if result.is_err() {
-            kill(pid).await;
+            // The tree: on Windows nothing takes QEMU down with its launcher.
+            kill_tree(pid).await;
             self.exits
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -265,11 +273,9 @@ impl AospBackend {
                     .map(|c| c.to_string())
                     .unwrap_or_else(|| "signal".into());
                 let message = if mentions_kvm(&tail) {
-                    let advice = jidr_sdk::host::kvm_problem().unwrap_or_else(|| {
-                        "check that /dev/kvm exists and that this user can open it".into()
-                    });
+                    let (needs, advice) = hypervisor_advice(&spec.emulator);
                     format!(
-                        "emulator exited ({code}) while {stage}: it needs KVM. {advice}; see {}",
+                        "emulator exited ({code}) while {stage}: it needs {needs}. {advice}; see {}",
                         log_path.display()
                     )
                 } else {
@@ -448,13 +454,19 @@ impl Backend for AospBackend {
             Err(_) => false,
         };
         if !(graceful && self.wait_exit(instance, SHUTDOWN_TIMEOUT).await) {
+            // Then the console's `kill`, which ends QEMU from the inside
+            // (Windows has no SIGTERM), then the process tree.
+            let console = console_kill(instance).await;
             tracing::warn!(
                 pid = instance.pid,
                 graceful,
+                console,
                 "emulator did not shut down; killing"
             );
-            kill(instance.pid).await;
-            self.wait_exit(instance, Duration::from_secs(10)).await;
+            if !(console && self.wait_exit(instance, KILL_WAIT).await) {
+                kill_tree(instance.pid).await;
+                self.wait_exit(instance, KILL_WAIT).await;
+            }
         }
         if !instance.ports().auto_discovered() {
             // The adb binary isn't known here; the daemon disconnects TCP serials.
@@ -562,12 +574,25 @@ impl Backend for AospBackend {
 
     async fn has_clients(&self, instance: &InstanceInfo) -> bool {
         let port = instance.grpc_port;
-        let own = jidr_sdk::host::process_tree(instance.pid);
+        let own = process::tree(instance.pid);
+        let me = std::process::id();
+        if cfg!(windows) {
+            let out = Command::new("netstat")
+                .no_console()
+                .args(["-ano", "-p", "TCP"])
+                .output()
+                .await;
+            let mut exclude = own;
+            exclude.push(me);
+            return out
+                .map(|o| netstat_has_clients(&String::from_utf8_lossy(&o.stdout), port, &exclude))
+                .unwrap_or(false);
+        }
         let out = Command::new("lsof")
+            .no_console()
             .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:ESTABLISHED", "-Fp"])
             .output()
             .await;
-        let me = std::process::id();
         out.map(|o| {
             String::from_utf8_lossy(&o.stdout)
                 .lines()
@@ -579,14 +604,29 @@ impl Backend for AospBackend {
 
     async fn footprint_mb(&self, instance: &InstanceInfo) -> Option<u64> {
         let pid = instance.pid;
-        tokio::task::spawn_blocking(move || jidr_sdk::host::process_footprint_mb(pid))
+        tokio::task::spawn_blocking(move || process::footprint_mb(pid))
             .await
             .ok()
             .flatten()
     }
 }
 
-/// True when the emulator's log says it stopped for lack of KVM, e.g.
+/// What the emulator lacks and how to get it, once its log says it stopped
+/// for lack of hardware virtualization.
+fn hypervisor_advice(emulator: &Path) -> (&'static str, String) {
+    if cfg!(windows) {
+        let advice = jidr_sdk::host::whpx_problem(Some(emulator))
+            .unwrap_or_else(jidr_sdk::host::whpx_advice);
+        ("the Windows Hypervisor Platform", advice)
+    } else {
+        let advice = jidr_sdk::host::kvm_problem()
+            .unwrap_or_else(|| "check that /dev/kvm exists and that this user can open it".into());
+        ("KVM", advice)
+    }
+}
+
+/// True when the emulator's log says it stopped for lack of KVM (or, on
+/// Windows, of WHPX: "requires hardware acceleration"), e.g.
 /// "/dev/kvm is not found" or "This user doesn't have permissions to use KVM".
 fn mentions_kvm(tail: &[String]) -> bool {
     tail.iter().any(|l| {
@@ -634,29 +674,68 @@ fn mentions_gpu(tail: &[String]) -> bool {
     })
 }
 
+/// True while `pid` runs; the check runs off the async runtime.
 pub async fn process_alive(pid: u32) -> bool {
-    Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stderr(Stdio::null())
-        .status()
+    tokio::task::spawn_blocking(move || process::alive(pid))
         .await
-        .map(|s| s.success())
         .unwrap_or(false)
 }
 
-/// SIGKILL to `pid`'s children, then `pid`.
+/// Kills `pid`'s children, then `pid`.
 async fn kill_tree(pid: u32) {
-    for p in jidr_sdk::host::process_tree(pid).into_iter().rev() {
-        kill(p).await;
-    }
+    let _ = tokio::task::spawn_blocking(move || process::terminate_tree(pid, Kill::Hard)).await;
 }
 
-async fn kill(pid: u32) {
-    let _ = Command::new("kill")
-        .args(["-9", &pid.to_string()])
-        .stderr(Stdio::null())
-        .status()
-        .await;
+/// Sends `kill` to the emulator's console; true if it was sent.
+async fn console_kill(instance: &InstanceInfo) -> bool {
+    let token = crate::console::default_token_path();
+    let attempt = async {
+        crate::console::Console::connect(instance.console_port, token.as_deref())
+            .await?
+            .kill()
+            .await
+    };
+    matches!(timeout(CONSOLE_TIMEOUT, attempt).await, Ok(Ok(())))
+}
+
+/// True when `netstat -ano -p TCP` output (Windows) shows a client of
+/// `port`: a TCP connection with `port` at either end, owned by a pid that
+/// isn't 0 (a closed socket) or in `exclude` (the daemon, the emulator's
+/// tree). Windows translates the state column ("HERGESTELLT"), so it's only
+/// used to skip the English states that aren't a live connection; the pid
+/// and the ports decide.
+pub fn netstat_has_clients(text: &str, port: u16, exclude: &[u32]) -> bool {
+    const NOT_LIVE: [&str; 9] = [
+        "LISTENING",
+        "SYN_SENT",
+        "FIN_WAIT_1",
+        "FIN_WAIT_2",
+        "CLOSE_WAIT",
+        "CLOSING",
+        "LAST_ACK",
+        "TIME_WAIT",
+        "CLOSED",
+    ];
+    let port_of = |endpoint: &str| {
+        endpoint
+            .rsplit_once(':')
+            .and_then(|(_, p)| p.parse::<u16>().ok())
+    };
+    text.lines().any(|line| {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        let &[proto, local, foreign, state, pid] = cols.as_slice() else {
+            return false;
+        };
+        let Ok(pid) = pid.parse::<u32>() else {
+            return false;
+        };
+        proto.eq_ignore_ascii_case("TCP")
+            && !NOT_LIVE.contains(&state)
+            && port_of(foreign) != Some(0)
+            && pid != 0
+            && !exclude.contains(&pid)
+            && (port_of(local) == Some(port) || port_of(foreign) == Some(port))
+    })
 }
 
 /// The last `n` lines of a log file, for error reports.
@@ -993,5 +1072,49 @@ mod tests {
             .await
             .unwrap_err();
         assert!(jidr_core::cancel::is_cancelled(&err), "{err}");
+    }
+
+    /// `netstat -ano -p TCP` on Windows: the daemon (pid 100) and a player
+    /// (pid 300) talk to the emulator's gRPC port 8554 (emulator pid 200).
+    const NETSTAT: &str = "
+Active Connections
+
+  Proto  Local Address          Foreign Address        State           PID
+  TCP    0.0.0.0:135            0.0.0.0:0              LISTENING       1000
+  TCP    127.0.0.1:8554         0.0.0.0:0              LISTENING       200
+  TCP    127.0.0.1:8554         127.0.0.1:50001        ESTABLISHED     200
+  TCP    127.0.0.1:50001        127.0.0.1:8554         ESTABLISHED     100
+  TCP    127.0.0.1:8554         127.0.0.1:50002        ESTABLISHED     200
+  TCP    127.0.0.1:50002        127.0.0.1:8554         ESTABLISHED     300
+  TCP    127.0.0.1:50003        127.0.0.1:8554         TIME_WAIT       0
+  TCP    [::1]:5037             [::]:0                 LISTENING       400
+";
+
+    #[test]
+    fn netstat_finds_other_clients() {
+        assert!(
+            netstat_has_clients(NETSTAT, 8554, &[100, 200]),
+            "the player"
+        );
+        assert!(!netstat_has_clients(NETSTAT, 8554, &[100, 200, 300]));
+        assert!(!netstat_has_clients(NETSTAT, 9000, &[100, 200]));
+        assert!(!netstat_has_clients("", 8554, &[]));
+    }
+
+    /// German Windows: the state words are translated, the pid decides.
+    #[test]
+    fn netstat_doesnt_need_english_states() {
+        let de = NETSTAT
+            .replace("ESTABLISHED", "HERGESTELLT")
+            .replace("LISTENING", "ABHÖREN")
+            .replace("TIME_WAIT", "WARTEND");
+        assert!(netstat_has_clients(&de, 8554, &[100, 200]));
+        assert!(!netstat_has_clients(&de, 8554, &[100, 200, 300]));
+        let only_listening =
+            "  TCP    127.0.0.1:8554         0.0.0.0:0              ABHÖREN         999\n";
+        assert!(
+            !netstat_has_clients(only_listening, 8554, &[]),
+            "a listening socket isn't a client"
+        );
     }
 }

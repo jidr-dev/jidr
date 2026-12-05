@@ -246,6 +246,7 @@ async fn interactive_shell(c: &Client, phone: &str) -> JidrResult<()> {
     let info: PhoneConnectInfo = c
         .call_as("physical.connect_info", json!({ "device": phone }))
         .await?;
+    // No `no_console()`: this adb is the user's terminal session.
     let status = tokio::process::Command::new(&info.adb_path)
         .args(["-s", &info.serial, "shell"])
         .status()

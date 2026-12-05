@@ -3,8 +3,9 @@
 //!
 //! Three layers, so no test leaves an emulator behind whatever happens:
 //! 1. [`AvdGuard`]: kills the AVD's emulator when dropped (pass, failure, panic).
-//! 2. A reaper process per test process, in its own process group: when the
-//!    test process dies (SIGKILL, Ctrl-C, nextest timeout, where `Drop` never
+//! 2. A reaper process per test process (`jidr-fake-tool reap`, or `sh`
+//!    without `$JIDR_FAKE_TOOL`), in its own process group: when the test
+//!    process dies (SIGKILL, Ctrl-C, nextest timeout, where `Drop` never
 //!    runs) it kills every emulator whose AVD the test registered.
 //! 3. [`kill_orphans`]: at startup, kills orphaned emulators (parent gone)
 //!    left by earlier runs of test AVDs with a given prefix.
@@ -12,10 +13,15 @@
 //! Test AVD names carry the test process id ([`unique_avd`]) so a cleanup
 //! never touches another run's emulators.
 
+use std::collections::HashSet;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+
+use jidr_core::process::NoConsole;
+
+use jidr_sdk::host::process::{self, Kill};
 
 /// `<base>-<pid>`: an AVD name unique to this test process.
 pub fn unique_avd(base: &str) -> String {
@@ -26,62 +32,74 @@ pub fn unique_avd(base: &str) -> String {
 /// the `emulator` launcher or qemu). Test AVD names are unique per process,
 /// so an exact match can't hit anyone else's emulator.
 fn emulator_pids(avd: &str) -> Vec<u32> {
-    let Ok(out) = Command::new("ps").args(["-axo", "pid=,command="]).output() else {
-        return Vec::new();
-    };
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| {
-            let mut parts = l.split_whitespace();
-            let pid: u32 = parts.next()?.parse().ok()?;
-            let args: Vec<&str> = parts.collect();
-            args.windows(2)
-                .any(|w| w[0] == "-avd" && w[1] == avd)
-                .then_some(pid)
-        })
+    process::list()
+        .into_iter()
+        .filter(|p| runs_avd(&p.args, |a| a == avd))
+        .map(|p| p.pid)
         .collect()
+}
+
+/// `-avd <name>` in `args`, with `name` passing `matches`.
+fn runs_avd(args: &[String], matches: impl Fn(&str) -> bool) -> bool {
+    args.windows(2).any(|w| w[0] == "-avd" && matches(&w[1]))
 }
 
 /// Kills every emulator running `avd` (SIGKILL: tests don't need a snapshot).
 pub fn kill_avd(avd: &str) {
     for pid in emulator_pids(avd) {
-        let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+        process::terminate(pid, Kill::Hard);
     }
 }
 
-/// Kills orphaned emulators (reparented to launchd/init) whose AVD starts
-/// with `prefix`: leftovers of earlier, killed test runs.
+/// Kills orphaned emulators whose AVD starts with `prefix`: leftovers of
+/// earlier, killed test runs. On Unix an orphan was reparented to
+/// launchd/init; on Windows, which doesn't reparent, its parent is gone.
 pub fn kill_orphans(prefix: &str) -> usize {
-    let Ok(out) = Command::new("ps")
-        .args(["-axo", "pid=,ppid=,command="])
-        .output()
-    else {
-        return 0;
-    };
-    let mut killed = 0;
-    for l in String::from_utf8_lossy(&out.stdout).lines() {
-        let mut parts = l.split_whitespace();
-        let (Some(pid), Some(ppid)) = (parts.next(), parts.next()) else {
-            continue;
-        };
-        let args: Vec<&str> = parts.collect();
-        let orphan = ppid == "1";
-        let emulator = args.first().is_some_and(|c| c.contains("qemu-system"));
-        let ours = args
-            .windows(2)
-            .any(|w| w[0] == "-avd" && w[1].starts_with(prefix));
-        if orphan
-            && emulator
-            && ours
-            && Command::new("kill")
-                .args(["-9", pid])
-                .status()
-                .is_ok_and(|s| s.success())
-        {
-            killed += 1;
-        }
+    let all = process::list();
+    let live: HashSet<u32> = all.iter().map(|p| p.pid).collect();
+    all.iter()
+        .filter(|p| {
+            let orphan = if cfg!(windows) {
+                p.ppid.is_none_or(|pp| !live.contains(&pp))
+            } else {
+                p.ppid == Some(1)
+            };
+            let emulator = p.args.first().is_some_and(|c| c.contains("qemu-system"));
+            orphan && emulator && runs_avd(&p.args, |a| a.starts_with(prefix))
+        })
+        .filter(|p| process::terminate(p.pid, Kill::Hard))
+        .count()
+}
+
+/// What waits for test process `me` to exit, then kills the emulators of
+/// the AVDs in `list` by exact `-avd <name>` match: `jidr-fake-tool reap`
+/// when `$JIDR_FAKE_TOOL` names it (CI and `cargo xtask ci` set it), else a
+/// shell script, which only Unix has.
+fn reaper_command(me: u32, list: &Path) -> Option<Command> {
+    if let Some(tool) = std::env::var_os("JIDR_FAKE_TOOL")
+        .filter(|t| !t.is_empty())
+        .map(PathBuf::from)
+        .filter(|t| t.is_file())
+    {
+        let mut cmd = Command::new(tool);
+        cmd.arg("reap").arg(list);
+        return Some(cmd);
     }
-    killed
+    if !cfg!(unix) {
+        return None;
+    }
+    let script = format!(
+        r#"while kill -0 {me} 2>/dev/null; do sleep 2; done
+tail -n +2 "{list}" | while IFS= read -r avd; do
+  [ -n "$avd" ] || continue
+  ps -axo pid=,command= | awk -v a="$avd" '{{ for (i = 2; i < NF; i++) if ($i == "-avd" && $(i+1) == a) print $1 }}' | xargs kill -9 2>/dev/null
+done
+rm -f "{list}""#,
+        list = list.display()
+    );
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", &script]);
+    Some(cmd)
 }
 
 struct Reaper {
@@ -95,20 +113,14 @@ fn reaper() -> Option<&'static Reaper> {
         .get_or_init(|| {
             let me = std::process::id();
             let list = std::env::temp_dir().join(format!("jidr-test-reaper-{me}.avds"));
-            std::fs::write(&list, "").ok()?;
-            // Waits for this process to exit, then kills the listed AVDs'
-            // emulators by exact `-avd <name>` match.
-            let script = format!(
-                r#"while kill -0 {me} 2>/dev/null; do sleep 2; done
-while IFS= read -r avd; do
-  [ -n "$avd" ] || continue
-  ps -axo pid=,command= | awk -v a="$avd" '{{ for (i = 2; i < NF; i++) if ($i == "-avd" && $(i+1) == a) print $1 }}' | xargs kill -9 2>/dev/null
-done < "{list}"
-rm -f "{list}""#,
-                list = list.display()
-            );
-            let mut cmd = Command::new("sh");
-            cmd.args(["-c", &script]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            // The first line is the pid to watch; `AvdGuard::new` appends
+            // the AVDs.
+            std::fs::write(&list, format!("{me}\n")).ok()?;
+            let mut cmd = reaper_command(me, &list)?;
+            cmd.no_console()
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
             #[cfg(unix)]
             {
                 use std::os::unix::process::CommandExt;
@@ -155,9 +167,16 @@ mod tests {
     /// its guard drops.
     #[test]
     fn guard_kills_its_avd_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let emulator = jidr_testkit::install_fake(
+            dir.path(),
+            "emulator",
+            &serde_json::json!([{ "sleep_ms": 300_000 }]),
+        )
+        .unwrap();
         let avd = unique_avd("jidr_guard_test");
-        let mut child = Command::new("sh")
-            .args(["-c", "sleep 300; :", "emulator", "-avd", &avd])
+        let mut child = Command::new(&emulator)
+            .args(["-avd", &avd])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -168,6 +187,22 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(child.try_wait().unwrap().is_some(), "the guard killed it");
         assert!(emulator_pids(&avd).is_empty());
+    }
+
+    #[test]
+    fn matches_the_avd_argument_only() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let qemu = args(&[
+            "qemu-system-x86_64.exe",
+            "-avd",
+            "jidr_e2e-42",
+            "-no-window",
+        ]);
+        assert!(runs_avd(&qemu, |a| a == "jidr_e2e-42"));
+        assert!(runs_avd(&qemu, |a| a.starts_with("jidr_e2e")));
+        assert!(!runs_avd(&qemu, |a| a == "jidr_e2e-4"));
+        assert!(!runs_avd(&args(&["emulator", "jidr_e2e-42"]), |_| true));
+        assert!(!runs_avd(&args(&["emulator", "-avd"]), |_| true));
     }
 
     #[test]

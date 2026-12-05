@@ -301,14 +301,19 @@ mod tests {
     use crate::repo::Repository;
     use jidr_core::JidrPaths;
 
-    /// Builds `emu.zip` with `emulator/emulator` + `emulator/lib/x.txt` and a
-    /// listing pointing at it via file://.
+    /// Builds `emu.zip` with `emulator/emulator` (`emulator.exe`, as in the
+    /// Windows archive, on Windows) + `emulator/lib/x.txt` and a listing
+    /// pointing at it via file://.
     fn fixture(dir: &Path, corrupt: bool) -> (Repository, String) {
         let zip_path = dir.join("emu.zip");
         let mut zw = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
         let opts = zip::write::SimpleFileOptions::default().unix_permissions(0o755);
         zw.add_directory("emulator/", opts).unwrap();
-        zw.start_file("emulator/emulator", opts).unwrap();
+        zw.start_file(
+            format!("emulator/emulator{}", std::env::consts::EXE_SUFFIX),
+            opts,
+        )
+        .unwrap();
         zw.write_all(b"fake emulator").unwrap();
         zw.start_file("emulator/lib/x.txt", opts).unwrap();
         zw.write_all(b"x").unwrap();

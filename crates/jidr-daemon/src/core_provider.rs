@@ -840,12 +840,23 @@ impl CoreProvider {
     async fn sdk_status(&self) -> JidrResult<Value> {
         let sdks = self.state.sdks();
         let tools = sdks.tools().ok().cloned();
+        let emulator = tools.as_ref().map(|s| s.emulator());
+        let (hypervisor, hypervisor_problem) = tokio::task::spawn_blocking(move || {
+            let emulator = emulator.as_deref();
+            (
+                jidr_sdk::host::hypervisor_available(emulator),
+                jidr_sdk::host::hypervisor_problem(emulator),
+            )
+        })
+        .await
+        .unwrap_or((false, None));
         Ok(json!({
             "private_sdk": sdks.private.root,
             "studio_sdk": sdks.studio.as_ref().map(|s| &s.root),
             "tools_sdk": tools.as_ref().map(|s| &s.root),
             "emulator_version": tools.as_ref().and_then(|s| s.emulator_version()),
-            "hypervisor": jidr_sdk::host::hypervisor_available(),
+            "hypervisor": hypervisor,
+            "hypervisor_problem": hypervisor_problem,
             "host_abi": jidr_sdk::host::host_abi(),
             "free_bytes": jidr_sdk::host::free_space(&self.state.paths.data).unwrap_or(0),
             "installed_images": sdks.private.installed_images().into_iter()
@@ -1284,9 +1295,10 @@ mod tests {
         let repo = Repository::parse(xml, "file:///x.xml").unwrap();
         let dir = tempfile::tempdir().unwrap();
         let tools = |root: &std::path::Path, version: &str| {
-            for f in ["emulator/emulator", "platform-tools/adb"] {
-                std::fs::create_dir_all(root.join(f).parent().unwrap()).unwrap();
-                std::fs::write(root.join(f), b"x").unwrap();
+            let sdk = jidr_sdk::Sdk::read_only(root);
+            for f in [sdk.emulator(), sdk.adb()] {
+                std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+                std::fs::write(f, b"x").unwrap();
             }
             std::fs::write(
                 root.join("emulator/source.properties"),

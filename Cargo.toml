@@ -76,6 +76,8 @@ which = "8.0"
 windows-sys = "0.61"
 # Watches a host folder for `file.sync` (#27).
 notify = "8.2"
+# Process control on Windows only (D54): alive, tree, terminate, memory.
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 
 # gRPC
 tonic = "0.14.6"

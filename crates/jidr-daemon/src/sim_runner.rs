@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
+use jidr_core::process::NoConsole;
 use jidr_core::{JidrError, JidrResult};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -103,6 +104,7 @@ fn source_hash(dir: &Path) -> u64 {
 /// Xcode's build version (`27A9275`).
 async fn xcode_build() -> JidrResult<String> {
     let out = tokio::process::Command::new("/usr/bin/xcrun")
+        .no_console()
         .args(["xcodebuild", "-version"])
         .stdin(Stdio::null())
         .output()
@@ -167,6 +169,7 @@ pub async fn build(cache: &Path, report: &(dyn Fn(&str) + Send + Sync)) -> JidrR
     copy_tree(&source, &src)
         .map_err(|e| JidrError::unexpected(format!("copying the runner source: {e}")))?;
     let out = tokio::process::Command::new("/usr/bin/xcrun")
+        .no_console()
         .arg("xcodebuild")
         .arg("build-for-testing")
         .arg("-quiet")
@@ -359,6 +362,7 @@ impl Runner {
             .try_clone()
             .map_err(|e| JidrError::unexpected(format!("{}: {e}", log.display())))?;
         let mut child = tokio::process::Command::new("/usr/bin/xcrun")
+            .no_console()
             .arg("xcodebuild")
             .arg("test-without-building")
             .arg("-xctestrun")
