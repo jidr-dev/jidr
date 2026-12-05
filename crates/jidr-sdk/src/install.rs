@@ -314,7 +314,7 @@ mod tests {
             opts,
         )
         .unwrap();
-        zw.write_all(b"#!/bin/sh\necho emu\n").unwrap();
+        zw.write_all(b"fake emulator").unwrap();
         zw.start_file("emulator/lib/x.txt", opts).unwrap();
         zw.write_all(b"x").unwrap();
         zw.finish().unwrap();

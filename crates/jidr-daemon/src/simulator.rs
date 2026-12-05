@@ -2416,6 +2416,7 @@ fn to_value<T: Serialize>(v: T) -> JidrResult<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jidr_testkit::{install_fake, install_fake_fn};
 
     fn sim(udid: &str, name: &str) -> Simulator {
         Simulator {
@@ -2580,7 +2581,6 @@ mod tests {
     // budget, because no simulator listing had happened yet.
     #[tokio::test]
     async fn admission_counts_simulators_booted_before_the_first_listing() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let td = crate::testing::TestDaemon::start_with_memory(
             dir.path(),
@@ -2592,15 +2592,12 @@ mod tests {
         .await
         .unwrap();
         // A simctl that reports one booted simulator, someone else's.
-        let fake = dir.path().join("simctl");
-        std::fs::write(
-            &fake,
-            r#"#!/bin/sh
-echo '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26-1":[{"udid":"7883BE7C-9443-46AF-A2AB-40AB0A0D6FE4","name":"Busy","state":"Booted","isAvailable":true,"deviceTypeIdentifier":"x"}]}}'
-"#,
+        let fake = install_fake(
+            dir.path(),
+            "simctl",
+            &json!([{ "stdout": r#"{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26-1":[{"udid":"7883BE7C-9443-46AF-A2AB-40AB0A0D6FE4","name":"Busy","state":"Booted","isAvailable":true,"deviceTypeIdentifier":"x"}]}}"# }]),
         )
         .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         let simctl = Simctl::new(&fake);
         let provider = SimulatorProvider::new(td.daemon.state().clone());
         assert!(provider.hub().booted().is_empty(), "nothing listed yet");
@@ -2617,12 +2614,6 @@ echo '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26-1":[{"udid":"7883BE
                 .is_ok(),
             "force"
         );
-    }
-
-    fn script(path: &Path, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::write(path, body).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     async fn daemon(dir: &Path, total_mb: u64) -> crate::testing::TestDaemon {
@@ -2652,14 +2643,11 @@ echo '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26-1":[{"udid":"7883BE
             .iter()
             .map(|u| format!(r#"{{"udid":"{u}","name":"S","state":"Booted","isAvailable":true,"deviceTypeIdentifier":"x"}}"#))
             .collect();
-        let fake = dir.path().join("simctl");
-        script(
-            &fake,
-            &format!(
-                "#!/bin/sh\necho '{{\"devices\":{{\"com.apple.CoreSimulator.SimRuntime.iOS-26-1\":[{}]}}}}'\n",
-                devices.join(",")
-            ),
+        let list = format!(
+            r#"{{"devices":{{"com.apple.CoreSimulator.SimRuntime.iOS-26-1":[{}]}}}}"#,
+            devices.join(",")
         );
+        let fake = install_fake(dir.path(), "simctl", &json!([{ "stdout": list }])).unwrap();
         let simctl = Simctl::new(&fake);
         let provider = SimulatorProvider::new(td.daemon.state().clone());
         let hub = provider.hub();
@@ -2691,43 +2679,65 @@ echo '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26-1":[{"udid":"7883BE
     }
 
     /// A fake `simctl` for one simulator: `list`, `boot`, `bootstatus`,
-    /// `shutdown`, and launchd's overrides as files. With `volatile` in the
-    /// folder, a boot loses them (as iOS 18.3 does).
+    /// `shutdown`, and launchd's overrides as files in `off/`. With
+    /// `volatile` in the folder, a boot loses them (as iOS 18.3 does).
     fn slim_fake(dir: &Path, runtime: &str) -> Simctl {
-        let fake = dir.join("simctl");
+        use std::io::Write;
         std::fs::create_dir_all(dir.join("off")).unwrap();
-        script(
-            &fake,
-            &r#"#!/bin/sh
-d="$(dirname "$0")"
-echo "$*" >> "$d/calls"
-state="$(cat "$d/state" 2>/dev/null || echo Shutdown)"
-case "$1" in
-  list)
-    case "$2" in
-      devices) echo '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-RT":[{"udid":"AB23FDD0-7426-4825-836D-D15A7539267D","name":"Probe","state":"'"$state"'","isAvailable":true,"deviceTypeIdentifier":"com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro"}]}}' ;;
-      runtimes) echo '{"runtimes":[]}' ;;
-      devicetypes) echo '{"devicetypes":[]}' ;;
-    esac ;;
-  boot)
-    if [ "$state" = Booted ]; then echo "Unable to boot device in current state: Booted" >&2; exit 149; fi
-    [ -e "$d/volatile" ] && rm -f "$d"/off/*
-    echo Booted > "$d/state" ;;
-  bootstatus) ;;
-  shutdown) echo Shutdown > "$d/state" ;;
-  spawn)
-    case "$4" in
-      disable) touch "$d/off/${5#system/}" ;;
-      enable) rm -f "$d/off/${5#system/}" ;;
-      print-disabled)
-        printf '\tdisabled services = {\n'
-        for f in "$d"/off/*; do [ -e "$f" ] && printf '\t\t"%s" => disabled\n' "$(basename "$f")"; done
-        printf '\t}\n' ;;
-    esac ;;
-esac
-"#
-            .replace("RT", runtime),
-        );
+        let (d, runtime) = (dir.to_path_buf(), runtime.to_string());
+        let fake = install_fake_fn(dir, "simctl", move |call, reply| {
+            let mut calls = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(d.join("calls"))
+                .unwrap();
+            calls.write_all(format!("{}\n", call.line()).as_bytes()).unwrap();
+            let state = std::fs::read_to_string(d.join("state")).unwrap_or_else(|_| "Shutdown".into());
+            let off = d.join("off");
+            match (call.arg(0), call.arg(1), call.arg(3)) {
+                ("list", "devices", _) => reply.out(format!(
+                    r#"{{"devices":{{"com.apple.CoreSimulator.SimRuntime.iOS-{runtime}":[{{"udid":"AB23FDD0-7426-4825-836D-D15A7539267D","name":"Probe","state":"{state}","isAvailable":true,"deviceTypeIdentifier":"com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro"}}]}}}}"#
+                )),
+                ("list", "runtimes", _) => reply.out(r#"{"runtimes":[]}"#),
+                ("list", "devicetypes", _) => reply.out(r#"{"devicetypes":[]}"#),
+                ("boot", ..) if state == "Booted" => {
+                    reply.err("Unable to boot device in current state: Booted\n");
+                    return 149;
+                }
+                ("boot", ..) => {
+                    if d.join("volatile").exists() {
+                        for f in std::fs::read_dir(&off).unwrap() {
+                            std::fs::remove_file(f.unwrap().path()).unwrap();
+                        }
+                    }
+                    std::fs::write(d.join("state"), "Booted").unwrap();
+                }
+                ("shutdown", ..) => std::fs::write(d.join("state"), "Shutdown").unwrap(),
+                ("spawn", _, verb @ ("disable" | "enable")) => {
+                    let label = call.arg(4).strip_prefix("system/").unwrap_or(call.arg(4));
+                    if verb == "disable" {
+                        std::fs::write(off.join(label), "").unwrap();
+                    } else {
+                        let _ = std::fs::remove_file(off.join(label));
+                    }
+                }
+                ("spawn", _, "print-disabled") => {
+                    let mut labels: Vec<String> = std::fs::read_dir(&off)
+                        .unwrap()
+                        .map(|f| f.unwrap().file_name().to_string_lossy().into_owned())
+                        .collect();
+                    labels.sort();
+                    reply.out("\tdisabled services = {\n");
+                    for l in labels {
+                        reply.out(format!("\t\t\"{l}\" => disabled\n"));
+                    }
+                    reply.out("\t}\n");
+                }
+                _ => {}
+            }
+            0
+        })
+        .unwrap();
         Simctl::new(fake)
     }
 

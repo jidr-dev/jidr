@@ -203,6 +203,8 @@ fn transport_dropped(e: &JidrError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jidr_testkit::install_fake;
+    use serde_json::json;
 
     fn s(secs: f64) -> Duration {
         Duration::from_secs_f64(secs)
@@ -232,27 +234,22 @@ mod tests {
     /// Regression (CI, API 35): the transport stayed offline after the cold
     /// boot until `adb reconnect offline`. A fake adb reports "device
     /// offline" until it is reconnected, then answers.
-    #[cfg(unix)]
     #[tokio::test]
     async fn an_offline_transport_is_reconnected() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let flag = dir.path().join("reconnected");
-        let bin = dir.path().join("adb");
-        std::fs::write(
-            &bin,
-            format!(
-                "#!/bin/sh\nwhile [ \"$1\" = -s ]; do shift 2; done\n\
-                 case \"$1\" in\n\
-                 reconnect) touch {f}; echo reconnected;;\n\
-                 shell) if [ -f {f} ]; then echo ok; else echo 'error: device offline' >&2; exit 1; fi;;\n\
-                 get-state) echo offline;;\n\
-                 esac\n",
-                f = flag.display()
-            ),
+        let bin = install_fake(
+            dir.path(),
+            "adb",
+            &json!([
+                { "args": ["reconnect"], "skip_serial": true, "touch": "reconnected", "stdout": "reconnected\n" },
+                { "args": ["shell"], "skip_serial": true, "if_exists": "reconnected", "stdout": "ok\n" },
+                { "args": ["shell"], "skip_serial": true, "stderr": "error: device offline\n", "exit": 1 },
+                { "args": ["get-state"], "skip_serial": true, "stdout": "offline\n" },
+                {}
+            ]),
         )
         .unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         let adb = Adb::new(&bin).device("emulator-5554");
         let wait = Wait::with(s(10.0), s(0.2), s(1.0));
         let r = until_with(&adb, None, wait, "test", "echo ok", |o| o.trim() == "ok").await;
@@ -260,22 +257,19 @@ mod tests {
         assert!(flag.exists(), "reconnect offline ran");
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_device_that_never_answers_fails_with_its_state() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let bin = dir.path().join("adb");
-        std::fs::write(
-            &bin,
-            "#!/bin/sh\nwhile [ \"$1\" = -s ]; do shift 2; done\n\
-             case \"$1\" in\n\
-             shell) echo 'error: device offline' >&2; exit 1;;\n\
-             get-state) echo offline;;\n\
-             esac\n",
+        let bin = install_fake(
+            dir.path(),
+            "adb",
+            &json!([
+                { "args": ["shell"], "skip_serial": true, "stderr": "error: device offline\n", "exit": 1 },
+                { "args": ["get-state"], "skip_serial": true, "stdout": "offline\n" },
+                {}
+            ]),
         )
         .unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         let adb = Adb::new(&bin).device("emulator-5554");
         let wait = Wait::with(s(1.0), s(0.2), s(1.0));
         let e = until_with(&adb, None, wait, "after the cold boot", "echo ok", |o| {
@@ -296,27 +290,22 @@ mod tests {
     /// Regression (CI, API 30): adb listed the device as `device` while its
     /// shell hung, and `reconnect offline` never helped. A fake adb whose
     /// shell hangs until the device's own transport is reconnected.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_hung_transport_on_a_live_device_is_kicked() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let flag = dir.path().join("kicked");
-        let bin = dir.path().join("adb");
-        std::fs::write(
-            &bin,
-            format!(
-                "#!/bin/sh\nwhile [ \"$1\" = -s ]; do shift 2; done\n\
-                 case \"$1\" in\n\
-                 reconnect) if [ \"$2\" != offline ]; then touch {f}; fi;;\n\
-                 shell) if [ -f {f} ]; then echo ok; else sleep 30; fi;;\n\
-                 get-state) echo device;;\n\
-                 esac\n",
-                f = flag.display()
-            ),
+        let bin = install_fake(
+            dir.path(),
+            "adb",
+            &json!([
+                { "args": ["reconnect", "offline"], "skip_serial": true },
+                { "args": ["reconnect"], "skip_serial": true, "touch": "kicked" },
+                { "args": ["shell"], "skip_serial": true, "if_exists": "kicked", "stdout": "ok\n" },
+                { "args": ["shell"], "skip_serial": true, "sleep_ms": 30_000 },
+                { "args": ["get-state"], "skip_serial": true, "stdout": "device\n" },
+                {}
+            ]),
         )
         .unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         let adb = Adb::new(&bin).device("emulator-5554");
         let wait = Wait::with(s(20.0), s(0.2), s(1.0));
         let r = until_with(&adb, None, wait, "test", "echo ok", |o| o.trim() == "ok").await;
@@ -325,27 +314,24 @@ mod tests {
 
     /// A fake adb whose shell answers, and whose first `adb root` fails the
     /// way the API 35 CI run did.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_closed_transport_during_adb_root_is_retried() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let tried = dir.path().join("tried");
-        let bin = dir.path().join("adb");
-        std::fs::write(
-            &bin,
-            format!(
-                "#!/bin/sh\nwhile [ \"$1\" = -s ]; do shift 2; done\n\
-                 case \"$1\" in\n\
-                 shell) echo ok;;\n\
-                 root) if [ -f {f} ]; then echo 'restarting adbd as root'; \
-                 else touch {f}; echo 'adb: unable to connect for root: closed' >&2; exit 1; fi;;\n\
-                 esac\n",
-                f = tried.display()
-            ),
+        let bin = install_fake(
+            dir.path(),
+            "adb",
+            &json!([
+                { "args": ["shell"], "skip_serial": true, "stdout": "ok\n" },
+                { "args": ["root"], "skip_serial": true, "if_exists": "tried", "stdout": "restarting adbd as root\n" },
+                {
+                    "args": ["root"], "skip_serial": true, "touch": "tried",
+                    "stderr": "adb: unable to connect for root: closed\n", "exit": 1
+                },
+                {}
+            ]),
         )
         .unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         let adb = Adb::new(&bin).device("emulator-5554");
         let r = switch_adbd(&adb, None, true, Duration::from_secs(5)).await;
         assert!(r.is_ok(), "{r:?}");

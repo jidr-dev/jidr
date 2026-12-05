@@ -671,6 +671,8 @@ pub fn log_tail(path: &Path, n: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jidr_testkit::install_fake;
+    use serde_json::json;
     use std::path::PathBuf;
 
     fn spec() -> LaunchSpec {
@@ -760,13 +762,12 @@ mod tests {
     #[tokio::test]
     async fn early_exit_is_reported_with_log() {
         let dir = tempfile::tempdir().unwrap();
-        let emu = dir.path().join("emulator");
-        std::fs::write(&emu, "#!/bin/sh\necho 'FATAL: no such AVD' >&2\nexit 1\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&emu, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        let emu = install_fake(
+            dir.path(),
+            "emulator",
+            &json!([{ "stderr": "FATAL: no such AVD\n", "exit": 1 }]),
+        )
+        .unwrap();
         let s = LaunchSpec {
             emulator: emu,
             log_dir: dir.path().join("logs"),
@@ -798,17 +799,16 @@ mod tests {
     #[tokio::test]
     async fn a_kvm_failure_is_named() {
         let dir = tempfile::tempdir().unwrap();
-        let emu = dir.path().join("emulator");
-        std::fs::write(
-            &emu,
-            "#!/bin/sh\necho 'ERROR | x86_64 emulation currently requires hardware acceleration!' >&2\necho 'CPU acceleration status: /dev/kvm is not found: VT feature disabled in BIOS/UEFI' >&2\nexit 1\n",
+        let emu = install_fake(
+            dir.path(),
+            "emulator",
+            &json!([{
+                "stderr": "ERROR | x86_64 emulation currently requires hardware acceleration!\n\
+                           CPU acceleration status: /dev/kvm is not found: VT feature disabled in BIOS/UEFI\n",
+                "exit": 1
+            }]),
         )
         .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&emu, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
         let s = LaunchSpec {
             emulator: emu,
             log_dir: dir.path().join("logs"),
@@ -832,17 +832,12 @@ mod tests {
     #[tokio::test]
     async fn launch_gives_the_exit_save_time() {
         let dir = tempfile::tempdir().unwrap();
-        let emu = dir.path().join("emulator");
-        std::fs::write(
-            &emu,
-            "#!/bin/sh\necho \"wait=$ANDROID_EMULATOR_WAIT_TIME_BEFORE_KILL\" >&2\nexit 1\n",
+        let emu = install_fake(
+            dir.path(),
+            "emulator",
+            &json!([{ "stderr": "wait={env:ANDROID_EMULATOR_WAIT_TIME_BEFORE_KILL}\n", "exit": 1 }]),
         )
         .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&emu, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
         let s = LaunchSpec {
             emulator: emu,
             log_dir: dir.path().join("logs"),
@@ -862,13 +857,7 @@ mod tests {
     #[tokio::test]
     async fn cancel_stops_a_boot() {
         let dir = tempfile::tempdir().unwrap();
-        let emu = dir.path().join("emulator");
-        std::fs::write(&emu, "#!/bin/sh\nsleep 30\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&emu, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        let emu = install_fake(dir.path(), "emulator", &json!([{ "sleep_ms": 30_000 }])).unwrap();
         let s = LaunchSpec {
             emulator: emu,
             log_dir: dir.path().join("logs"),

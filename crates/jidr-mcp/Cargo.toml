@@ -27,7 +27,7 @@ png.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-jidr-daemon.workspace = true
+jidr-daemon = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
 rmcp = { workspace = true, features = ["client", "transport-child-process"] }
 

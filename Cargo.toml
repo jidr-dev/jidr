@@ -14,6 +14,8 @@ members = [
     "crates/jidr-cpio",
     "crates/jidr-root",
     "crates/jidr-helper",
+    "crates/jidr-fake-tool",
+    "crates/jidr-testkit",
     "crates/jidr-ui",
     "apps/jidr",
     "apps/jidr-gui",
@@ -49,6 +51,7 @@ jidr-widgets = { path = "crates/jidr-widgets" }
 jidr-cpio = { path = "crates/jidr-cpio" }
 jidr-root = { path = "crates/jidr-root" }
 jidr-helper = { path = "crates/jidr-helper" }
+jidr-testkit = { path = "crates/jidr-testkit" }
 jidr-ui = { path = "crates/jidr-ui" }
 
 # Runtime + serialization
@@ -100,6 +103,8 @@ assert_cmd = "2.2"
 tempfile = "3.27"
 proptest = "1.12"
 cargo_metadata = "0.23"
+# jidr-testkit builds jidr-fake-tool with it when $JIDR_FAKE_TOOL isn't set.
+escargot = "1.0"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

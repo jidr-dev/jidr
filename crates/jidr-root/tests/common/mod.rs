@@ -10,122 +10,267 @@ use jidr_backend::fake::FakeBackend;
 use jidr_core::provider::{CallCtx, CommandProvider, DaemonContext};
 use jidr_core::{Device, ImageRef, JidrPaths, JidrResult};
 use jidr_daemon::{Daemon, DaemonConfig};
+use jidr_testkit::{Call, Reply, install_fake_fn};
 use serde_json::{Value, json};
 
 /// The Magisk version the fake APK (and fake `magisk -v`) reports.
 pub const MAGISK_VERSION: &str = "30.7";
 
-/// adbd's uid lives in a file next to the script, so it survives "reboots"
-/// unless a test resets it (a real reboot starts adbd as shell again). A
-/// second file records whether the shell's su request has been granted.
-const FAKE_ADB: &str = r#"#!/bin/sh
-dir="$(dirname "$0")"
-state="$dir/adbd-uid"
-grant="$dir/su-granted"
-[ -f "$state" ] || echo 2000 > "$state"
-while [ "$1" = -s ]; do shift 2; done
-case "$1" in
-  root) echo 0 > "$state"; echo "restarting adbd as root";;
-  unroot) echo 2000 > "$state"; echo "restarting adbd as non root";;
-  devices) printf 'List of devices attached\nemulator-5556\tdevice\nemulator-5558\tdevice\nemulator-5560\tdevice\n';;
-  push)
-    # Keep what was pushed: the CA certificate scripts read it back.
-    rm -rf "$dir/pushed"; cp -R "$2" "$dir/pushed"; echo "$3" >> "$dir/push-dests"; echo "pushed";;
-  # Writable /system (#25): the first remount turns verity off and asks for
-  # a reboot; after it, remount makes /system writable through an overlay.
-  remount)
-    if [ -f "$dir/verity-off" ]; then
-      touch "$dir/system-rw" "$dir/overlay"; echo "remount succeeded"
-    elif [ -f "$dir/remount-says-done" ]; then
-      # As on API 30: the first remount sets the overlay up and reports
-      # success, but /system stays read-only until the guest reboots.
-      touch "$dir/verity-off" "$dir/overlay"
-      echo "Using overlayfs for /system"; echo "remount succeeded"
-    else
-      touch "$dir/verity-off"
-      echo "Successfully disabled verification"
-      echo "Now reboot your device for settings to take effect"
-    fi;;
-  enable-verity)
-    rm -f "$dir/verity-off" "$dir/system-rw" "$dir/overlay"
-    echo 1 >> "$dir/verity-enabled"; echo "Successfully enabled verity";;
-  reboot)
-    # A guest reboot: adbd comes back as shell, /system is read-only again.
-    echo 2000 > "$state"; rm -f "$dir/system-rw"; echo 1 >> "$dir/reboots";;
-  install) echo "Success";;
-  uninstall) echo "Success";;
-  logcat) echo 'I/fake: hello';;
-  shell)
-    uid=$(cat "$state")
-    if [ "$uid" = 0 ]; then name=root; else name=shell; fi
-    cmd="$2"
-    case "$cmd" in
-      "id -u") echo "$uid";;
-      id*) echo "uid=$uid($name) gid=$uid($name) groups=$uid($name)";;
-      "su -c id")
-        # `su-stuck`: su doesn't answer (2026-11-03) until the grant is
-        # written again, after the recovery cold boot.
-        if [ -f "$dir/su-stuck" ]; then echo "su: no answer" >&2; exit 1; fi
-        if [ -f "$grant" ]; then echo "uid=0(root) gid=0(root) groups=0(root)"; else echo "su: Permission denied" >&2; exit 1; fi;;
-      "su -c 'magisk -v'"|"su -c magisk -v")
-        if [ -f "$grant" ]; then echo "30.7:MAGISK:R"; else echo "su: Permission denied" >&2; exit 1; fi;;
-      "[ -x /debug_ramdisk/magisk ] && echo yes"|"[ -x /sbin/magisk ] && echo yes")
-        echo "yes";;
-      "/debug_ramdisk/magisk --sqlite"*|"/sbin/magisk --sqlite"*|"/data/adb/magisk/magisk --sqlite"*)
-        case "$cmd" in
-          *"REPLACE INTO policies"*)
-            if [ -f "$grant" ]; then rm -f "$dir/su-stuck"; fi
-            echo 1 > "$grant"; echo 1 >> "$dir/grant-writes"; echo "done";;
-          *"SELECT policy FROM policies"*)
-            if [ -f "$grant" ]; then echo "policy=2"; else echo "policy=0"; fi;;
-          *) echo "done";;
-        esac;;
-      "cat /data/user_de/0/com.topjohnwu.magisk/shared_prefs/com.topjohnwu.magisk_preferences.xml")
-        if [ -f "$dir/auto-response" ]; then
-          v=$(cat "$dir/auto-response")
-          echo "<map><string name=\"su_auto_response\">$v</string></map>"
-        else
-          exit 1
-        fi;;
-      # root.cacert.*: apply.sh copies certificates into (or deletes them
-      # from) Jidr's module; the fake module is $dir/cacerts and the store
-      # always has what the module has.
-      "su -c 'sh /data/local/tmp/jidr-cacerts/apply.sh'")
-        mkdir -p "$dir/cacerts"
-        grep '^cp /data/local/tmp/jidr-cacerts/[0-9a-f]*\.[0-9]* ' "$dir/pushed/apply.sh" | while read -r _ src _; do cp "$dir/pushed/${src##*/}" "$dir/cacerts/"; done
-        grep '^rm -f ' "$dir/pushed/apply.sh" | while read -r _ _ f; do rm -f "$dir/cacerts/${f##*/}"; done
-        echo 1 >> "$dir/cacert-applied";;
-      "su -c 'sh /data/local/tmp/jidr-cacerts/state.sh'")
-        echo "store /apex/com.android.conscrypt/cacerts"
-        for f in "$dir"/cacerts/*; do [ -f "$f" ] || continue; echo "cert ${f##*/} 1"; cat "$f"; done;;
-      "su -c 'sh /data/local/tmp/jidr-cacerts/check.sh'") echo absent;;
-      "touch /system/.jidr-rw"*)
-        if [ -f "$dir/system-rw" ] && [ "$uid" = 0 ]; then echo writable; else echo "touch: '/system/.jidr-rw': Read-only file system" >&2; exit 1; fi;;
-      "grep -qE '^overlay"*)
-        if [ -f "$dir/overlay" ]; then echo overlay; else exit 1; fi;;
-      "[ -e /dev/.jidr-reboot-pending ]"*) echo 1;;
-      # Module installs (D35, ADR-0004): `magisk --install-module` stages the
-      # module; after it, Magisk reports it loaded. `zygisk-off` stores 0.
-      "su -c 'magisk --install-module "*)
-        echo 1 >> "$dir/module-installs"; echo "- Done";;
-      "su -c 'test -f /data/adb/modules/"*)
-        if [ -f "$dir/module-installs" ]; then echo loaded; fi;;
-      *"SELECT value FROM settings WHERE key='zygisk'"*)
-        if [ -f "$dir/zygisk-off" ]; then echo "value=0"; fi;;
-      "am force-stop com.topjohnwu.magisk")
-        echo 1 >> "$dir/force-stopped"; echo "ok";;
-      "svc power shutdown") echo 1 >> "$dir/shutdowns";;
-      *"su_auto_response"*)
-        # root.auto_grant writes Magisk's SharedPreferences; remember the value.
-        case "$cmd" in
-          *'">2</string>'*) echo 2 > "$dir/auto-response"; echo '<map><string name="su_auto_response">2</string></map>';;
-          *) echo 0 > "$dir/auto-response"; echo '<map><string name="su_auto_response">0</string></map>';;
-        esac;;
-      *) echo ok;;
-    esac;;
-  *) echo ok;;
-esac
-"#;
+/// adb as the fake device answers it. adbd's uid lives in `adbd-uid` next
+/// to the fake, so it survives "reboots" unless a test resets it (a real
+/// reboot starts adbd as shell again); `su-granted` records whether the
+/// shell's su request has been granted. The other files next to it record
+/// what was asked, or switch a behaviour on.
+fn fake_adb(dir: &Path, call: &Call, reply: &mut Reply) -> i32 {
+    let state = dir.join("adbd-uid");
+    if !state.is_file() {
+        put(&state, "2000\n");
+    }
+    match call.arg(0) {
+        "root" => {
+            put(&state, "0\n");
+            reply.out("restarting adbd as root\n");
+        }
+        "unroot" => {
+            put(&state, "2000\n");
+            reply.out("restarting adbd as non root\n");
+        }
+        "devices" => reply.out(
+            "List of devices attached\nemulator-5556\tdevice\nemulator-5558\tdevice\nemulator-5560\tdevice\n",
+        ),
+        "push" => {
+            // Keep what was pushed: the CA certificate scripts read it back.
+            let pushed = dir.join("pushed");
+            let _ = std::fs::remove_dir_all(&pushed);
+            let _ = std::fs::remove_file(&pushed);
+            copy_all(Path::new(call.arg(1)), &pushed);
+            append(&dir.join("push-dests"), call.arg(2));
+            reply.out("pushed\n");
+        }
+        // Writable /system (#25): the first remount turns verity off and asks
+        // for a reboot; after it, remount makes /system writable through an
+        // overlay.
+        "remount" => {
+            if dir.join("verity-off").exists() {
+                put(&dir.join("system-rw"), "");
+                put(&dir.join("overlay"), "");
+                reply.out("remount succeeded\n");
+            } else if dir.join("remount-says-done").exists() {
+                // As on API 30: the first remount sets the overlay up and
+                // reports success, but /system stays read-only until the
+                // guest reboots.
+                put(&dir.join("verity-off"), "");
+                put(&dir.join("overlay"), "");
+                reply.out("Using overlayfs for /system\nremount succeeded\n");
+            } else {
+                put(&dir.join("verity-off"), "");
+                reply.out("Successfully disabled verification\n");
+                reply.out("Now reboot your device for settings to take effect\n");
+            }
+        }
+        "enable-verity" => {
+            for f in ["verity-off", "system-rw", "overlay"] {
+                let _ = std::fs::remove_file(dir.join(f));
+            }
+            append(&dir.join("verity-enabled"), "1");
+            reply.out("Successfully enabled verity\n");
+        }
+        "reboot" => {
+            // A guest reboot: adbd comes back as shell, /system is read-only again.
+            put(&state, "2000\n");
+            let _ = std::fs::remove_file(dir.join("system-rw"));
+            append(&dir.join("reboots"), "1");
+        }
+        "install" | "uninstall" => reply.out("Success\n"),
+        "logcat" => reply.out("I/fake: hello\n"),
+        "shell" => return shell(dir, call.arg(1), reply),
+        _ => reply.out("ok\n"),
+    }
+    0
+}
+
+/// `adb shell <cmd>` on the fake device.
+fn shell(dir: &Path, cmd: &str, reply: &mut Reply) -> i32 {
+    let has = |f: &str| dir.join(f).exists();
+    let uid = std::fs::read_to_string(dir.join("adbd-uid")).unwrap_or_default();
+    let uid = uid.trim();
+    let name = if uid == "0" { "root" } else { "shell" };
+    let granted = has("su-granted");
+    let sqlite = [
+        "/debug_ramdisk/magisk --sqlite",
+        "/sbin/magisk --sqlite",
+        "/data/adb/magisk/magisk --sqlite",
+    ];
+    let mut fail = |msg: &str| {
+        reply.err(msg);
+        1
+    };
+    if cmd == "id -u" {
+        reply.out(format!("{uid}\n"));
+    } else if cmd.starts_with("id") {
+        reply.out(format!(
+            "uid={uid}({name}) gid={uid}({name}) groups={uid}({name})\n"
+        ));
+    } else if cmd == "su -c id" {
+        // `su-stuck`: su doesn't answer (2026-11-03) until the grant is
+        // written again, after the recovery cold boot.
+        if has("su-stuck") {
+            return fail("su: no answer\n");
+        }
+        if !granted {
+            return fail("su: Permission denied\n");
+        }
+        reply.out("uid=0(root) gid=0(root) groups=0(root)\n");
+    } else if cmd == "su -c 'magisk -v'" || cmd == "su -c magisk -v" {
+        if !granted {
+            return fail("su: Permission denied\n");
+        }
+        reply.out("30.7:MAGISK:R\n");
+    } else if cmd == "[ -x /debug_ramdisk/magisk ] && echo yes"
+        || cmd == "[ -x /sbin/magisk ] && echo yes"
+    {
+        reply.out("yes\n");
+    } else if sqlite.iter().any(|p| cmd.starts_with(p)) {
+        if cmd.contains("REPLACE INTO policies") {
+            if granted {
+                let _ = std::fs::remove_file(dir.join("su-stuck"));
+            }
+            put(&dir.join("su-granted"), "1\n");
+            append(&dir.join("grant-writes"), "1");
+            reply.out("done\n");
+        } else if cmd.contains("SELECT policy FROM policies") {
+            reply.out(if granted { "policy=2\n" } else { "policy=0\n" });
+        } else {
+            reply.out("done\n");
+        }
+    } else if cmd
+        == "cat /data/user_de/0/com.topjohnwu.magisk/shared_prefs/com.topjohnwu.magisk_preferences.xml"
+    {
+        let Ok(v) = std::fs::read_to_string(dir.join("auto-response")) else {
+            return 1;
+        };
+        reply.out(format!(
+            "<map><string name=\"su_auto_response\">{}</string></map>\n",
+            v.trim()
+        ));
+    } else if cmd == "su -c 'sh /data/local/tmp/jidr-cacerts/apply.sh'" {
+        // root.cacert.*: apply.sh copies certificates into (or deletes them
+        // from) Jidr's module; the fake module is `cacerts/` and the store
+        // always has what the module has.
+        apply_cacerts(dir);
+        append(&dir.join("cacert-applied"), "1");
+    } else if cmd == "su -c 'sh /data/local/tmp/jidr-cacerts/state.sh'" {
+        reply.out("store /apex/com.android.conscrypt/cacerts\n");
+        let mut certs: Vec<PathBuf> = std::fs::read_dir(dir.join("cacerts"))
+            .map(|d| d.filter_map(|e| Some(e.ok()?.path())).collect())
+            .unwrap_or_default();
+        certs.sort();
+        for cert in certs.iter().filter(|c| c.is_file()) {
+            let name = cert.file_name().unwrap().to_string_lossy();
+            reply.out(format!("cert {name} 1\n"));
+            reply.out(std::fs::read(cert).unwrap_or_default());
+        }
+    } else if cmd == "su -c 'sh /data/local/tmp/jidr-cacerts/check.sh'" {
+        reply.out("absent\n");
+    } else if cmd.starts_with("touch /system/.jidr-rw") {
+        if !(has("system-rw") && uid == "0") {
+            return fail("touch: '/system/.jidr-rw': Read-only file system\n");
+        }
+        reply.out("writable\n");
+    } else if cmd.starts_with("grep -qE '^overlay") {
+        if !has("overlay") {
+            return 1;
+        }
+        reply.out("overlay\n");
+    } else if cmd.starts_with("[ -e /dev/.jidr-reboot-pending ]") {
+        reply.out("1\n");
+    } else if cmd.starts_with("su -c 'magisk --install-module ") {
+        // Module installs (D35, ADR-0004): `magisk --install-module` stages
+        // the module; after it, Magisk reports it loaded. `zygisk-off`
+        // stores 0.
+        append(&dir.join("module-installs"), "1");
+        reply.out("- Done\n");
+    } else if cmd.starts_with("su -c 'test -f /data/adb/modules/") {
+        if has("module-installs") {
+            reply.out("loaded\n");
+        }
+    } else if cmd.contains("SELECT value FROM settings WHERE key='zygisk'") {
+        if has("zygisk-off") {
+            reply.out("value=0\n");
+        }
+    } else if cmd == "am force-stop com.topjohnwu.magisk" {
+        append(&dir.join("force-stopped"), "1");
+        reply.out("ok\n");
+    } else if cmd == "svc power shutdown" {
+        append(&dir.join("shutdowns"), "1");
+    } else if cmd.contains("su_auto_response") {
+        // root.auto_grant writes Magisk's SharedPreferences; remember the value.
+        let v = if cmd.contains("\">2</string>") {
+            "2"
+        } else {
+            "0"
+        };
+        put(&dir.join("auto-response"), &format!("{v}\n"));
+        reply.out(format!(
+            "<map><string name=\"su_auto_response\">{v}</string></map>\n"
+        ));
+    } else {
+        reply.out("ok\n");
+    }
+    0
+}
+
+/// Acts out the pushed `apply.sh`: its `cp /data/local/tmp/jidr-cacerts/<hash>.<n> …`
+/// lines copy into `cacerts/`, its `rm -f …/<name>` lines delete from it.
+fn apply_cacerts(dir: &Path) {
+    let (pushed, certs) = (dir.join("pushed"), dir.join("cacerts"));
+    std::fs::create_dir_all(&certs).unwrap();
+    let script = std::fs::read_to_string(pushed.join("apply.sh")).unwrap_or_default();
+    for line in script.lines() {
+        if let Some((name, _)) = line
+            .strip_prefix("cp /data/local/tmp/jidr-cacerts/")
+            .and_then(|rest| rest.split_once(' '))
+            && name.split_once('.').is_some_and(|(hash, n)| {
+                hash.chars()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+                    && n.chars().all(|c| c.is_ascii_digit())
+            })
+        {
+            let _ = std::fs::copy(pushed.join(name), certs.join(name));
+        }
+        if let Some(path) = line.strip_prefix("rm -f ") {
+            let name = path.trim().rsplit('/').next().unwrap_or_default();
+            let _ = std::fs::remove_file(certs.join(name));
+        }
+    }
+}
+
+fn put(path: &Path, text: &str) {
+    std::fs::write(path, text).unwrap();
+}
+
+fn append(path: &Path, line: &str) {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    writeln!(f, "{line}").unwrap();
+}
+
+/// `cp -R src dst` into a `dst` that doesn't exist yet.
+fn copy_all(src: &Path, dst: &Path) {
+    if src.is_dir() {
+        std::fs::create_dir_all(dst).unwrap();
+        for e in std::fs::read_dir(src).unwrap() {
+            let e = e.unwrap();
+            copy_all(&e.path(), &dst.join(e.file_name()));
+        }
+    } else {
+        let _ = std::fs::copy(src, dst);
+    }
+}
 
 pub struct Env {
     pub tmp: tempfile::TempDir,
@@ -218,7 +363,12 @@ impl Env {
     pub async fn start_with(root: Arc<dyn CommandProvider>) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let studio = jidr_daemon::testing::fake_studio(&tmp.path().join("studio")).unwrap();
-        write_exec(&studio.join("platform-tools/adb"), FAKE_ADB);
+        let tools = studio.join("platform-tools");
+        let dir = tools.clone();
+        install_fake_fn(&tools, "adb", move |call, reply| {
+            fake_adb(&dir, call, reply)
+        })
+        .unwrap();
         write_valid_ramdisks(&studio);
         let apk = write_fake_apk(tmp.path());
         let repo = tmp.path().join("repo");
@@ -387,15 +537,6 @@ impl Env {
             .join(format!("{}.avd", device.avd))
             .join("jidr")
             .join(format!("ramdisk.magisk-{MAGISK_VERSION}.img"))
-    }
-}
-
-fn write_exec(path: &Path, body: &str) {
-    std::fs::write(path, body).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 }
 

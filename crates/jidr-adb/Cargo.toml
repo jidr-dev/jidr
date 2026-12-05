@@ -17,6 +17,7 @@ schemars.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+jidr-testkit.workspace = true
 tempfile.workspace = true
 
 [lints]
