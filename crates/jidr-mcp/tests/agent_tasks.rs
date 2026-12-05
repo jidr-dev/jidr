@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::Mcp;
-use jidr_core::{ImageRef, JidrPaths};
+use jidr_core::{ConnectInfo, ImageRef, JidrPaths};
 use jidr_daemon::{Daemon, DaemonConfig};
 use jidr_mcp::McpOptions;
 use rmcp::model::ContentBlock;
@@ -179,8 +179,15 @@ async fn poll_ui(
 
 /// Goes home, waits for the launcher to finish loading (its hotseat shows),
 /// and swipes up until the app drawer shows `label` (one swipe doesn't always
-/// open it). Returns the last dump.
-async fn open_drawer(mcp: &Mcp, dev: &str, (w, h): (f64, f64), label: &str) -> String {
+/// open it). If no swipe does, presses the all-apps key over `adb`. Returns
+/// the last dump.
+async fn open_drawer(
+    mcp: &Mcp,
+    adb: &jidr_adb::Adb,
+    dev: &str,
+    (w, h): (f64, f64),
+    label: &str,
+) -> String {
     mcp.ok("press_key", json!({ "device": dev, "key": "GoHome" }))
         .await;
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -205,6 +212,23 @@ async fn open_drawer(mcp: &Mcp, dev: &str, (w, h): (f64, f64), label: &str) -> S
         if find(&drawer, label).is_some() {
             break;
         }
+        dismiss_anr(mcp, dev, &drawer).await;
+    }
+    // Android 17 on CI's x86_64 KVM runners: in some runs every swipe left
+    // the home screen showing, on every attempt. The all-apps key opens the
+    // same drawer without a gesture (the system sends the launcher
+    // `ACTION_ALL_APPS`), so the task goes on rather than fail on the
+    // gesture. MCP's `press_key` has no name for that key, hence `adb`.
+    for _ in 0..2 {
+        if find(&drawer, label).is_some() {
+            break;
+        }
+        println!("  no swipe opened the drawer; pressing KEYCODE_ALL_APPS");
+        if let Err(e) = adb.shell("input keyevent KEYCODE_ALL_APPS").await {
+            println!("  KEYCODE_ALL_APPS: {e}");
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        drawer = common::text(&mcp.call("ui_dump", json!({ "device": dev })).await);
         dismiss_anr(mcp, dev, &drawer).await;
     }
     drawer
@@ -286,6 +310,12 @@ async fn five_agent_tasks() {
         "task 1 (create, boot, screenshot): {:.1} s",
         t.elapsed().as_secs_f64()
     );
+    // For the drawer fallback in `open_drawer` only; the tasks use MCP.
+    let info: ConnectInfo = human
+        .call_as("device.connect_info", json!({ "device": dev }))
+        .await
+        .unwrap();
+    let adb = jidr_adb::Adb::new(info.adb_path).device(info.adb_serial);
 
     // Task 2: open Settings from the app drawer, the way an agent would:
     // tap the icon, check that Settings came up, and try again if it didn't
@@ -297,7 +327,7 @@ async fn five_agent_tasks() {
     );
     let mut settings = None;
     for attempt in 1..=3 {
-        let drawer = open_drawer(&mcp, dev, size, "Settings").await;
+        let drawer = open_drawer(&mcp, &adb, dev, size, "Settings").await;
         let Some((x, y)) = find(&drawer, "Settings") else {
             assert!(attempt < 3, "no Settings icon:\n{}", excerpt(&drawer));
             println!(
@@ -336,7 +366,7 @@ async fn five_agent_tasks() {
         // Open the drawer as in task 2, and look for the field only once the
         // drawer shows an app: on the home screen the search widget was taken
         // for the field (Android 17 CI).
-        let xml = open_drawer(&mcp, dev, size, "Clock").await;
+        let xml = open_drawer(&mcp, &adb, dev, size, "Clock").await;
         let field = find(&xml, "Clock").and_then(|_| find_search_field(&xml));
         let mut last = String::new();
         if let Some((fx, fy)) = field {
