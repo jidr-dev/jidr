@@ -313,6 +313,7 @@ pub fn wire(ctx: &Rc<Ctx>) {
         if gps_action(&c, id, &action, &value)
             || identity::action(&c, id, &action, &value)
             || gamepad_action(&c, id, &action, &value)
+            || fingerprint_action(&c, id, &action, &value)
             || sync::action(&c, id, &action, &value)
         {
             return;
@@ -369,6 +370,38 @@ fn gamepad_action(ctx: &Rc<Ctx>, id: Uuid, action: &str, value: &str) -> bool {
         move |r| crate::app::fire(token, r),
     );
     true
+}
+
+/// A fingerprint scenario button (D52): plays it to whatever is
+/// authenticating, and says so when nothing was. True when handled.
+fn fingerprint_action(ctx: &Rc<Ctx>, id: Uuid, action: &str, value: &str) -> bool {
+    if action != "fingerprint.scenario" {
+        return false;
+    }
+    let token = crate::app::defer(move |r: jidr_core::JidrResult<Value>| {
+        let Some(c) = crate::app::ctx() else { return };
+        if let Some(text) = scenario_toast(&r) {
+            toast(&c.app.as_weak(), text);
+        }
+    });
+    ctx.bridge.call(
+        "fingerprint.scenario",
+        json!({ "device": id, "scenario": value }),
+        move |r| crate::app::fire(token, r),
+    );
+    true
+}
+
+/// The toast after a fingerprint scenario: the error, or a nudge when
+/// Android showed nothing authenticating; nothing when it reached an app.
+fn scenario_toast(r: &jidr_core::JidrResult<Value>) -> Option<String> {
+    match r {
+        Err(e) => Some(e.message.clone()),
+        Ok(v) if v["delivered"] == json!(false) => Some(tr!(
+            "Nothing was asking for a fingerprint. Open the lock screen or the app's fingerprint prompt first."
+        )),
+        Ok(_) => None,
+    }
 }
 
 /// GPS panel actions; true when handled.
@@ -454,6 +487,22 @@ mod tests {
         assert!(command(&mut vm, "battery.level", "x").is_none());
         let (_, p) = command(&mut vm, "camera.back", "1").unwrap();
         assert_eq!(p["back"], "webcam0");
+    }
+
+    #[test]
+    fn scenario_toasts_only_when_no_app_saw_it() {
+        let seen: jidr_core::JidrResult<Value> = Ok(json!({ "delivered": true }));
+        assert_eq!(scenario_toast(&seen), None);
+        // API 29–30 can't tell; no nudge then.
+        let unknown: jidr_core::JidrResult<Value> = Ok(json!({ "delivered": null }));
+        assert_eq!(scenario_toast(&unknown), None);
+        let missed: jidr_core::JidrResult<Value> = Ok(json!({ "delivered": false }));
+        assert!(scenario_toast(&missed).is_some_and(|t| t.contains("Nothing was asking")));
+        let failed = Err(jidr_core::JidrError::usage("no fingerprint is enrolled"));
+        assert_eq!(
+            scenario_toast(&failed).as_deref(),
+            Some("no fingerprint is enrolled")
+        );
     }
 
     #[test]

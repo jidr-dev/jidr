@@ -1467,6 +1467,10 @@ msgstr "Um Android ID tem 16 dígitos hexadecimais (0–9 e a–f)."
 msgid "The game controller was disconnected from this Mac."
 msgstr "O controle de jogo foi desconectado deste Mac."
 
+#: src/widgets/mod.rs
+msgid "Nothing was asking for a fingerprint. Open the lock screen or the app's fingerprint prompt first."
+msgstr "Nada estava pedindo a impressão digital. Abra primeiro a tela de bloqueio ou o pedido de impressão digital do app."
+
 #: src/widgets/sync.rs
 msgid "Copying changes…"
 msgstr "Copiando alterações…"
@@ -2633,6 +2637,30 @@ msgstr "Levantar"
 #: ui/widgets/panels.slint
 msgid "Recognised uses finger 1; enrol it once in Android's Security settings."
 msgstr "Reconhecida usa o dedo 1; cadastre-o uma vez nas configurações de Segurança do Android."
+
+#: ui/widgets/panels.slint
+msgid "Dirty"
+msgstr "Sujo"
+
+#: ui/widgets/panels.slint
+msgid "Partial"
+msgstr "Parcial"
+
+#: ui/widgets/panels.slint
+msgid "Insufficient"
+msgstr "Insuficiente"
+
+#: ui/widgets/panels.slint
+msgid "Too fast"
+msgstr "Rápido demais"
+
+#: ui/widgets/panels.slint
+msgid "Too slow"
+msgstr "Lento demais"
+
+#: ui/widgets/panels.slint
+msgid "These reach the app that is asking for a fingerprint. Android 12 or later."
+msgstr "Chegam ao app que está pedindo a impressão digital. Android 12 ou mais recente."
 
 #: ui/widgets/panels.slint
 msgid "Back camera"
