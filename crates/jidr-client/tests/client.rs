@@ -13,7 +13,7 @@ use serde_json::json;
 async fn calls_jobs_and_errors() {
     let tmp = tempfile::tempdir().unwrap();
     let d = TestDaemon::start(tmp.path()).await.unwrap();
-    let c = Client::connect(&d.paths.socket(), "test").await.unwrap();
+    let c = Client::connect(&d.paths.endpoint(), "test").await.unwrap();
     assert_eq!(c.daemon().protocol, "0.1");
     assert_eq!(c.call("device.list", json!({})).await.unwrap(), json!([]));
     c.call("device.create", json!({ "name": "P", "image": "35" }))
@@ -75,7 +75,7 @@ async fn calls_jobs_and_errors() {
 async fn events_arrive_on_the_subscription() {
     let tmp = tempfile::tempdir().unwrap();
     let d = TestDaemon::start(tmp.path()).await.unwrap();
-    let c = Client::connect(&d.paths.socket(), "test").await.unwrap();
+    let c = Client::connect(&d.paths.endpoint(), "test").await.unwrap();
     let mut rx = c.subscribe(&["device.created"]).await.unwrap();
     c.call("device.create", json!({ "name": "E", "image": "35" }))
         .await
@@ -107,19 +107,21 @@ async fn stale_daemon_is_detected_and_can_be_stopped() {
     .build()
     .unwrap();
     let serving = tokio::spawn(daemon.serve(std::future::pending()));
-    while !paths.socket().exists() {
+    while !paths.endpoint().exists() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let e = Client::connect(&paths.socket(), "test").await.unwrap_err();
+    let e = Client::connect(&paths.endpoint(), "test")
+        .await
+        .unwrap_err();
     assert_eq!(e.code, ErrorCode::DaemonStale);
     assert_eq!(e.data.unwrap()["daemon_version"], "0.0.0-old");
-    shutdown_daemon(&paths.socket()).await.unwrap();
+    shutdown_daemon(&paths.endpoint()).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), serving)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
-    assert!(!paths.socket().exists());
+    assert!(!paths.endpoint().exists());
 }
 
 #[tokio::test]

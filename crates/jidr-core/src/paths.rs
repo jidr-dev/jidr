@@ -25,6 +25,42 @@ pub enum Endpoint {
     Pipe(String),
 }
 
+/// `ERROR_PIPE_BUSY`: every instance of the pipe is taken, so a server is there.
+pub const ERROR_PIPE_BUSY: i32 = 231;
+
+impl Endpoint {
+    /// Whether a daemon may be at this endpoint: the socket file exists
+    /// (even a stale one), or the pipe answers. The cheap readiness check.
+    pub fn exists(&self) -> bool {
+        match self {
+            Self::Unix(p) => p.exists(),
+            Self::Pipe(_) => self.is_listening(),
+        }
+    }
+
+    /// Whether a daemon accepts connections here. Opens a connection and
+    /// closes it at once; a busy pipe counts as listening.
+    pub fn is_listening(&self) -> bool {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(p) => std::os::unix::net::UnixStream::connect(p).is_ok(),
+            #[cfg(windows)]
+            Self::Pipe(name) => {
+                match std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(name)
+                {
+                    Ok(_) => true,
+                    Err(e) => e.raw_os_error() == Some(ERROR_PIPE_BUSY),
+                }
+            }
+            #[allow(unreachable_patterns)]
+            _ => false,
+        }
+    }
+}
+
 impl std::fmt::Display for Endpoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -97,11 +133,6 @@ impl JidrPaths {
     /// License consent records (D8).
     pub fn consent_file(&self) -> PathBuf {
         self.data.join("consent.json")
-    }
-
-    /// The daemon's Unix socket path (`Endpoint::Unix`'s path).
-    pub fn socket(&self) -> PathBuf {
-        self.data.join("daemon.sock")
     }
 
     /// Where the daemon listens: `<data>/daemon.sock`, or on Windows the

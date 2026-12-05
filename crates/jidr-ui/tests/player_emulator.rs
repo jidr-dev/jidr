@@ -188,12 +188,12 @@ async fn taps_land_under_the_pointer_in_every_rotation() {
         .await
     });
     for _ in 0..500 {
-        if paths.socket().exists() {
+        if paths.endpoint().exists() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let client = Client::connect(&paths.socket(), "test").await.unwrap();
+    let client = Client::connect(&paths.endpoint(), "test").await.unwrap();
     client
         .call(
             "device.create",

@@ -145,7 +145,7 @@ impl TestDaemon {
             .await
         });
         for _ in 0..500 {
-            if paths.socket().exists() {
+            if paths.endpoint().exists() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
