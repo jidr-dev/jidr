@@ -66,6 +66,7 @@ jobs:
               - 'xtask/src/fingerprint_dex.rs'
               - 'helpers/jidr-fingerprint/**'
               - 'packaging/linux/**'
+              - 'apps/jidr-gui/assets/linux/**'
               - '.github/workflows/release.yml'
               - '.github/workflows/ci.yml'
 
@@ -89,10 +90,10 @@ jobs:
 
   # The check job already builds and tests `jidr` on Linux. This one runs the
   # release packaging (`cargo xtask release` on Linux: release build, x86_64
-  # helper, tarball, scan) when that code changes, so a broken tarball shows
-  # up on the pull request rather than on release day (#50).
+  # helper, tarball, .deb, AppImage, scan) when that code changes, so a broken
+  # package shows up on the pull request rather than on release day (#50, D52).
   linux-tarball:
-    name: Linux x86_64 tarball
+    name: Linux x86_64 packages
     needs: changes
     if: needs.changes.outputs.release == 'true'
     runs-on: ubuntu-22.04
@@ -111,8 +112,10 @@ jobs:
           distribution: temurin
           java-version: "17"
       - name: Build deps
-        # libudev for game controllers (gilrs, #23).
-        run: sudo apt-get update && sudo apt-get install -y libudev-dev
+        # The desktop app's (Slint) and game controllers' (gilrs, libudev).
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev libudev-dev
+      - name: Pinned appimagetool and AppImage runtime
+        run: packaging/linux/appimage-tools.sh "$RUNNER_TEMP/appimage" >> "$GITHUB_ENV"
       - run: cargo xtask release --scan --out dist
       - run: packaging/linux/smoke.sh dist
 

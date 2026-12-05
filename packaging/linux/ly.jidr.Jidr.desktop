@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Jidr
+GenericName=Android Emulator
+Comment=Run and root Android emulators
+Exec=jidr-gui
+Icon=ly.jidr.Jidr
+Terminal=false
+Categories=Development;System;Emulator;
+Keywords=android;emulator;avd;root;magisk;
+StartupWMClass=ly.jidr.Jidr
