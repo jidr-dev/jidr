@@ -753,15 +753,15 @@ Dump the device log
 
 #### `media.record`
 
-Record the screen and the device's audio to MP4 (H.264, AAC) until media.record_stop or max_seconds · long-running (job)
+Record the screen and the device's audio until media.record_stop or max_seconds: MP4 (H.264, AAC) on macOS, WebM (VP9, Vorbis, up to 180 s) elsewhere · long-running (job)
 
 | Param | Type | Required | Description |
 |---|---|---|---|
 | `device` | string | yes |  |
-| `path` | string |  | Where to save the MP4 (default `~/Movies/Jidr/<device> <time>.mp4`). |
-| `max_seconds` | integer |  | Stop on its own after this many seconds (default 3600). |
+| `path` | string |  | Where to save the recording: MP4 on macOS (default `~/Movies/Jidr/<device> <time>.mp4`), WebM elsewhere (default `~/Videos/Jidr/<device> <time>.webm`). |
+| `max_seconds` | integer |  | Stop on its own after this many seconds (default 3600; at most 180 off macOS, the emulator's limit). |
 | `fps` | integer |  | Frames per second (default 30). |
-| `audio` | boolean |  | Also record the device's audio (AAC; default true). If the emulator's audio stream fails, the recording goes on without it. |
+| `audio` | boolean |  | Also record the device's audio (AAC; default true). If the emulator's audio stream fails, the recording goes on without it. Off macOS the WebM always has the emulator's audio track. |
 
 #### `media.record_stop`
 
@@ -1778,3 +1778,4 @@ Save a snapshot of a running device · long-running (job) · locks the device
 | 0.1 (additive) | #123 (D23): `ImageRef` (each `image.list` entry, `Device.image`) gains optional `minor` (`android-36.1` → 1, `android-37.0` → 0) and `suffix` (`android-37.2-beta3` → `beta3`), both absent when the package has none, so existing JSON reads and writes the same and `api` stays the API level. `image.list` now includes API 37 and minor versions; previews and `-extN` builds stay out. The `image` selector of `device.create` and `image.install` accepts `36.1`, `37.0:google_apis`, `37.2-beta3:…`, and a bare `37` finds `android-37.0`. `image.install` also installs the latest `emulator` (and `platform-tools` when Jidr's SDK has none) into Jidr's SDK when the image's listed minimum emulator is newer than the one in use (Android 17 images need 37.2); they appear in its `installed` list. No existing field changed meaning. |
 | 0.1 (additive) | #128 (D51): slim iOS simulators. New `simulator.slim {device, force?}` and `simulator.unslim {device, force?}` (long-running) → `{udid, slim, changed, services, simulator}` (`services`: how many `launchctl` changes were made; with `changed: false` there was no reboot). A runtime older than iOS 18.5, or another platform, is `usage` with `details.reason: "slim_unsupported"`; read-back changes lost at the reboot are `sdk` with `details.lost`. `simulator.create` and `simulator.lease` gain `slim`; `simulator.clone` gains `slim` and `force` and **becomes long-running** (it answers with a job, which `jidr-client`, the CLI and MCP follow). `Simulator` gains `slim` (bool). `simulator.erase` clears it. The `simulator.changed` event gains `slim` when slimming changed it. `host.budget` counts a booted simulator at max(1024 MB slim or 4096 MB stock, its measured footprint) and fills its `measured_mb`, which used to be absent. Admission of a slim boot or lease needs 1024 MB. No other field changed meaning. |
 | 0.1 (additive) | #50 (D52): `input.gamepad.list` and `input.gamepad.connect` read the host's controllers on Linux too (evdev through `gilrs`), not only on macOS. Other hosts still answer `usage`. No params or results changed. |
+| 0.1 (additive) | #50 (D52): `media.record` works off macOS. There the emulator records WebM itself (console `screenrecord`: VP9 video, Vorbis audio, the device's resolution): the default path is `~/Videos/Jidr/<device> <time>.webm`, a given `path` must end in `.webm` (`usage` otherwise), recordings stop at 180 s, the emulator's limit, whatever `max_seconds` asks, and `audio` has no effect. The off-macOS result is `{path, format: "webm", fps, duration_s, width, height, audio: true, max_seconds}` (no `frames`). The macOS result gains `format: "mp4"`. Off macOS `media.record` used to fail with `sdk`. |

@@ -1,11 +1,13 @@
-//! Screenshots (gRPC `getScreenshot` → PNG) and screen recording: the
-//! daemon streams frames from the emulator and encodes MP4/H.264 at a
+//! Screenshots (gRPC `getScreenshot` → PNG) and screen recording. On macOS
+//! the daemon streams frames from the emulator and encodes MP4/H.264 at a
 //! constant frame rate (D13; no 180 s cap), with the device's audio as AAC
-//! (#28) from gRPC `streamAudio`.
+//! (#28) from gRPC `streamAudio`. Elsewhere the emulator records WebM
+//! itself, up to 180 s ([`webm`], D52).
 
 pub mod audio;
 #[cfg(target_os = "macos")]
 pub mod mp4;
+pub mod webm;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -38,17 +40,21 @@ pub struct ShotParams {
 #[serde(deny_unknown_fields)]
 pub struct RecordParams {
     pub device: String,
-    /// Where to save the MP4 (default `~/Movies/Jidr/<device> <time>.mp4`).
+    /// Where to save the recording: MP4 on macOS (default
+    /// `~/Movies/Jidr/<device> <time>.mp4`), WebM elsewhere (default
+    /// `~/Videos/Jidr/<device> <time>.webm`).
     #[serde(default)]
     pub path: Option<PathBuf>,
-    /// Stop on its own after this many seconds (default 3600).
+    /// Stop on its own after this many seconds (default 3600; at most 180
+    /// off macOS, the emulator's limit).
     #[serde(default)]
     pub max_seconds: Option<u64>,
     /// Frames per second (default 30).
     #[serde(default)]
     pub fps: Option<u32>,
     /// Also record the device's audio (AAC; default true). If the emulator's
-    /// audio stream fails, the recording goes on without it.
+    /// audio stream fails, the recording goes on without it. Off macOS the
+    /// WebM always has the emulator's audio track.
     #[serde(default)]
     pub audio: Option<bool>,
 }
@@ -61,7 +67,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new::<ShotParams>("media.screenshot", "Save a PNG of the screen"),
         CommandSpec::new::<RecordParams>(
             "media.record",
-            "Record the screen and the device's audio to MP4 (H.264, AAC) until media.record_stop or max_seconds",
+            "Record the screen and the device's audio until media.record_stop or max_seconds: MP4 (H.264, AAC) on macOS, WebM (VP9, Vorbis, up to 180 s) elsewhere",
         )
         .long_running(),
         CommandSpec::new::<DeviceParams>(
@@ -77,6 +83,15 @@ fn home_dir(sub: &str) -> PathBuf {
     jidr_core::paths::capture_dir(sub)
 }
 
+/// The recording's file type and folder on this host.
+pub fn record_format() -> (&'static str, &'static str) {
+    if cfg!(target_os = "macos") {
+        ("mp4", "Movies")
+    } else {
+        ("webm", "Videos")
+    }
+}
+
 /// Recording size: the device's, long side capped at 1280, even sides.
 pub fn record_size(w: u32, h: u32) -> (u32, u32) {
     let long = w.max(h).max(1);
@@ -85,7 +100,6 @@ pub fn record_size(w: u32, h: u32) -> (u32, u32) {
     (w & !1, h & !1)
 }
 
-#[cfg(target_os = "macos")]
 async fn lcd_size(t: &Target) -> JidrResult<(u32, u32)> {
     let st = t
         .grpc()
@@ -144,15 +158,18 @@ pub async fn call(
         }
         "media.record" => {
             let p: RecordParams = parse_params(params)?;
-            if !cfg!(target_os = "macos") {
-                return Err(recording_unsupported());
+            let (ext, folder) = record_format();
+            if ext == "webm"
+                && let Some(path) = &p.path
+            {
+                webm::check_path(path)?;
             }
             let t = target(ctx, &p.device).await?;
             let fps = p.fps.unwrap_or(30).clamp(1, 60);
             let max = Duration::from_secs(p.max_seconds.unwrap_or(3600).max(1));
             let path = p
                 .path
-                .unwrap_or_else(|| default_path(&home_dir("Movies"), &t.device.name, "mp4"));
+                .unwrap_or_else(|| default_path(&home_dir(folder), &t.device.name, ext));
             if path.exists() {
                 return Err(JidrError::usage(format!(
                     "{} already exists",
@@ -410,6 +427,7 @@ async fn record(
     }
     Ok(json!({
         "path": path,
+        "format": "mp4",
         "frames": frames,
         "fps": fps,
         "duration_s": frames as f64 / f64::from(fps),
@@ -419,27 +437,18 @@ async fn record(
     }))
 }
 
+/// The emulator records WebM itself (D52).
 #[cfg(not(target_os = "macos"))]
 async fn record(
-    _ctx: &CallCtx,
-    _t: &Target,
-    _path: &Path,
-    _fps: u32,
-    _max: Duration,
+    ctx: &CallCtx,
+    t: &Target,
+    path: &Path,
+    fps: u32,
+    max: Duration,
     _audio: bool,
-    _stop: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
 ) -> JidrResult<Value> {
-    Err(recording_unsupported())
-}
-
-/// Recording encodes with VideoToolbox (D13), so it's macOS-only until
-/// another H.264 encoder lands (#50).
-fn recording_unsupported() -> JidrError {
-    JidrError::sdk(format!(
-        "screen recording is not supported on this platform ({}) yet: it encodes with VideoToolbox, which is macOS-only. Screenshots work",
-        std::env::consts::OS
-    ))
-    .with_data(json!({ "unsupported": "platform", "os": std::env::consts::OS }))
+    webm::record(ctx, t, path, fps, max, stop).await
 }
 
 /// Copies an RGBA frame into a `size` canvas (top-left aligned, black pad).
@@ -471,13 +480,15 @@ mod tests {
         assert_eq!(record_size(1601, 2561), (800, 1280));
     }
 
-    /// Off macOS, recording fails with a typed error that says why (#50).
+    /// Off macOS recordings are WebM in ~/Videos (D52), MP4 in ~/Movies on macOS.
     #[test]
-    fn unsupported_recording_says_so() {
-        let e = recording_unsupported();
-        assert_eq!(e.code, jidr_core::ErrorCode::Sdk);
-        assert!(e.message.contains("not supported on this platform"), "{e}");
-        assert_eq!(e.data.unwrap()["unsupported"], "platform");
+    fn the_recording_format_follows_the_host() {
+        let (ext, folder) = record_format();
+        if cfg!(target_os = "macos") {
+            assert_eq!((ext, folder), ("mp4", "Movies"));
+        } else {
+            assert_eq!((ext, folder), ("webm", "Videos"));
+        }
     }
 
     #[test]
