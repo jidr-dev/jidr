@@ -109,7 +109,7 @@ jobs:
             New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
             $sw = [Diagnostics.Stopwatch]::StartNew()
             $p = Start-Process -PassThru -NoNewWindow -FilePath "$env:ANDROID_SDK_ROOT\emulator\emulator.exe" `
-              -ArgumentList '-avd', $Name, '-no-window', '-gpu', 'swiftshader', '-no-snapshot', '-no-audio', '-no-boot-anim', '-port', '5554', '-verbose' `
+              -ArgumentList '-avd', $Name, '-no-window', '-gpu', 'swiftshader', '-no-snapshot', '-no-audio', '-no-boot-anim', '-port', '5554', '-grpc', '8554', '-grpc-use-token', '-verbose' `
               -RedirectStandardOutput "$LogDir\stdout.txt" -RedirectStandardError "$LogDir\stderr.txt"
             $booted = $false
             while ($sw.Elapsed.TotalMinutes -lt $TimeoutMin) {
