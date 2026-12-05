@@ -9,7 +9,8 @@
 # usage: packaging/linux/smoke.sh <dist>
 set -euo pipefail
 
-dist="${1:?usage: smoke.sh <dist>}"
+# Absolute, because the AppImage is run from inside $tmp.
+dist="$(cd "${1:?usage: smoke.sh <dist>}" && pwd)"
 version="$(cat "$dist/VERSION")"
 name="jidr-${version}-x86_64-unknown-linux-gnu"
 tarball="$dist/$name.tar.gz"
