@@ -175,7 +175,8 @@ impl AospBackend {
             .wait_boot(spec, opts, ports, pid, &log_path, &rx, progress, cancel)
             .await;
         if result.is_err() {
-            kill(pid).await;
+            // The tree: on Windows nothing takes QEMU down with its launcher.
+            kill_tree(pid).await;
             self.exits
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -205,11 +206,9 @@ impl AospBackend {
                     .map(|c| c.to_string())
                     .unwrap_or_else(|| "signal".into());
                 let message = if mentions_kvm(&tail) {
-                    let advice = jidr_sdk::host::kvm_problem().unwrap_or_else(|| {
-                        "check that /dev/kvm exists and that this user can open it".into()
-                    });
+                    let (needs, advice) = hypervisor_advice(&spec.emulator);
                     format!(
-                        "emulator exited ({code}) while {stage}: it needs KVM. {advice}; see {}",
+                        "emulator exited ({code}) while {stage}: it needs {needs}. {advice}; see {}",
                         log_path.display()
                     )
                 } else {
@@ -541,7 +540,22 @@ impl Backend for AospBackend {
     }
 }
 
-/// True when the emulator's log says it stopped for lack of KVM, e.g.
+/// What the emulator lacks and how to get it, once its log says it stopped
+/// for lack of hardware virtualization.
+fn hypervisor_advice(emulator: &Path) -> (&'static str, String) {
+    if cfg!(windows) {
+        let advice = jidr_sdk::host::whpx_problem(Some(emulator))
+            .unwrap_or_else(jidr_sdk::host::whpx_advice);
+        ("the Windows Hypervisor Platform", advice)
+    } else {
+        let advice = jidr_sdk::host::kvm_problem()
+            .unwrap_or_else(|| "check that /dev/kvm exists and that this user can open it".into());
+        ("KVM", advice)
+    }
+}
+
+/// True when the emulator's log says it stopped for lack of KVM (or, on
+/// Windows, of WHPX: "requires hardware acceleration"), e.g.
 /// "/dev/kvm is not found" or "This user doesn't have permissions to use KVM".
 fn mentions_kvm(tail: &[String]) -> bool {
     tail.iter().any(|l| {
