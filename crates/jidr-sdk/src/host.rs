@@ -5,6 +5,8 @@ use std::process::Command;
 
 use jidr_core::{ErrorCode, JidrError, JidrResult, ResultExt};
 
+pub mod process;
+
 /// The system-image ABI that runs natively on this host.
 pub fn host_abi() -> &'static str {
     if cfg!(target_arch = "aarch64") {
@@ -229,79 +231,6 @@ pub fn parse_windows(text: &str) -> JidrResult<HostMemory> {
     })
 }
 
-/// Host memory a process and its direct children use now, in MB: the
-/// emulator launcher runs QEMU as a child. macOS counts the physical
-/// footprint (`top`; RSS misses guest RAM mapped through HVF), Linux `VmRSS`
-/// (KVM guest RAM is in QEMU's RSS). `None` when it can't be measured.
-pub fn process_footprint_mb(pid: u32) -> Option<u64> {
-    footprint_of(&process_tree(pid))
-}
-
-/// `pid` and its direct children (the emulator launcher and its QEMU).
-pub fn process_tree(pid: u32) -> Vec<u32> {
-    let mut pids = vec![pid];
-    if let Ok(out) = Command::new("pgrep")
-        .args(["-P", &pid.to_string()])
-        .output()
-    {
-        pids.extend(
-            String::from_utf8_lossy(&out.stdout)
-                .split_whitespace()
-                .filter_map(|p| p.parse::<u32>().ok()),
-        );
-    }
-    pids
-}
-
-#[cfg(target_os = "macos")]
-fn footprint_of(pids: &[u32]) -> Option<u64> {
-    let mut args = vec![
-        "-l".to_string(),
-        "1".into(),
-        "-stats".into(),
-        "pid,mem".into(),
-    ];
-    for p in pids {
-        args.extend(["-pid".into(), p.to_string()]);
-    }
-    let out = Command::new("top").args(&args).output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let sum: u64 = text
-        .lines()
-        .filter_map(|l| {
-            let mut cols = l.split_whitespace();
-            let pid: u32 = cols.next()?.parse().ok()?;
-            pids.contains(&pid).then(|| parse_top_mem(cols.next()?))?
-        })
-        .sum();
-    (sum > 0).then_some(sum)
-}
-
-#[cfg(target_os = "linux")]
-fn footprint_of(pids: &[u32]) -> Option<u64> {
-    let sum: u64 = pids
-        .iter()
-        .filter_map(|p| {
-            let status = std::fs::read_to_string(format!("/proc/{p}/status")).ok()?;
-            let kb: u64 = status
-                .lines()
-                .find_map(|l| l.strip_prefix("VmRSS:"))?
-                .trim()
-                .trim_end_matches("kB")
-                .trim()
-                .parse()
-                .ok()?;
-            Some(kb / 1024)
-        })
-        .sum();
-    (sum > 0).then_some(sum)
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn footprint_of(_pids: &[u32]) -> Option<u64> {
-    None
-}
-
 /// `top`'s MEM column (`4643M`, `812K+`, `2G-`) in MB.
 pub fn parse_top_mem(v: &str) -> Option<u64> {
     let v = v.trim_end_matches(['+', '-']);
@@ -374,7 +303,7 @@ Pages purgeable:                                   8.
         assert!(m.total_mb >= 1024, "{m:?}");
         assert!(m.available_mb <= m.total_mb, "{m:?}");
         assert!(
-            process_footprint_mb(std::process::id()).is_some(),
+            process::footprint_mb(std::process::id()).is_some(),
             "our own footprint"
         );
     }

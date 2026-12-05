@@ -2956,6 +2956,7 @@ dependencies = [
  "jidr-daemon",
  "jidr-mcp",
  "jidr-root",
+ "jidr-sdk",
  "jidr-widgets",
  "predicates",
  "rustyline",
