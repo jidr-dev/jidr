@@ -404,6 +404,45 @@ async fn widgets_core_commands() {
         .await;
     }
 
+    // Fingerprint scenarios (D52). Recognised is a console touch on every
+    // API. A fresh device has no enrolled finger, so the test-session
+    // scenarios are refused: on API 30 as too old, on API 31+ after reading
+    // the real `dumpsys fingerprint`. The injector itself still runs as the
+    // shell user and reaches the test session (nothing is authenticating, so
+    // Android drops the code).
+    let r = env
+        .call("fingerprint.scenario", json!({ "scenario": "recognized" }))
+        .await;
+    assert_eq!(r["finger"], 1);
+    let api: u32 = env
+        .shell("getprop ro.build.version.sdk")
+        .trim()
+        .parse()
+        .unwrap();
+    let e = env
+        .client
+        .call(
+            "fingerprint.scenario",
+            json!({ "device": env.device, "scenario": "dirty" }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, jidr_core::ErrorCode::Usage, "{}", e.message);
+    if api < jidr_widgets::fingerprint::MIN_API {
+        assert!(e.message.contains("API 31"), "{}", e.message);
+    } else {
+        assert!(e.message.contains("enrolled"), "{}", e.message);
+        let dex = jidr_widgets::fingerprint::locate_dex(&jidr_helper::host::search_dirs())
+            .expect("run `cargo xtask fingerprint-dex` first");
+        env.adb(&[
+            "push",
+            dex.to_str().unwrap(),
+            jidr_widgets::fingerprint::DEX_DEVICE_PATH,
+        ]);
+        let out = env.shell(&jidr_widgets::fingerprint::inject_command(2));
+        assert!(out.starts_with("ok sensor="), "{out}");
+    }
+
     // Host webcam (R7): stored in the device's launch args for the next start.
     let cam = env.call("camera.set", json!({ "back": "webcam0" })).await;
     assert_eq!(cam["back"], "webcam0");

@@ -1,7 +1,8 @@
 //! `CommandProvider` for sensors, phone, network, dev tools, screenshots,
-//! recording, microphone injection, snapshots, game controllers and touch
-//! input (plan Phases 8a, 8b, 10a, 10b; #70, #23; D53). Registered in the
-//! daemon by Stream A through [`provider`] (gap A1). Apache-2.0, no Slint.
+//! recording, microphone injection, snapshots, game controllers,
+//! fingerprint scenarios and touch input (plan Phases 8a, 8b, 10a, 10b;
+//! #70, #23, #22; D53). Registered in the daemon by Stream A through
+//! [`provider`] (gap A1). Apache-2.0, no Slint.
 
 use std::sync::Arc;
 
@@ -17,6 +18,7 @@ pub mod battery;
 pub mod device;
 pub mod devtools;
 pub mod extras;
+pub mod fingerprint;
 pub mod gamepad;
 pub mod gps;
 pub mod identity;
@@ -57,6 +59,7 @@ impl CommandProvider for WidgetsProvider {
         v.extend(phone::specs());
         v.extend(devtools::specs());
         v.extend(extras::specs());
+        v.extend(fingerprint::specs());
         v.extend(gamepad::specs());
         v.extend(gps::specs());
         v.extend(identity::specs());
@@ -75,6 +78,9 @@ impl CommandProvider for WidgetsProvider {
             "network" => network::call(ctx, method, params).await,
             "phone" => phone::call(ctx, method, params).await,
             "key" | "dev" | "clipboard" => devtools::call(ctx, method, params).await,
+            "fingerprint" if method == "fingerprint.scenario" => {
+                fingerprint::call(ctx, params).await
+            }
             "fingerprint" | "camera" => extras::call(ctx, method, params).await,
             "gps" => gps::call(ctx, &self.routes, method, params).await,
             "input" if method.starts_with("input.gamepad.") => {

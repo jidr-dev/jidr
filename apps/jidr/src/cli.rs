@@ -141,6 +141,12 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: ProxyCmd,
     },
+    /// The fingerprint sensor: touch it, lift the finger, or play a scenario
+    /// (dirty, partial, too fast…) to the app that is authenticating.
+    Finger {
+        #[command(subcommand)]
+        cmd: FingerCmd,
+    },
     /// Network conditions set inside the guest by the rooted on-device helper.
     Network {
         #[command(subcommand)]
@@ -1011,6 +1017,59 @@ pub enum ProxyCmd {
     Clear { device: String },
     /// The current proxy.
     Show { device: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum FingerCmd {
+    /// Rest a finger on the sensor until `finger remove`: an enrolled one
+    /// is recognised, any other isn't.
+    Touch {
+        device: String,
+        /// The finger, 1–10 (Settings enrolls 1 first).
+        #[arg(long, default_value_t = 1)]
+        finger: u8,
+    },
+    /// Lift the finger off the sensor.
+    Remove { device: String },
+    /// Play a scenario to the app that is authenticating (lock screen,
+    /// BiometricPrompt). Recognized and unrecognized touch the sensor; the
+    /// others need Android 12 (API 31) or later and an enrolled fingerprint.
+    Scenario {
+        device: String,
+        scenario: FingerScenario,
+        /// The finger for recognized (default 1) and unrecognized (default 10).
+        #[arg(long)]
+        finger: Option<u8>,
+    },
+}
+
+/// `jidr finger scenario`'s scenarios (`fingerprint.scenario`, D52).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum FingerScenario {
+    Recognized,
+    Unrecognized,
+    Dirty,
+    Partial,
+    Insufficient,
+    #[value(alias = "too_fast")]
+    TooFast,
+    #[value(alias = "too_slow")]
+    TooSlow,
+}
+
+impl FingerScenario {
+    /// The protocol's name for it.
+    pub fn wire(self) -> &'static str {
+        match self {
+            FingerScenario::Recognized => "recognized",
+            FingerScenario::Unrecognized => "unrecognized",
+            FingerScenario::Dirty => "dirty",
+            FingerScenario::Partial => "partial",
+            FingerScenario::Insufficient => "insufficient",
+            FingerScenario::TooFast => "too_fast",
+            FingerScenario::TooSlow => "too_slow",
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]

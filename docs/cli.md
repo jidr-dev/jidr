@@ -105,6 +105,7 @@ jidr device start Phone
 | `network loss <name> [percent]` | Drop `percent` % of the device's outgoing packets on Wi-Fi and mobile data (`0` removes it), or show the current loss without `percent` (`network.shaping.*`, through the on-device helper). Needs root mode `adb` or `magisk` and API 31 or later (API 30's kernel has no netem: exit 2). Kept across cold boots until you set `0`. See docs/root.md. |
 | `network dns <name> [normal\|slow\|fail] [--delay-ms MS]` | Bad DNS on Wi-Fi and mobile data: `slow` delays each DNS query (`--delay-ms`, 1–30000, default 3000, Genymotion's "bad DNS" profile; `--delay-ms` alone means `slow`), `fail` drops them so lookups time out, `normal` undoes it; without a mode, show it. Needs root mode `adb` or `magisk` and API 31 or later (API 30's kernel has no netem or prio qdisc: exit 2). Kept across cold boots the same way as the loss, and independent of it. |
 | `identity <name> [--android-id id]` | Without `--android-id`, show the device's Android ID and IMEI (`identity.get`, no root needed). `--android-id` (16 hex digits) gives that ID to every installed app (its SSAID) and to `settings get secure android_id`, restarting the Android framework (`identity.set`, a job, through the on-device helper; needs root mode `adb` or `magisk`). It's kept across cold boots. The IMEI is read only. See docs/root.md. |
+| `finger touch <name> [--finger N]`, `finger remove <name>`, `finger scenario <name> <scenario> [--finger N]` | The fingerprint sensor (widgets provider, `fingerprint.*`). `touch` rests finger N (default 1) on the sensor until `remove`. `scenario` plays one to the app that is authenticating (lock screen, BiometricPrompt): `recognized` and `unrecognized` touch and lift (finger 1 and 10 by default), `dirty`, `partial`, `insufficient`, `too-fast` and `too-slow` need API 31 or later and an enrolled fingerprint (exit 2 otherwise). It says when nothing was authenticating. See [Fingerprint](#fingerprint). |
 | `audio inject <name> <file> [--loop] [--rate Hz [--channels 1\|2]] [--no-wait]`, `audio stop <name>` | Play a WAV as the device's microphone (widgets provider, `audio.*`); `--rate` reads the file as headerless 16-bit PCM. See [Microphone](#microphone). |
 | `input tap <name> <x> <y>`, `input swipe <name> <x1> <y1> <x2> <y2> [--ms N]`, `input text <name> <text>`, `input key <name> <key>` | Input on a running device in screen pixels (`input.*`, `key.press`), as `phone tap` and the others do for phones; `input screen <name>` prints the screen size with the current rotation applied, the space these coordinates use. Keys as `back`, `home`, `recents`, `power`, `volume_up`, `enter` or a W3C name; text is printable ASCII. |
 | `input tree <name>` | The UI hierarchy as uiautomator XML (`ui.dump`): `text`, `resource-id` and `bounds` to find what to tap. |
@@ -200,6 +201,18 @@ The first copy sends the whole folder; after that Jidr watches it and sends each
 To keep a mistake from copying a huge tree, `.git`, `node_modules` and `.DS_Store` are skipped at any depth (`--no-default-ignore` syncs them, `--ignore NAME` skips more exact names), symlinks aren't followed, and a folder with more than 10000 files after skips exits 2 with the limit (`--max-files N` raises it). One sync per device folder: syncing into a folder that's already synced, or one inside it, exits 2.
 
 A sync lasts as long as its device runs. Stopping, hibernating or deleting the device (or a crash) ends it, and it doesn't resume at the next start or after the daemon restarts: run `sync start` again; its first copy sends the whole folder again. Under the hood these are the `file.sync.*` protocol commands, with `file.sync.*` events for progress and errors.
+
+## Fingerprint
+
+Enroll a fingerprint once: set a PIN (`adb -s <serial> shell locksettings set-pin 1111`), open fingerprint setup (`adb -s <serial> shell am start -a android.settings.FINGERPRINT_ENROLL`), enter the PIN, step through the intro, then repeat `jidr finger touch <name>` and `jidr finger remove <name>` until Android says the fingerprint was added. Then open the screen that asks for it, the lock screen or your app's fingerprint prompt, and play a scenario:
+
+```bash
+jidr finger scenario Phone recognized     # an enrolled finger: authentication succeeds
+jidr finger scenario Phone unrecognized   # another finger: it fails (5 in a row lock the sensor for 30 s)
+jidr finger scenario Phone dirty          # also partial, insufficient, too-fast, too-slow
+```
+
+`dirty`, `partial`, `insufficient`, `too-fast` and `too-slow` reach the app as fingerprint help (`onAuthenticationHelp`, or the text BiometricPrompt shows); the wording is Android's and changes between versions. They need Android 12 (API 31) or later and work on every root mode: Jidr runs a small program as the adb shell user that uses Android's biometric test session (D52), and installs nothing. If nothing was authenticating, Android drops the scenario and Jidr says so.
 
 ## Microphone
 
