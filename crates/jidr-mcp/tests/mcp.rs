@@ -1,11 +1,14 @@
-//! MCP tools against the fake daemon: tool list, generic commands, D5 policy.
+//! MCP tools against the fake daemon: tool list, generic commands, D5
+//! policy, and the device tools' path through the daemon (D53).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
 
+use base64::Engine;
 use common::Mcp;
 use jidr_daemon::testing::TestDaemon;
 use jidr_mcp::McpOptions;
+use rmcp::model::ContentBlock;
 use serde_json::json;
 
 async fn setup(opts: McpOptions) -> (tempfile::TempDir, TestDaemon, jidr_client::Client, Mcp) {
@@ -297,5 +300,96 @@ async fn pool_tools_lease_for_the_session() {
     assert_eq!(leases, json!([]));
     let e = mcp.err("pool_release", json!({})).await;
     assert_eq!(e["code"], "usage", "{e}");
+    d.stop().await;
+}
+
+/// adb for one ready USB phone: `exec-out screencap` prints `screen.png`
+/// from the same folder, `wm size` says 1080×2400.
+const PHONE_ADB: &str = r#"#!/bin/bash
+dir="$(dirname "$0")"
+while [ "$1" = -s ]; do shift 2; done
+case "$1" in
+  devices) printf 'List of devices attached\nR5CT1234ABC            device usb:1-1 product:shiba model:Pixel_8 device:shiba transport_id:3\n\n';;
+  track-devices) sleep 30;;
+  exec-out) cat "$dir/screen.png";;
+  shell)
+    case "$2" in
+      "wm size") echo "Physical size: 1080x2400";;
+      *) ;;
+    esac;;
+  *) ;;
+esac
+"#;
+
+/// A 1080×2400 PNG, as a phone's `screencap` gives it.
+fn phone_screen_png() -> Vec<u8> {
+    let (w, h) = (1080u32, 2400u32);
+    let mut png = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut png, w, h);
+        enc.set_color(png::ColorType::Rgba);
+        let mut wr = enc.write_header().unwrap();
+        wr.write_image_data(&vec![90u8; (w * h * 4) as usize])
+            .unwrap();
+    }
+    png
+}
+
+/// #143 regression: the `screenshot` tool returns an image block and its
+/// size, now that it goes through the daemon's inline screenshots.
+#[tokio::test]
+async fn screenshot_returns_an_image_through_the_daemon() {
+    let (_t, d, _h, mcp) = setup(McpOptions::default()).await;
+    let tools = d.studio.join("platform-tools");
+    std::fs::write(tools.join("adb"), PHONE_ADB).unwrap();
+    std::fs::write(tools.join("screen.png"), phone_screen_png()).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(tools.join("adb"), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let shot = mcp
+        .call("screenshot", json!({ "device": "R5CT1234ABC" }))
+        .await;
+    assert_ne!(shot.is_error, Some(true), "{shot:?}");
+    let png = shot
+        .content
+        .iter()
+        .find_map(|c| match c {
+            ContentBlock::Image(i) => Some(i.data.clone()),
+            _ => None,
+        })
+        .expect("an image");
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(png)
+        .unwrap();
+    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    let sc = shot.structured_content.clone().unwrap();
+    assert_eq!(
+        sc,
+        json!({ "width": 461, "height": 1024, "screen": { "width": 1080, "height": 2400 } })
+    );
+    d.stop().await;
+}
+
+/// #143 regression: every command the device tools call exists in a daemon
+/// with the widgets provider, as `jidr daemon` runs it.
+#[tokio::test]
+async fn device_tools_call_commands_the_daemon_has() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = TestDaemon::start_with_providers(tmp.path(), vec![jidr_widgets::provider()])
+        .await
+        .unwrap();
+    let c = jidr_client::Client::connect(&d.paths.socket(), "test")
+        .await
+        .unwrap();
+    let list = c.call("commands.list", json!({})).await.unwrap();
+    let ids: Vec<&str> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["id"].as_str())
+        .collect();
+    for m in jidr_mcp::device::commands() {
+        assert!(ids.contains(&m), "the daemon has no {m}");
+    }
     d.stop().await;
 }

@@ -117,7 +117,10 @@ async fn media_screenshot_and_five_minute_recording() {
         "base64 PNG"
     );
     let (w, h) = (s["width"].as_u64().unwrap(), s["height"].as_u64().unwrap());
-    assert!((638..=640).contains(&h) && (358..=360).contains(&w), "{w}×{h}");
+    assert!(
+        (638..=640).contains(&h) && (358..=360).contains(&w),
+        "{w}×{h}"
+    );
     assert_eq!(s["screen"], json!({ "width": 720, "height": 1280 }));
     assert!(s.get("path").is_none());
 

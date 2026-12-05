@@ -15,8 +15,8 @@ use std::time::Duration;
 use clap::{CommandFactory, Parser};
 use cli::{
     AudioCmd, BaseCmd, CacheCmd, CertCmd, Cli, Cmd, DaemonCmd, DeviceCmd, FingerCmd, GamepadCmd,
-    Hardware, ImageCmd, InputCmd, JobsCmd, NetworkCmd, PoolCmd, ProfileCmd, ProxyCmd, RootCmd, SdkCmd,
-    Selection, SettingsCmd, SnapshotCmd, SyncCmd,
+    Hardware, ImageCmd, InputCmd, JobsCmd, NetworkCmd, PoolCmd, ProfileCmd, ProxyCmd, RootCmd,
+    SdkCmd, Selection, SettingsCmd, SnapshotCmd, SyncCmd,
 };
 use jidr_client::{Client, SpawnOptions};
 use jidr_core::{ErrorCode, JidrError, JidrPaths, JidrResult, Job, JobState};

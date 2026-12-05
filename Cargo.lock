@@ -3094,10 +3094,13 @@ name = "jidr-mcp"
 version = "0.10.0"
 dependencies = [
  "base64 0.22.1",
+ "jidr-adb",
  "jidr-backend",
  "jidr-client",
  "jidr-core",
  "jidr-daemon",
+ "jidr-widgets",
+ "png",
  "rmcp",
  "schemars",
  "serde",

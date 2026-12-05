@@ -136,6 +136,23 @@ impl DeviceIo {
     }
 }
 
+/// Every daemon command the device tools call.
+pub fn commands() -> Vec<&'static str> {
+    let ops = [
+        Op::Screenshot,
+        Op::Screen,
+        Op::Tap,
+        Op::Swipe,
+        Op::Text,
+        Op::Key,
+        Op::Ui,
+    ];
+    [Kind::Emulator, Kind::Phone, Kind::Simulator]
+        .into_iter()
+        .flat_map(|k| ops.into_iter().map(move |o| method(k, o)))
+        .collect()
+}
+
 /// The command for `what` on this kind of device.
 fn method(kind: Kind, what: Op) -> &'static str {
     use Kind::*;
