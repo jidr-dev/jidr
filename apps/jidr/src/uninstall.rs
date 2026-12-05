@@ -174,11 +174,11 @@ pub async fn run(paths: &JidrPaths, home: &Path, purge: bool) -> JidrResult<Repo
         purged: purge,
         ..Default::default()
     };
-    let socket = paths.socket();
+    let endpoint = paths.endpoint();
 
     // 1. Stop devices gracefully through the daemon, then the daemon.
-    if socket.exists() {
-        if let Ok(client) = jidr_client::Client::connect(&socket, "cli").await
+    if endpoint.exists() {
+        if let Ok(client) = jidr_client::Client::connect(&endpoint, "cli").await
             && let Ok(list) = client.call("device.list", serde_json::json!({})).await
         {
             for d in list.as_array().into_iter().flatten() {
@@ -196,8 +196,10 @@ pub async fn run(paths: &JidrPaths, home: &Path, purge: bool) -> JidrResult<Repo
                 }
             }
         }
-        report.daemon_stopped = jidr_client::shutdown_daemon(&socket).await.is_ok();
-        let _ = std::fs::remove_file(&socket);
+        report.daemon_stopped = jidr_client::shutdown_daemon(&endpoint).await.is_ok();
+        if let jidr_core::Endpoint::Unix(path) = &endpoint {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     // 2. Anything still running a Jidr AVD (e.g. after a crashed daemon).

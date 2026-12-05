@@ -11,10 +11,10 @@ use serde_json::json;
 async fn setup(opts: McpOptions) -> (tempfile::TempDir, TestDaemon, jidr_client::Client, Mcp) {
     let tmp = tempfile::tempdir().unwrap();
     let d = TestDaemon::start(tmp.path()).await.unwrap();
-    let human = jidr_client::Client::connect(&d.paths.socket(), "test")
+    let human = jidr_client::Client::connect(&d.paths.endpoint(), "test")
         .await
         .unwrap();
-    let agent = jidr_client::Client::connect(&d.paths.socket(), "mcp")
+    let agent = jidr_client::Client::connect(&d.paths.endpoint(), "mcp")
         .await
         .unwrap();
     let mcp = Mcp::connect(agent, opts).await;
