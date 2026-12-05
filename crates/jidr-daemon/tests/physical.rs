@@ -436,7 +436,11 @@ async fn only_the_phone_shell_is_destructive() {
         .iter()
         .filter(|s| s["id"].as_str().unwrap().starts_with("physical."))
         .collect();
-    assert_eq!(physical.len(), 16);
+    assert_eq!(physical.len(), 18);
+    // D53: MCP's phone tools need the screen size and UI tree from the daemon.
+    for id in ["physical.screen", "physical.ui_dump"] {
+        assert!(physical.iter().any(|s| s["id"] == id), "{id} not listed");
+    }
     for s in physical {
         let destructive = s["destructive"] == true;
         assert_eq!(destructive, s["id"] == "physical.shell", "{s}");
