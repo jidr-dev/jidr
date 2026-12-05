@@ -1,6 +1,7 @@
 //! `jidr`: the Jidr CLI, daemon and MCP server.
 
 mod cli;
+mod doctor;
 mod output;
 mod phone;
 mod shell;
@@ -280,10 +281,25 @@ fn state_of(d: &Value) -> &str {
 }
 
 fn dirs_home() -> JidrResult<std::path::PathBuf> {
-    std::env::var_os("HOME")
+    home_from(
+        std::env::var_os("HOME"),
+        cfg!(windows)
+            .then(|| std::env::var_os("USERPROFILE"))
+            .flatten(),
+    )
+    .ok_or_else(|| JidrError::unexpected("HOME is not set"))
+}
+
+/// `HOME`, else (on Windows, which doesn't set `HOME`) `USERPROFILE`.
+fn home_from(
+    home: Option<std::ffi::OsString>,
+    profile: Option<std::ffi::OsString>,
+) -> Option<std::path::PathBuf> {
+    [home, profile]
+        .into_iter()
+        .flatten()
         .map(std::path::PathBuf::from)
-        .filter(|h| h.is_absolute())
-        .ok_or_else(|| JidrError::unexpected("HOME is not set"))
+        .find(|h| h.is_absolute())
 }
 
 fn parse_job(s: &str) -> JidrResult<Uuid> {
@@ -356,6 +372,12 @@ async fn before_connect(paths: &JidrPaths, cmd: &Cmd, out: Out) -> JidrResult<bo
         }
         jidr_client::shutdown_daemon(&socket).await?;
         out.ok(&json!({ "stopped": true }), |_| "Daemon stopped.".into());
+        return Ok(true);
+    }
+    if let Cmd::Doctor = cmd {
+        let report = doctor::run(paths);
+        let v = serde_json::to_value(&report).unwrap_or(Value::Null);
+        out.ok(&v, |_| doctor::text(&report));
         return Ok(true);
     }
     if let Cmd::Uninstall { purge, yes } = cmd {
@@ -514,6 +536,7 @@ async fn first_copy(
 async fn dispatch(c: &Client, cmd: Cmd, out: Out) -> JidrResult<()> {
     match cmd {
         Cmd::Completions { .. }
+        | Cmd::Doctor
         | Cmd::Uninstall { .. }
         | Cmd::Daemon {
             action: None | Some(DaemonCmd::Run | DaemonCmd::Stop),
@@ -1545,6 +1568,22 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression (W6): Windows doesn't set `HOME`, so `jidr uninstall`
+    /// failed with "HOME is not set" there.
+    #[test]
+    fn home_falls_back_to_the_profile_folder() {
+        let abs = std::env::temp_dir();
+        let os = |p: &std::path::Path| Some(p.as_os_str().to_owned());
+        assert_eq!(home_from(os(&abs), None), Some(abs.clone()));
+        assert_eq!(home_from(None, os(&abs)), Some(abs.clone()), "USERPROFILE");
+        assert_eq!(
+            home_from(Some("relative".into()), os(&abs)),
+            Some(abs.clone()),
+            "Git Bash's /c/Users/me isn't absolute on Windows"
+        );
+        assert_eq!(home_from(None, None), None);
+    }
 
     #[test]
     fn proxy_targets_default_to_the_mac() {

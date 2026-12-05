@@ -674,7 +674,7 @@ fn is_locked(dir: &Path) -> bool {
         return false;
     };
     match lock_pid(&bytes) {
-        Some(pid) => process_alive(pid),
+        Some(pid) => crate::host::process::alive(pid),
         // An empty or garbled lock can't name a live process.
         None => false,
     }
@@ -690,15 +690,6 @@ fn lock_pid(bytes: &[u8]) -> Option<u32> {
         .map(|b| *b as char)
         .collect();
     digits.parse().ok()
-}
-
-pub fn process_alive(pid: u32) -> bool {
-    std::process::Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
 }
 
 fn copy_tree(from: &Path, to: &Path, skip: &[&str]) -> JidrResult<()> {

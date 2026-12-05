@@ -5,19 +5,50 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use jidr_core::process::NoConsole;
 use jidr_core::{ErrorCode, JidrError, JidrPaths, JidrResult, ResultExt};
+use jidr_sdk::host::process::{self, Kill};
 use serde::Serialize;
 use serde_json::Value;
 
-/// MCP client configs Jidr may have added itself to.
-pub fn mcp_config_paths(home: &Path) -> Vec<PathBuf> {
+/// MCP client configs Jidr may have added itself to. `appdata` is
+/// `%APPDATA%` on Windows, where Claude Desktop keeps its config (D54).
+pub fn mcp_config_paths(home: &Path, appdata: Option<&Path>) -> Vec<PathBuf> {
     let mut v = vec![home.join(".claude.json"), home.join(".cursor/mcp.json")];
-    if cfg!(target_os = "macos") {
-        v.push(home.join("Library/Application Support/Claude/claude_desktop_config.json"));
-    } else {
-        v.push(home.join(".config/Claude/claude_desktop_config.json"));
-    }
+    v.push(claude_desktop_config(
+        jidr_sdk::host::host_os(),
+        home,
+        appdata,
+    ));
     v
+}
+
+/// Claude Desktop's config on `os` (`host::host_os()`). On Windows it's in
+/// `%APPDATA%\Claude`, which defaults to `AppData\Roaming` in the home folder.
+pub fn claude_desktop_config(os: &str, home: &Path, appdata: Option<&Path>) -> PathBuf {
+    let file = "claude_desktop_config.json";
+    match os {
+        "macosx" => home.join("Library/Application Support/Claude").join(file),
+        "windows" => appdata
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| home.join("AppData").join("Roaming"))
+            .join("Claude")
+            .join(file),
+        _ => home.join(".config/Claude").join(file),
+    }
+}
+
+/// Whether an MCP `command` runs the `jidr` binary: `jidr`, or `jidr.exe` on
+/// Windows (any case there). Both separators count, so a Windows path
+/// reads the same on every OS.
+pub fn runs_jidr(command: &str) -> bool {
+    let name = command.rsplit(['/', '\\']).next().unwrap_or(command);
+    let stem = name
+        .len()
+        .checked_sub(4)
+        .filter(|&i| name.is_char_boundary(i) && name[i..].eq_ignore_ascii_case(".exe"))
+        .map_or(name, |i| &name[..i]);
+    stem == "jidr" || (cfg!(windows) && stem.eq_ignore_ascii_case("jidr"))
 }
 
 /// An entry is Jidr's if it's named `jidr` or runs `jidr mcp`.
@@ -28,13 +59,7 @@ pub fn is_jidr_server(name: &str, server: &Value) -> bool {
     let runs_jidr = server
         .get("command")
         .and_then(Value::as_str)
-        .and_then(|c| {
-            Path::new(c)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n == "jidr")
-        })
-        .unwrap_or(false);
+        .is_some_and(runs_jidr);
     let mcp_arg = server
         .get("args")
         .and_then(Value::as_array)
@@ -81,11 +106,12 @@ pub struct McpCleanup {
     pub backup: PathBuf,
 }
 
-/// Cleans every known MCP config under `home`, backing each changed file
-/// up to `<file>.jidr-backup` first. Unparseable files are left alone.
-pub fn clean_mcp_configs(home: &Path) -> Vec<McpCleanup> {
+/// Cleans every known MCP config under `home` (and `appdata`, see
+/// [`mcp_config_paths`]), backing each changed file up to
+/// `<file>.jidr-backup` first. Unparseable files are left alone.
+pub fn clean_mcp_configs(home: &Path, appdata: Option<&Path>) -> Vec<McpCleanup> {
     let mut out = Vec::new();
-    for file in mcp_config_paths(home) {
+    for file in mcp_config_paths(home, appdata) {
         let Ok(text) = std::fs::read_to_string(&file) else {
             continue;
         };
@@ -162,11 +188,24 @@ async fn alive(pid: u32) -> bool {
     jidr_backend::aosp::process_alive(pid).await
 }
 
-async fn kill(pid: u32, signal: &str) {
-    let _ = tokio::process::Command::new("kill")
-        .args([signal, &pid.to_string()])
-        .status()
-        .await;
+async fn kill(pid: u32, how: Kill) {
+    let _ = tokio::task::spawn_blocking(move || process::terminate(pid, how)).await;
+}
+
+/// Stops the adb server. On Windows it inherits the daemon's handles and
+/// would keep `daemon.log` open, so the logs couldn't be deleted.
+async fn stop_adb_server(paths: &JidrPaths) {
+    let Ok(sdk) = jidr_sdk::SdkSet::discover(paths).tools().cloned() else {
+        return;
+    };
+    let run = tokio::process::Command::new(sdk.adb())
+        .no_console()
+        .arg("kill-server")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    let _ = tokio::time::timeout(Duration::from_secs(10), run).await;
 }
 
 pub async fn run(paths: &JidrPaths, home: &Path, purge: bool) -> JidrResult<Report> {
@@ -208,23 +247,37 @@ pub async fn run(paths: &JidrPaths, home: &Path, purge: bool) -> JidrResult<Repo
         if !alive(info.pid).await {
             continue;
         }
-        kill(info.pid, "-TERM").await;
+        // Its QEMU child too: Windows has no SIGTERM, so `Soft` ends only
+        // the launcher there.
+        let pid = info.pid;
+        let tree = tokio::task::spawn_blocking(move || process::tree(pid))
+            .await
+            .unwrap_or_else(|_| vec![pid]);
+        kill(pid, Kill::Soft).await;
         for _ in 0..50 {
-            if !alive(info.pid).await {
+            if !alive(pid).await {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        if alive(info.pid).await {
-            kill(info.pid, "-KILL").await;
+        for p in tree.into_iter().rev() {
+            if alive(p).await {
+                kill(p, Kill::Hard).await;
+            }
         }
-        report.killed_emulators.push(info.pid);
+        report.killed_emulators.push(pid);
     }
 
     // 3. MCP entries (D31).
-    report.mcp = clean_mcp_configs(home);
+    let appdata = cfg!(windows)
+        .then(|| std::env::var_os("APPDATA").map(PathBuf::from))
+        .flatten();
+    report.mcp = clean_mcp_configs(home, appdata.as_deref());
 
     // 4. Files.
+    if cfg!(windows) {
+        stop_adb_server(paths).await;
+    }
     remove(&paths.cache, home, &mut report.removed)?;
     remove(&paths.logs, home, &mut report.removed)?;
     if purge {
@@ -276,7 +329,7 @@ mod tests {
             r#"{"mcpServers":{"jidr":{"command":"jidr","args":["mcp"]},"keep":{"command":"x"}}}"#;
         std::fs::write(&cfg, original).unwrap();
         std::fs::write(home.path().join(".claude.json"), "not json").unwrap();
-        let done = clean_mcp_configs(home.path());
+        let done = clean_mcp_configs(home.path(), None);
         assert_eq!(done.len(), 1);
         assert_eq!(std::fs::read_to_string(&done[0].backup).unwrap(), original);
         let now: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
@@ -286,7 +339,10 @@ mod tests {
             std::fs::read_to_string(home.path().join(".claude.json")).unwrap(),
             "not json"
         );
-        assert!(clean_mcp_configs(home.path()).is_empty(), "idempotent");
+        assert!(
+            clean_mcp_configs(home.path(), None).is_empty(),
+            "idempotent"
+        );
     }
 
     #[test]
@@ -308,5 +364,64 @@ mod tests {
             home
         ));
         assert!(safe_to_remove(Path::new("/tmp/jidr-e2e.x/data"), home));
+    }
+
+    #[test]
+    fn claude_desktop_config_per_os() {
+        let home = Path::new("/home/me");
+        assert_eq!(
+            claude_desktop_config("macosx", home, None),
+            Path::new("/home/me/Library/Application Support/Claude/claude_desktop_config.json")
+        );
+        assert_eq!(
+            claude_desktop_config("linux", home, None),
+            Path::new("/home/me/.config/Claude/claude_desktop_config.json")
+        );
+        assert_eq!(
+            claude_desktop_config("windows", home, Some(Path::new("/roaming"))),
+            Path::new("/roaming/Claude/claude_desktop_config.json"),
+            "%APPDATA%\\Claude"
+        );
+        assert_eq!(
+            claude_desktop_config("windows", home, None),
+            Path::new("/home/me/AppData/Roaming/Claude/claude_desktop_config.json")
+        );
+    }
+
+    #[test]
+    fn recognises_jidr_exe() {
+        let server = |command: &str| json!({ "command": command, "args": ["mcp"] });
+        for c in [
+            "jidr",
+            "/opt/homebrew/bin/jidr",
+            r"C:\Users\me\AppData\Local\Programs\Jidr\jidr.exe",
+            "jidr.exe",
+        ] {
+            assert!(is_jidr_server("phone", &server(c)), "{c}");
+        }
+        for c in ["jidr-gui", r"C:\tools\notjidr.exe", "jidr.exe.bak", "exe"] {
+            assert!(!is_jidr_server("phone", &server(c)), "{c}");
+        }
+        assert_eq!(runs_jidr(r"C:\Jidr\JIDR.EXE"), cfg!(windows));
+    }
+
+    #[test]
+    fn never_removes_windows_home_or_android_dirs() {
+        let home = Path::new(r"C:\Users\me");
+        if cfg!(windows) {
+            for bad in [
+                r"C:\",
+                r"C:\Users\me",
+                r"C:\Users\me\.android\avd",
+                r"C:\Users\me\Android\Sdk",
+            ] {
+                assert!(!safe_to_remove(Path::new(bad), home), "{bad}");
+            }
+            assert!(safe_to_remove(
+                Path::new(r"C:\Users\me\AppData\Local\Jidr\cache"),
+                home
+            ));
+        }
+        assert!(!safe_to_remove(Path::new(r"relative\Jidr"), home));
     }
 }

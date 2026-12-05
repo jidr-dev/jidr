@@ -2,8 +2,12 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::sync::OnceLock;
 
+use jidr_core::process::NoConsole;
 use jidr_core::{ErrorCode, JidrError, JidrResult, ResultExt};
+
+pub mod process;
 
 /// The system-image ABI that runs natively on this host.
 pub fn host_abi() -> &'static str {
@@ -34,18 +38,36 @@ pub fn host_arch() -> &'static str {
     }
 }
 
-/// True if hardware virtualization is usable (HVF on macOS, KVM on Linux).
-pub fn hypervisor_available() -> bool {
+/// True if hardware virtualization is usable: HVF on macOS, KVM on Linux,
+/// and on Windows what `emulator -accel-check` says (the emulator at
+/// `emulator`; without one it can't be told, so `false`).
+pub fn hypervisor_available(emulator: Option<&Path>) -> bool {
     if cfg!(target_os = "macos") {
         Command::new("sysctl")
+            .no_console()
             .args(["-n", "kern.hv_support"])
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "1")
             .unwrap_or(false)
     } else if cfg!(target_os = "linux") {
         open_kvm().is_ok()
+    } else if cfg!(windows) {
+        emulator
+            .and_then(accel_check)
+            .is_some_and(|c| c.accelerator.is_some())
     } else {
         false
+    }
+}
+
+/// Why the emulator can't use hardware virtualization here and how to fix
+/// it: [`kvm_problem`] on Linux, [`whpx_problem`] on Windows, `None` when it
+/// works and on macOS.
+pub fn hypervisor_problem(emulator: Option<&Path>) -> Option<String> {
+    if cfg!(windows) {
+        whpx_problem(emulator)
+    } else {
+        kvm_problem()
     }
 }
 
@@ -72,6 +94,138 @@ pub fn kvm_advice(kind: std::io::ErrorKind) -> String {
         std::io::ErrorKind::PermissionDenied => "this user can't open /dev/kvm: add it to the kvm group (`sudo usermod -aG kvm $USER`), then log out and back in".into(),
         other => format!("/dev/kvm can't be opened ({other}): check that KVM works with `emulator -accel-check`"),
     }
+}
+
+/// What `emulator -accel-check` said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccelCheck {
+    /// The accelerator the emulator can use (`WHPX`, `AEHD`, `KVM`, `HVF`),
+    /// `None` when there's none.
+    pub accelerator: Option<String>,
+    /// The emulator's own words, on one line.
+    pub message: String,
+}
+
+/// Parses `emulator -accel-check`, which prints the status between
+/// `accel:` and `accel` lines, as in Google's emulator docs:
+///
+/// ```text
+/// accel:
+/// 0
+/// WHPX(10.0.22631) is installed and usable.
+/// accel
+/// ```
+pub fn parse_accel_check(output: &str) -> AccelCheck {
+    let lines: Vec<&str> = output
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !matches!(*l, "accel:" | "accel") && l.parse::<i64>().is_err())
+        .collect();
+    let accelerator = lines
+        .iter()
+        .find(|l| l.contains("is installed and usable"))
+        .and_then(|l| l.split(|c: char| c == '(' || c.is_whitespace()).next())
+        .filter(|name| !name.is_empty())
+        .map(str::to_string);
+    AccelCheck {
+        accelerator,
+        message: lines.join(" "),
+    }
+}
+
+/// Runs `emulator -accel-check` once per process (it takes about a second)
+/// and keeps the answer; `None` when the emulator can't be run. Never call
+/// it per device or per listing.
+pub fn accel_check(emulator: &Path) -> Option<AccelCheck> {
+    static CHECKED: OnceLock<AccelCheck> = OnceLock::new();
+    if let Some(c) = CHECKED.get() {
+        return Some(c.clone());
+    }
+    let out = Command::new(emulator)
+        .no_console()
+        .arg("-accel-check")
+        .output()
+        .ok()?;
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Some(CHECKED.get_or_init(|| parse_accel_check(&text)).clone())
+}
+
+/// How to turn on the Windows Hypervisor Platform (Jidr never changes
+/// Windows settings itself, D54).
+pub fn whpx_advice() -> String {
+    "turn on \"Windows Hypervisor Platform\" in Windows Features (run `optionalfeatures`), turn on virtualization (Intel VT-x or AMD-V/SVM) in the BIOS/UEFI settings, then restart Windows".into()
+}
+
+/// What to tell the user about `check` on Windows; `None` when the emulator
+/// can use WHPX.
+pub fn whpx_advice_for(check: &AccelCheck) -> Option<String> {
+    match check.accelerator.as_deref() {
+        Some("AEHD") => Some(format!(
+            "the emulator uses AEHD, which Google stops supporting after 2026-12-31: {}",
+            whpx_advice()
+        )),
+        Some(_) => None,
+        None => Some(format!(
+            "the emulator can't use the Windows Hypervisor Platform ({}): {}",
+            check.message,
+            whpx_advice()
+        )),
+    }
+}
+
+/// On Windows, why the emulator at `emulator` can't use WHPX and how to fix
+/// it; `None` when it can, and always `None` on other hosts.
+pub fn whpx_problem(emulator: Option<&Path>) -> Option<String> {
+    if !cfg!(windows) {
+        return None;
+    }
+    match emulator.and_then(accel_check) {
+        Some(check) => whpx_advice_for(&check),
+        None => Some(format!(
+            "Jidr checks the Windows Hypervisor Platform with the emulator, which isn't installed or didn't run (`jidr sdk install`). Meanwhile: {}",
+            whpx_advice()
+        )),
+    }
+}
+
+/// A Windows tip, not a check: Defender's exclusions can't be read without
+/// administrator rights (D54). `dirs` are Jidr's folders.
+pub fn defender_tip(dirs: &[&Path]) -> String {
+    let dirs: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
+    format!(
+        "if devices start or install slowly, Microsoft Defender may be scanning every file the emulator writes: add an exclusion for {} in Windows Security > Virus & threat protection > Manage settings > Exclusions",
+        dirs.join(" and ")
+    )
+}
+
+/// The Windows build number (`22631`); `None` on other hosts or when
+/// Windows won't say.
+pub fn windows_build() -> Option<u32> {
+    #[cfg(windows)]
+    {
+        sysinfo::System::kernel_version().ok()?.trim().parse().ok()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Windows 11 starts at build 22000.
+const WINDOWS_11_BUILD: u32 = 22000;
+
+/// A note when `build` is older than Windows 11, which is what Jidr is
+/// tested on (D54).
+pub fn windows_version_note(build: u32) -> Option<String> {
+    (build < WINDOWS_11_BUILD).then(|| {
+        format!(
+            "this is Windows 10 (build {build}): Jidr is tested on Windows 11; on Windows 10 22H2 it should work but isn't tested"
+        )
+    })
 }
 
 /// Bytes available to this user on the volume holding `path` (or its nearest
@@ -150,6 +304,7 @@ pub fn memory() -> JidrResult<HostMemory> {
 #[cfg(any(target_os = "macos", windows))]
 fn command_out(program: &str, args: &[&str]) -> JidrResult<String> {
     let out = Command::new(program)
+        .no_console()
         .args(args)
         .output()
         .ctx(ErrorCode::Unexpected, format!("running {program}"))?;
@@ -229,79 +384,6 @@ pub fn parse_windows(text: &str) -> JidrResult<HostMemory> {
     })
 }
 
-/// Host memory a process and its direct children use now, in MB: the
-/// emulator launcher runs QEMU as a child. macOS counts the physical
-/// footprint (`top`; RSS misses guest RAM mapped through HVF), Linux `VmRSS`
-/// (KVM guest RAM is in QEMU's RSS). `None` when it can't be measured.
-pub fn process_footprint_mb(pid: u32) -> Option<u64> {
-    footprint_of(&process_tree(pid))
-}
-
-/// `pid` and its direct children (the emulator launcher and its QEMU).
-pub fn process_tree(pid: u32) -> Vec<u32> {
-    let mut pids = vec![pid];
-    if let Ok(out) = Command::new("pgrep")
-        .args(["-P", &pid.to_string()])
-        .output()
-    {
-        pids.extend(
-            String::from_utf8_lossy(&out.stdout)
-                .split_whitespace()
-                .filter_map(|p| p.parse::<u32>().ok()),
-        );
-    }
-    pids
-}
-
-#[cfg(target_os = "macos")]
-fn footprint_of(pids: &[u32]) -> Option<u64> {
-    let mut args = vec![
-        "-l".to_string(),
-        "1".into(),
-        "-stats".into(),
-        "pid,mem".into(),
-    ];
-    for p in pids {
-        args.extend(["-pid".into(), p.to_string()]);
-    }
-    let out = Command::new("top").args(&args).output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let sum: u64 = text
-        .lines()
-        .filter_map(|l| {
-            let mut cols = l.split_whitespace();
-            let pid: u32 = cols.next()?.parse().ok()?;
-            pids.contains(&pid).then(|| parse_top_mem(cols.next()?))?
-        })
-        .sum();
-    (sum > 0).then_some(sum)
-}
-
-#[cfg(target_os = "linux")]
-fn footprint_of(pids: &[u32]) -> Option<u64> {
-    let sum: u64 = pids
-        .iter()
-        .filter_map(|p| {
-            let status = std::fs::read_to_string(format!("/proc/{p}/status")).ok()?;
-            let kb: u64 = status
-                .lines()
-                .find_map(|l| l.strip_prefix("VmRSS:"))?
-                .trim()
-                .trim_end_matches("kB")
-                .trim()
-                .parse()
-                .ok()?;
-            Some(kb / 1024)
-        })
-        .sum();
-    (sum > 0).then_some(sum)
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn footprint_of(_pids: &[u32]) -> Option<u64> {
-    None
-}
-
 /// `top`'s MEM column (`4643M`, `812K+`, `2G-`) in MB.
 pub fn parse_top_mem(v: &str) -> Option<u64> {
     let v = v.trim_end_matches(['+', '-']);
@@ -374,7 +456,7 @@ Pages purgeable:                                   8.
         assert!(m.total_mb >= 1024, "{m:?}");
         assert!(m.available_mb <= m.total_mb, "{m:?}");
         assert!(
-            process_footprint_mb(std::process::id()).is_some(),
+            process::footprint_mb(std::process::id()).is_some(),
             "our own footprint"
         );
     }
@@ -395,6 +477,60 @@ Pages purgeable:                                   8.
         assert!(kvm_advice(ErrorKind::Other).contains("-accel-check"));
         if !cfg!(target_os = "linux") {
             assert_eq!(kvm_problem(), None);
+        }
+    }
+
+    #[test]
+    fn accel_check_lines() {
+        let whpx =
+            parse_accel_check("accel:\n0\nWHPX(10.0.22631) is installed and usable.\naccel\n");
+        assert_eq!(whpx.accelerator.as_deref(), Some("WHPX"));
+        assert_eq!(whpx.message, "WHPX(10.0.22631) is installed and usable.");
+        assert_eq!(whpx_advice_for(&whpx), None);
+
+        let aehd = parse_accel_check(
+            "accel:\r\n0\r\nAEHD (version 2.2) is installed and usable.\r\naccel\r\n",
+        );
+        assert_eq!(aehd.accelerator.as_deref(), Some("AEHD"));
+        assert!(whpx_advice_for(&aehd).unwrap().contains("2026-12-31"));
+
+        let kvm =
+            parse_accel_check("accel:\n0\nKVM (version 12) is installed and usable.\naccel\n");
+        assert_eq!(kvm.accelerator.as_deref(), Some("KVM"));
+
+        // Illustrative: the emulator's failure wording varies; the parser
+        // only needs it not to say "is installed and usable".
+        let off = parse_accel_check(
+            "accel:\n7\nWindows Hypervisor Platform (WHPX) is not installed or not enabled.\naccel\n",
+        );
+        assert_eq!(off.accelerator, None);
+        let advice = whpx_advice_for(&off).unwrap();
+        assert!(
+            advice.contains("is not installed or not enabled"),
+            "{advice}"
+        );
+        assert!(advice.contains("Windows Hypervisor Platform"), "{advice}");
+
+        assert_eq!(parse_accel_check("").accelerator, None);
+    }
+
+    #[test]
+    fn whpx_advice_names_the_fix() {
+        let a = whpx_advice();
+        assert!(a.contains("\"Windows Hypervisor Platform\""), "{a}");
+        assert!(a.contains("BIOS/UEFI"), "{a}");
+        assert!(a.contains("restart"), "{a}");
+        let tip = defender_tip(&[Path::new("C:/Jidr/data"), Path::new("C:/Jidr/cache")]);
+        assert!(tip.contains("Exclusions"), "{tip}");
+        assert!(tip.contains("C:/Jidr/data and C:/Jidr/cache"), "{tip}");
+        assert!(windows_version_note(19045).unwrap().contains("Windows 10"));
+        assert_eq!(windows_version_note(22631), None);
+        if !cfg!(windows) {
+            assert_eq!(windows_build(), None);
+        }
+        if !cfg!(windows) {
+            assert_eq!(whpx_problem(None), None);
+            assert_eq!(hypervisor_problem(None), kvm_problem());
         }
     }
 

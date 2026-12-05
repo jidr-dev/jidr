@@ -10,6 +10,7 @@
 use std::path::Path;
 use std::process::Command;
 
+use jidr_core::process::NoConsole;
 use jidr_core::{ErrorCode, JidrError, JidrResult, ResultExt};
 use serde::Serialize;
 
@@ -48,6 +49,7 @@ pub fn cow_copy(from: &Path, to: &Path) -> JidrResult<CopyMethod> {
 /// `cp -c -R` (APFS `clonefile`) or `cp -a --reflink=always` (`FICLONE`).
 fn reflink_tree(from: &Path, to: &Path) -> bool {
     let mut cmd = Command::new("cp");
+    cmd.no_console();
     if cfg!(target_os = "macos") {
         cmd.args(["-c", "-R"]);
     } else if cfg!(target_os = "linux") {

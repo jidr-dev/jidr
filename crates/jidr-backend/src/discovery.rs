@@ -82,6 +82,8 @@ pub fn discovery_dirs() -> Vec<PathBuf> {
         if let Some(h) = dirs::home_dir() {
             dirs.push(h.join("Library/Caches/TemporaryItems/avd/running"));
         }
+    } else if cfg!(windows) {
+        dirs.extend(windows_dirs(&std::env::temp_dir()));
     } else {
         if let Some(r) = std::env::var_os("XDG_RUNTIME_DIR") {
             dirs.push(PathBuf::from(r).join("avd/running"));
@@ -92,6 +94,13 @@ pub fn discovery_dirs() -> Vec<PathBuf> {
         dirs.push(std::env::temp_dir().join("avd/running"));
     }
     dirs
+}
+
+/// Where the emulator writes discovery files on Windows: `%TEMP%\avd\running`.
+/// Pending the W0 spike (D54, spike 2), which confirms the folder, also
+/// with a non-default `TEMP`.
+fn windows_dirs(temp: &Path) -> Vec<PathBuf> {
+    vec![temp.join("avd").join("running")]
 }
 
 /// All readable discovery files.
@@ -185,5 +194,15 @@ mod tests {
         );
         let partial = parse(Path::new("/r/pid_6.ini"), "port.serial=5558\n").unwrap();
         assert_eq!(partial.ports(), None, "no gRPC port, no instance");
+    }
+
+    #[test]
+    fn windows_looks_in_temp() {
+        let temp = Path::new("C:/Users/me/AppData/Local/Temp");
+        assert_eq!(
+            windows_dirs(temp),
+            vec![PathBuf::from("C:/Users/me/AppData/Local/Temp/avd/running")],
+            "not /tmp/android-$USER or XDG_RUNTIME_DIR"
+        );
     }
 }

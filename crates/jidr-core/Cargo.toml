@@ -25,3 +25,5 @@ uuid.workspace = true
 chrono.workspace = true
 dirs.workspace = true
 async-trait.workspace = true
+# `NoConsole` for tokio commands.
+tokio.workspace = true

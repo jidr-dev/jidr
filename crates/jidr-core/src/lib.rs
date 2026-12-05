@@ -6,6 +6,7 @@ pub mod error;
 pub mod model;
 pub mod paths;
 pub mod physical;
+pub mod process;
 pub mod provider;
 pub mod rpc;
 pub mod simulator;

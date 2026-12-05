@@ -205,6 +205,10 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: SettingsCmd,
     },
+    /// Check that this computer can run devices: the emulator, hardware
+    /// virtualization (HVF, KVM or the Windows Hypervisor Platform) and how
+    /// to fix it. Runs without the daemon.
+    Doctor,
     /// Remove Jidr's daemon, MCP entries, caches and logs; `--purge` also
     /// deletes every Jidr device and its private SDK. Never touches Android
     /// Studio's SDK or devices.
