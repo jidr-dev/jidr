@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use jidr_core::process::NoConsole;
 use jidr_core::{ErrorCode, JidrError, JidrResult};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -94,6 +95,7 @@ impl Adb {
 
     fn command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(&self.bin);
+        cmd.no_console();
         if let Some(s) = &self.serial {
             cmd.arg("-s").arg(s);
         }

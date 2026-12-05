@@ -9,6 +9,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::Utc;
 use jidr_adb::Adb;
+use jidr_core::process::NoConsole;
 use jidr_core::{Cancel, ErrorCode, JidrError, JidrResult, ResultExt};
 use jidr_proto::control::{VmRunState, vm_run_state::RunState};
 use jidr_sdk::host::process::{self, Kill};
@@ -142,6 +143,7 @@ impl AospBackend {
         let args = Self::args(spec, opts, ports);
         tracing::info!(avd = %spec.avd, ?ports, "starting emulator: {}", args.join(" "));
         let mut child = Command::new(&spec.emulator)
+            .no_console()
             .args(&args)
             .env("ANDROID_AVD_HOME", &spec.avd_home)
             .env("ANDROID_SDK_ROOT", &spec.sdk_root)

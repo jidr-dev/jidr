@@ -30,6 +30,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use jidr_core::process::NoConsole;
 use jidr_core::provider::{
     CallCtx, CommandProvider, CommandSpec, DaemonContext, NoParams, parse_params,
 };
@@ -2262,6 +2263,7 @@ async fn app_bundle(path: &Path) -> JidrResult<(PathBuf, Option<tempfile::TempDi
         .tempdir()
         .map_err(|e| JidrError::unexpected(format!("temp dir: {e}")))?;
     let status = tokio::process::Command::new("/usr/bin/ditto")
+        .no_console()
         .arg("-x")
         .arg("-k")
         .arg(path)
@@ -2318,6 +2320,7 @@ async fn runtime_download(ctx: &CallCtx, p: DownloadParams) -> JidrResult<Value>
         ));
     }
     let mut cmd = tokio::process::Command::new("/usr/bin/xcrun");
+    cmd.no_console();
     cmd.args(["xcodebuild", "-downloadPlatform", platform]);
     if let Some(v) = &p.version {
         cmd.args(["-buildVersion", v]);

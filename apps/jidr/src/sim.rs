@@ -2,6 +2,7 @@
 //! `simulator.*` commands.
 
 use jidr_client::Client;
+use jidr_core::process::NoConsole;
 use jidr_core::{JidrError, JidrResult};
 use serde_json::{Value, json};
 
@@ -666,6 +667,7 @@ async fn uuid_lease(c: &Client, x: &str) -> Option<String> {
 /// Shows the simulator in Xcode's Simulator app.
 pub async fn open_in_simulator(udid: &str) -> JidrResult<()> {
     let status = tokio::process::Command::new("/usr/bin/open")
+        .no_console()
         .args(["-a", "Simulator", "--args", "-CurrentDeviceUDID", udid])
         .status()
         .await
