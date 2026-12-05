@@ -3,6 +3,7 @@
 // Every control calls a protocol command through Rust (`widget-action`).
 
 import { Theme } from "../theme.slint";
+import { Platform } from "../platform.slint";
 import { Icons } from "../icons.slint";
 import { T, Role, Tone, Icon, Button, ButtonKind, Pill, Toggle, Segmented, TextField, Hint, Scroll, Checkbox } from "../components/base.slint";
 import { WidgetsVm } from "../types.slint";
@@ -286,7 +287,7 @@ export component NetworkPanel inherits VerticalLayout {
         Hint {
             height: root.vm.proxy != "" ? 44px : 30px;
             text: root.vm.proxy != "" ? @tr("HTTP(S) traffic goes through {}. For HTTPS, trust the proxy's CA under More › Developer tools › CA certificates.", root.vm.proxy)
-                : @tr("Off. 10.0.2.2 is this Mac; Burp and mitmproxy listen on 8080.");
+                : Platform.mac ? @tr("Off. 10.0.2.2 is this Mac; Burp and mitmproxy listen on 8080.") : @tr("Off. 10.0.2.2 is this computer; Burp and mitmproxy listen on 8080.");
         }
     }
 }
@@ -562,14 +563,14 @@ export component MorePanel inherits Rectangle {
                     alignment: Theme.rtl ? LayoutAlignment.end : LayoutAlignment.start;
                     Button { small: true; has-icon: true; icon: Icons.folder-open; text: @tr("Sync a folder…"); clicked => { root.action("sync.choose", ""); } }
                 }
-                Hint { height: 44px; text: @tr("Copies a folder on this Mac to the device and keeps it up to date, deletions included. Skips .git and node_modules."); }
+                Hint { height: 44px; text: Platform.mac ? @tr("Copies a folder on this Mac to the device and keeps it up to date, deletions included. Skips .git and node_modules.") : @tr("Copies a folder on this computer to the device and keeps it up to date, deletions included. Skips .git and node_modules."); }
             }
             // Game controller (#23).
             VerticalLayout {
                 spacing: 8px;
                 Cap { text: @tr("Game controller"); }
                 ToggleRow {
-                    text: @tr("Use this Mac's controller");
+                    text: Platform.mac ? @tr("Use this Mac's controller") : @tr("Use this computer's controller");
                     hint: @tr("Android sees an Xbox 360 controller.");
                     checked: root.vm.gamepad;
                     toggled(v) => { root.action("input.gamepad", v ? "true" : "false"); }

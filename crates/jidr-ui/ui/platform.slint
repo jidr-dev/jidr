@@ -1,0 +1,19 @@
+// What differs by OS in the window (#50, D52). Rust sets `mac` on every
+// window (`i18n::theme`); snapshots keep the macOS look.
+
+export global Platform {
+    /// macOS: room for the native traffic lights and ⌘ in shortcut labels.
+    /// Elsewhere the window manager draws the title bar and labels say Ctrl.
+    /// Slint maps ⌘ to `control` on macOS, so only the labels differ.
+    in-out property <bool> mac: true;
+
+    /// "⌘K" on macOS, "Ctrl+K" elsewhere.
+    pure public function cmd(key: string) -> string {
+        return mac ? "⌘" + key : "Ctrl+" + key;
+    }
+
+    /// "⇧⌘S" on macOS, "Ctrl+Shift+S" elsewhere.
+    pure public function shift-cmd(key: string) -> string {
+        return mac ? "⇧⌘" + key : "Ctrl+Shift+" + key;
+    }
+}

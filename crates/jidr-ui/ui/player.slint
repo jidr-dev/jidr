@@ -2,6 +2,7 @@
 // Android screen is the hero; toolbar and docked widget panel beside it.
 // The screen, logcat and code never mirror in RTL; the chrome does.
 
+import { Platform } from "platform.slint";
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { T, Role, Tone, Tones, Icon, IconButton, Button, ButtonKind, Pill, Kbd, Segmented, TextField, Scroll } from "components/base.slint";
@@ -179,7 +180,7 @@ component Logcat inherits Rectangle {
             Button {
                 small: true;
                 text: root.following ? @tr("Following") : @tr("Follow");
-                kbd: "⌘F";
+                kbd: Platform.cmd("F");
                 clicked => { root.toggle-follow(); }
             }
             Button { small: true; icon-only: true; has-icon: true; kind: ButtonKind.tertiary; icon: Icons.trash-2; clicked => { root.clear(); } }
@@ -564,7 +565,7 @@ export component DeviceView inherits Rectangle {
                     color: Theme.logcat-error;
                     ltr: true;
                 }
-                Kbd { y: 8px; text: "⌘L"; }
+                Kbd { y: 8px; text: Platform.cmd("L"); }
             }
             TouchArea {
                 mouse-cursor: MouseCursor.pointer;

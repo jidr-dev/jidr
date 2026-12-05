@@ -1,6 +1,7 @@
 // Launcher 1A content: device detail (populated) and the first-run empty
 // state (the Workbench main design).
 
+import { Platform } from "platform.slint";
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { T, Role, Tone, Tones, Icon, Button, ButtonKind, Panel, Pill, Tag, KV, Kbd, Scroll } from "components/base.slint";
@@ -310,7 +311,7 @@ export component DeviceDetail inherits Rectangle {
             small: true;
             kind: ButtonKind.tertiary;
             text: @tr("Manage snapshots");
-            kbd: "⇧⌘S";
+            kbd: Platform.shift-cmd("S");
             clicked => { root.manage-snapshots(); }
         }
         property <length> sw: (cw - 24px) / 3;
@@ -326,7 +327,7 @@ export component DeviceDetail inherits Rectangle {
             y: 382px;
             width: cw;
             height: 40px;
-            text: @tr("No snapshots yet. Save one from the device window with ⌘S.");
+            text: @tr("No snapshots yet. Save one from the device window with {}.", Platform.cmd("S"));
             color: Theme.text-secondary;
         }
 
@@ -407,7 +408,7 @@ export component FirstRunEmpty inherits Rectangle {
                 height: 172px;
                 drop-shadow-blur: 0px;
                 for row[i] in [
-                    { n: "1", t: @tr("Find an Android SDK on this Mac, or install one"), r: root.sdk-label, pill: true },
+                    { n: "1", t: Platform.mac ? @tr("Find an Android SDK on this Mac, or install one") : @tr("Find an Android SDK on this computer, or install one"), r: root.sdk-label, pill: true },
                     { n: "2", t: @tr("Read and accept Google's SDK license"), r: "", pill: false },
                     { n: "3", t: @tr("Download the emulator and Android 15 (API 35)"), r: root.download-size, pill: false },
                 ]: Rectangle {
@@ -452,7 +453,7 @@ export component FirstRunEmpty inherits Rectangle {
                             visible: i == 0;
                             kind: ButtonKind.primary;
                             text: @tr("Set up Android SDK");
-                            kbd: "⌘↵";
+                            kbd: Platform.cmd("↵");
                             clicked => { root.setup-sdk(); }
                         }
                         b1 := Button {

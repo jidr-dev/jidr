@@ -34,7 +34,7 @@ pub fn items(devices: &[DeviceVm], sdk_ready: bool) -> Vec<PaletteItem> {
             PaletteKind::Action,
             &tr!("Set up Android SDK"),
             &tr!("Find or install the emulator and an image"),
-            "⌘↵",
+            "↵",
             "setup".into(),
         ));
     }
@@ -42,7 +42,7 @@ pub fn items(devices: &[DeviceVm], sdk_ready: bool) -> Vec<PaletteItem> {
         PaletteKind::Action,
         &tr!("New device"),
         &tr!("Create a device from a profile"),
-        "⌘N",
+        "N",
         "new".into(),
     ));
     for d in devices {
@@ -106,7 +106,7 @@ pub fn items(devices: &[DeviceVm], sdk_ready: bool) -> Vec<PaletteItem> {
         PaletteKind::Setting,
         &tr!("Settings"),
         &tr!("SDK, storage, agents, about"),
-        "⌘,",
+        ",",
         "settings".into(),
     ));
     v.push(item(
