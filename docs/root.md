@@ -418,6 +418,15 @@ SHA-256 matches the build it ships, and replaces any other.
 Development builds look for the helper in `target/jidr-helper/<arch>/`;
 build it with `cargo xtask helper` (no Android NDK needed).
 
+## Fingerprint scenarios don't need root
+
+`jidr finger scenario` (D52) also pushes a small program to
+`/data/local/tmp` (`jidr-fingerprint.dex`), but runs it as the adb shell
+user, not as root, so it works on `none`, `adb` and `magisk` devices alike,
+Play Store images included. It uses Android's biometric test session, which
+the shell user may call, and changes nothing on the device: no Magisk
+module, no replaced fingerprint HAL. See [cli.md](cli.md#fingerprint).
+
 ## Play Store images (beta)
 
 `google_apis_playstore` images refuse `adb root`, so the shell grant cannot be

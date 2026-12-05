@@ -1453,6 +1453,10 @@ msgstr ""
 msgid "The game controller was disconnected from this Mac."
 msgstr ""
 
+#: src/widgets/mod.rs
+msgid "Nothing was asking for a fingerprint. Open the lock screen or the app's fingerprint prompt first."
+msgstr ""
+
 #: src/widgets/sync.rs
 msgid "Copying changes…"
 msgstr ""
@@ -2610,6 +2614,30 @@ msgstr ""
 
 #: ui/widgets/panels.slint
 msgid "Recognised uses finger 1; enrol it once in Android's Security settings."
+msgstr ""
+
+#: ui/widgets/panels.slint
+msgid "Dirty"
+msgstr ""
+
+#: ui/widgets/panels.slint
+msgid "Partial"
+msgstr ""
+
+#: ui/widgets/panels.slint
+msgid "Insufficient"
+msgstr ""
+
+#: ui/widgets/panels.slint
+msgid "Too fast"
+msgstr ""
+
+#: ui/widgets/panels.slint
+msgid "Too slow"
+msgstr ""
+
+#: ui/widgets/panels.slint
+msgid "These reach the app that is asking for a fingerprint. Android 12 or later."
 msgstr ""
 
 #: ui/widgets/panels.slint

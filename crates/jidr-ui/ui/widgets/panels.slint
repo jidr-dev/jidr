@@ -511,6 +511,21 @@ export component MorePanel inherits Rectangle {
                     Button { small: true; kind: ButtonKind.tertiary; text: @tr("Lift"); clicked => { root.action("fingerprint.remove", ""); } }
                 }
                 Hint { height: 30px; text: @tr("Recognised uses finger 1; enrol it once in Android's Security settings."); }
+                // Scenarios beyond a touch (D52): sent to whatever is authenticating.
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: Theme.rtl ? LayoutAlignment.end : LayoutAlignment.start;
+                    Button { small: true; kind: ButtonKind.tertiary; text: @tr("Dirty"); clicked => { root.action("fingerprint.scenario", "dirty"); } }
+                    Button { small: true; kind: ButtonKind.tertiary; text: @tr("Partial"); clicked => { root.action("fingerprint.scenario", "partial"); } }
+                    Button { small: true; kind: ButtonKind.tertiary; text: @tr("Insufficient"); clicked => { root.action("fingerprint.scenario", "insufficient"); } }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: Theme.rtl ? LayoutAlignment.end : LayoutAlignment.start;
+                    Button { small: true; kind: ButtonKind.tertiary; text: @tr("Too fast"); clicked => { root.action("fingerprint.scenario", "too_fast"); } }
+                    Button { small: true; kind: ButtonKind.tertiary; text: @tr("Too slow"); clicked => { root.action("fingerprint.scenario", "too_slow"); } }
+                }
+                Hint { height: 30px; text: @tr("These reach the app that is asking for a fingerprint. Android 12 or later."); }
             }
             // Camera (R7).
             VerticalLayout {

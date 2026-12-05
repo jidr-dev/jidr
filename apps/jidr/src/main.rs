@@ -14,9 +14,9 @@ use std::time::Duration;
 
 use clap::{CommandFactory, Parser};
 use cli::{
-    AudioCmd, BaseCmd, CacheCmd, CertCmd, Cli, Cmd, DaemonCmd, DeviceCmd, GamepadCmd, Hardware,
-    ImageCmd, JobsCmd, NetworkCmd, PoolCmd, ProfileCmd, ProxyCmd, RootCmd, SdkCmd, Selection,
-    SettingsCmd, SnapshotCmd, SyncCmd,
+    AudioCmd, BaseCmd, CacheCmd, CertCmd, Cli, Cmd, DaemonCmd, DeviceCmd, FingerCmd, GamepadCmd,
+    Hardware, ImageCmd, JobsCmd, NetworkCmd, PoolCmd, ProfileCmd, ProxyCmd, RootCmd, SdkCmd,
+    Selection, SettingsCmd, SnapshotCmd, SyncCmd,
 };
 use jidr_client::{Client, SpawnOptions};
 use jidr_core::{ErrorCode, JidrError, JidrPaths, JidrResult, Job, JobState};
@@ -288,6 +288,28 @@ fn dirs_home() -> JidrResult<std::path::PathBuf> {
 
 fn parse_job(s: &str) -> JidrResult<Uuid> {
     Uuid::parse_str(s).map_err(|_| JidrError::usage(format!("{s:?} is not an id")))
+}
+
+/// What `jidr finger` says it did. `delivered: false` means Android
+/// showed no authentication running, so no app saw the scenario.
+fn finger_message(method: &str, v: &Value) -> String {
+    match method {
+        "fingerprint.remove" => "Finger lifted.".to_string(),
+        "fingerprint.touch" => format!("Finger {} is on the sensor.", v["finger"]),
+        _ => {
+            let scenario = v["scenario"]
+                .as_str()
+                .unwrap_or("scenario")
+                .replace('_', " ");
+            let mut msg = format!("Played {scenario}.");
+            if v["delivered"] == json!(false) {
+                msg.push_str(
+                    " Nothing was authenticating, so no app saw it: open the lock screen or the app's fingerprint prompt first.",
+                );
+            }
+            msg
+        }
+    }
 }
 
 /// `jidr proxy set`'s `[host:]port`; the host defaults to the Mac as the
@@ -880,6 +902,28 @@ async fn dispatch(c: &Client, cmd: Cmd, out: Out) -> JidrResult<()> {
                 Some(p) => format!("HTTP proxy: {p}"),
                 None => "No HTTP proxy.".to_string(),
             });
+        }
+        Cmd::Finger { cmd } => {
+            let (method, params) = match cmd {
+                FingerCmd::Touch { device, finger } => (
+                    "fingerprint.touch",
+                    json!({ "device": device, "finger": finger }),
+                ),
+                FingerCmd::Remove { device } => ("fingerprint.remove", json!({ "device": device })),
+                FingerCmd::Scenario {
+                    device,
+                    scenario,
+                    finger,
+                } => {
+                    let mut p = json!({ "device": device, "scenario": scenario.wire() });
+                    if let Some(f) = finger {
+                        p["finger"] = json!(f);
+                    }
+                    ("fingerprint.scenario", p)
+                }
+            };
+            let v = c.call(method, params).await?;
+            out.ok(&v, |v| finger_message(method, v));
         }
         Cmd::Network {
             cmd: NetworkCmd::Loss { device, percent },
@@ -1545,6 +1589,28 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finger_says_when_nothing_was_listening() {
+        let sent = json!({ "scenario": "too_fast", "delivered": true });
+        assert_eq!(
+            finger_message("fingerprint.scenario", &sent),
+            "Played too fast."
+        );
+        let unknown = json!({ "scenario": "dirty", "delivered": null });
+        assert_eq!(
+            finger_message("fingerprint.scenario", &unknown),
+            "Played dirty."
+        );
+        let missed = json!({ "scenario": "partial", "delivered": false });
+        assert!(
+            finger_message("fingerprint.scenario", &missed).contains("Nothing was authenticating")
+        );
+        assert_eq!(
+            finger_message("fingerprint.touch", &json!({ "finger": 2 })),
+            "Finger 2 is on the sensor."
+        );
+    }
 
     #[test]
     fn proxy_targets_default_to_the_mac() {

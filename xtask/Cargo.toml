@@ -1,6 +1,6 @@
 [package]
 name = "xtask"
-description = "Jidr build automation: ci, license-check, skills-check, i18n, helper, e2e-mac, release."
+description = "Jidr build automation: ci, license-check, skills-check, i18n, helper, fingerprint-dex, e2e-mac, release."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,8 +14,11 @@ anyhow.workspace = true
 # skills-check compiles apps/jidr/src/cli.rs to parse the skills' commands.
 clap.workspace = true
 clap_complete.workspace = true
+hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# fingerprint-dex checks the pinned R8 jar.
+sha2.workspace = true
 
 [lints]
 workspace = true
