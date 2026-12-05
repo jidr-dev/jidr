@@ -1,0 +1,330 @@
+# Throwaway spike for the Windows port (#50, D54, plan W0). Never merged.
+#
+# Answers spikes 1-6 of docs/research/windows-plan.md on a hosted
+# windows-2025 runner. Each answer lands in the job summary; ADR-0005 and the
+# D54 pull request record them.
+#
+# workflow_dispatch only works from a branch once the file is on the default
+# branch, which this one never will be, so pushing the spike branch runs it too.
+name: spike (Windows emulator)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [spike/windows-emulator]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: spike-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: pwsh
+
+env:
+  IMAGE: system-images;android-35;google_apis;x86_64
+  SERIAL: emulator-5554
+
+jobs:
+  emulator:
+    # Spikes 1-5. Three independent runs answer "is it stable over 3 runs".
+    # Run 2 boots with a non-default TEMP (spike 2); run 1 also boots once
+    # from an awkward path (spike 5).
+    name: emulator (run ${{ matrix.run }})
+    runs-on: windows-2025
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2, 3]
+    steps:
+      - name: Host
+        run: |
+          "## Run ${{ matrix.run }}: host" >> $env:GITHUB_STEP_SUMMARY
+          $os = Get-CimInstance Win32_OperatingSystem
+          $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+          $lines = @(
+            "- OS: $($os.Caption) $($os.Version), RAM $([math]::Round($os.TotalVisibleMemorySize / 1MB, 1)) GB",
+            "- CPU: $($cpu.Name), $($cpu.NumberOfLogicalProcessors) logical, VirtualizationFirmwareEnabled=$($cpu.VirtualizationFirmwareEnabled), SLAT=$($cpu.SecondLevelAddressTranslationExtensions)"
+          )
+          foreach ($f in 'HypervisorPlatform', 'Microsoft-Hyper-V', 'VirtualMachinePlatform') {
+            $state = (Get-WindowsOptionalFeature -Online -FeatureName $f -ErrorAction SilentlyContinue).State
+            $lines += "- Windows feature ${f}: $state"
+          }
+          $lines += "- TEMP=$env:TEMP, LOCALAPPDATA=$env:LOCALAPPDATA, USERPROFILE=$env:USERPROFILE"
+          $lines | Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: ""
+
+      - name: Install platform-tools, emulator and the API 35 x86_64 image (CI test context only)
+        # CI runners are a test context: licenses are accepted here for the
+        # ephemeral runner only. The product never accepts them for a user (D8).
+        run: |
+          ("y`n" * 30) | sdkmanager --licenses | Out-Null
+          foreach ($attempt in 1..3) {
+            sdkmanager "platform-tools" "emulator" "$env:IMAGE"
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($attempt -eq 3) { exit 1 }
+            Write-Host "::warning::sdkmanager failed (attempt $attempt of 3), retrying"
+            Start-Sleep -Seconds (20 * $attempt)
+          }
+          $sdk = $env:ANDROID_SDK_ROOT
+          "$sdk\platform-tools" >> $env:GITHUB_PATH
+          "$sdk\emulator" >> $env:GITHUB_PATH
+          & "$sdk\emulator\emulator.exe" -version | Select-Object -First 1 |
+            ForEach-Object { "- emulator: $_" } | Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY
+
+      - name: Write the spike helpers
+        # Shared by the boot steps below.
+        run: |
+          @'
+          # Native tools write progress to stderr; don't let that stop a step.
+          $ErrorActionPreference = 'Continue'
+
+          function Add-Summary([string[]] $Lines) { $Lines | Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY }
+
+          function Get-EmulatorTree {
+            Get-CimInstance Win32_Process |
+              Where-Object { $_.Name -match '^(emulator|qemu-system|crashpad|netsimd)' } |
+              Select-Object ProcessId, ParentProcessId, Name,
+                @{ n = 'WorkingSetMB'; e = { [math]::Round($_.WorkingSetSize / 1MB) } },
+                @{ n = 'PrivateMB'; e = { [math]::Round($_.PrivatePageCount / 1MB) } }
+          }
+
+          function New-SpikeAvd([string] $AvdHome, [string] $Name) {
+            New-Item -ItemType Directory -Force -Path $AvdHome | Out-Null
+            $env:ANDROID_AVD_HOME = $AvdHome
+            "no" | avdmanager create avd -n $Name -k $env:IMAGE -d pixel_6 --force
+            if ($LASTEXITCODE -ne 0) { throw "avdmanager failed for $AvdHome" }
+          }
+
+          # Starts the emulator, waits for sys.boot_completed, returns the
+          # emulator.exe process and the seconds it took (or -1).
+          function Start-SpikeEmulator([string] $Name, [string] $LogDir, [int] $TimeoutMin = 25) {
+            New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $p = Start-Process -PassThru -NoNewWindow -FilePath "$env:ANDROID_SDK_ROOT\emulator\emulator.exe" `
+              -ArgumentList '-avd', $Name, '-no-window', '-gpu', 'swiftshader', '-no-snapshot', '-no-audio', '-no-boot-anim', '-port', '5554' `
+              -RedirectStandardOutput "$LogDir\stdout.txt" -RedirectStandardError "$LogDir\stderr.txt"
+            $booted = $false
+            while ($sw.Elapsed.TotalMinutes -lt $TimeoutMin) {
+              if ($p.HasExited) { break }
+              $v = (adb -s $env:SERIAL shell getprop sys.boot_completed 2>$null) -join ''
+              if ($v.Trim() -eq '1') { $booted = $true; break }
+              Start-Sleep -Seconds 5
+            }
+            $secs = if ($booted) { [math]::Round($sw.Elapsed.TotalSeconds) } else { -1 }
+            [pscustomobject]@{ Process = $p; Seconds = $secs; Exited = $p.HasExited }
+          }
+
+          # Waits until no emulator or qemu process is left; returns the seconds or -1.
+          function Wait-EmulatorGone([int] $TimeoutSec = 90) {
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            while ($sw.Elapsed.TotalSeconds -lt $TimeoutSec) {
+              if (-not (Get-Process -Name 'emulator', 'qemu-system-*' -ErrorAction SilentlyContinue)) {
+                return [math]::Round($sw.Elapsed.TotalSeconds)
+              }
+              Start-Sleep -Seconds 1
+            }
+            -1
+          }
+
+          function Stop-EverythingEmulator {
+            Get-Process -Name 'emulator', 'qemu-system-*', 'crashpad_handler', 'netsimd' -ErrorAction SilentlyContinue |
+              Stop-Process -Force -ErrorAction SilentlyContinue
+          }
+          '@ | Set-Content -Encoding utf8 "$env:RUNNER_TEMP\spike.ps1"
+
+      - name: "Spike 1: emulator -accel-check"
+        continue-on-error: true
+        run: |
+          . "$env:RUNNER_TEMP\spike.ps1"
+          $out = (emulator -accel-check 2>&1) -join "`n"
+          Write-Host $out
+          Add-Summary "", "## Run ${{ matrix.run }}: -accel-check (exit $LASTEXITCODE)", '```text', $out, '```'
+
+      - name: "Spikes 1-4: boot, discovery file, adb push modes, stop"
+        id: boot
+        continue-on-error: true
+        run: |
+          . "$env:RUNNER_TEMP\spike.ps1"
+          if ('${{ matrix.run }}' -eq '2') {
+            # Spike 2: a non-default TEMP, to see whether the discovery file follows it.
+            $env:TEMP = "$env:RUNNER_TEMP\jidr-tmp"; $env:TMP = $env:TEMP
+            New-Item -ItemType Directory -Force -Path $env:TEMP | Out-Null
+          }
+          New-SpikeAvd -AvdHome "$env:RUNNER_TEMP\avd" -Name 'spike'
+          $boot = Start-SpikeEmulator -Name 'spike' -LogDir "$env:RUNNER_TEMP\logs\boot"
+          Add-Summary "", "## Run ${{ matrix.run }}: boot", "- TEMP for this boot: $env:TEMP",
+            "- boot_completed after: $($boot.Seconds) s (-1 = not booted), emulator exited early: $($boot.Exited)"
+          if ($boot.Seconds -lt 0) {
+            Add-Summary '```text'
+            Get-Content "$env:RUNNER_TEMP\logs\boot\stdout.txt", "$env:RUNNER_TEMP\logs\boot\stderr.txt" -Tail 40 -ErrorAction SilentlyContinue |
+              ForEach-Object { Add-Summary $_ }
+            Add-Summary '```'
+            Stop-EverythingEmulator
+            exit 1
+          }
+
+          Add-Summary "- getprop: sdk=$(adb -s $env:SERIAL shell getprop ro.build.version.sdk) abi=$(adb -s $env:SERIAL shell getprop ro.product.cpu.abi) kernel=$(adb -s $env:SERIAL shell uname -r)"
+
+          Add-Summary "", "### Process tree while running (WHPX guest RAM vs working set, W4)", '```text'
+          Get-EmulatorTree | Format-Table -AutoSize | Out-String -Width 200 | ForEach-Object { Add-Summary $_ }
+          Add-Summary '```'
+
+          # Spike 2: where pid_<pid>.ini lands. Token lines are redacted.
+          Add-Summary "", "### Spike 2: discovery files"
+          $roots = @($env:TEMP, "$env:LOCALAPPDATA\Temp", "$env:USERPROFILE\.android", $env:LOCALAPPDATA, $env:RUNNER_TEMP) |
+            Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
+          $found = foreach ($r in $roots) {
+            Get-ChildItem -Path $r -Recurse -Filter 'pid_*.ini' -ErrorAction SilentlyContinue
+          }
+          if (-not $found) { Add-Summary "- no pid_*.ini under: $($roots -join ', ')" }
+          foreach ($f in ($found | Sort-Object FullName -Unique)) {
+            Add-Summary "- $($f.FullName)", '```ini'
+            Get-Content $f.FullName | Where-Object { $_ -notmatch 'token' } | ForEach-Object { Add-Summary $_ }
+            Add-Summary '```'
+          }
+
+          # Spike 3: modes of files pushed from Windows.
+          Add-Summary "", "### Spike 3: adb push modes"
+          $f = "$env:RUNNER_TEMP\jidr-spike.txt"
+          Set-Content -Path $f -Value 'jidr spike'
+          adb -s $env:SERIAL push $f /data/local/tmp/jidr-spike.txt | Out-Null
+          adb -s $env:SERIAL push $f /sdcard/Download/jidr-spike.txt | Out-Null
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\pushdir\sub" | Out-Null
+          Set-Content -Path "$env:RUNNER_TEMP\pushdir\sub\a.sh" -Value 'echo hi'
+          adb -s $env:SERIAL push "$env:RUNNER_TEMP\pushdir" /data/local/tmp/jidr-pushdir | Out-Null
+          $stat = adb -s $env:SERIAL shell "stat -c '%a %U:%G %n' /data/local/tmp/jidr-spike.txt /sdcard/Download/jidr-spike.txt /data/local/tmp/jidr-pushdir /data/local/tmp/jidr-pushdir/sub /data/local/tmp/jidr-pushdir/sub/a.sh"
+          Add-Summary '```text'; Add-Summary $stat; Add-Summary '```'
+
+          # Spike 4: the console auth token, then stop with `adb emu kill`.
+          Add-Summary "", "### Spike 4: console token and stopping"
+          $tokens = foreach ($r in @($env:USERPROFILE, $HOME, "$env:USERPROFILE\.android", $env:ANDROID_EMULATOR_HOME) | Where-Object { $_ } | Select-Object -Unique) {
+            Get-ChildItem -Path $r -Force -Filter '.emulator_console_auth_token' -ErrorAction SilentlyContinue
+          }
+          foreach ($t in ($tokens | Sort-Object FullName -Unique)) { Add-Summary "- token file: $($t.FullName) ($($t.Length) bytes)" }
+          if (-not $tokens) { Add-Summary "- no .emulator_console_auth_token found" }
+
+          adb -s $env:SERIAL emu kill | Out-Null
+          $gone = Wait-EmulatorGone -TimeoutSec 90
+          Add-Summary "- after ``adb emu kill``: every emulator and qemu process gone after $gone s (-1 = still running after 90 s)"
+          if ($gone -lt 0) {
+            Add-Summary '```text'
+            Get-EmulatorTree | Format-Table -AutoSize | Out-String -Width 200 | ForEach-Object { Add-Summary $_ }
+            Add-Summary '```'
+          }
+          $left = Get-ChildItem -Path $roots -Recurse -Filter 'pid_*.ini' -ErrorAction SilentlyContinue
+          Add-Summary "- pid_*.ini files left after the stop: $(@($left).Count)"
+          Stop-EverythingEmulator
+
+      - name: "Spike 5: awkward AVD path, and killing emulator.exe alone"
+        if: matrix.run == 1
+        continue-on-error: true
+        run: |
+          . "$env:RUNNER_TEMP\spike.ps1"
+          # A space and a non-ASCII letter, as in C:\Users\Zoë Ali.
+          $awkward = Join-Path $env:RUNNER_TEMP ("Zo" + [char]0x00EB + " Ali\avd")
+          Add-Summary "", "## Spike 5: ANDROID_AVD_HOME=$awkward"
+          try {
+            New-SpikeAvd -AvdHome $awkward -Name 'awkward'
+          } catch {
+            Add-Summary "- avdmanager failed: $_"
+            exit 1
+          }
+          $boot = Start-SpikeEmulator -Name 'awkward' -LogDir "$env:RUNNER_TEMP\logs\awkward"
+          Add-Summary "- boot_completed after: $($boot.Seconds) s (-1 = not booted), emulator exited early: $($boot.Exited)"
+          if ($boot.Seconds -lt 0) {
+            Add-Summary '```text'
+            Get-Content "$env:RUNNER_TEMP\logs\awkward\stdout.txt", "$env:RUNNER_TEMP\logs\awkward\stderr.txt" -Tail 40 -ErrorAction SilentlyContinue |
+              ForEach-Object { Add-Summary $_ }
+            Add-Summary '```'
+            Stop-EverythingEmulator
+            exit 1
+          }
+          # Spike 4, second half: TerminateProcess on emulator.exe alone. Does the qemu child outlive it?
+          Add-Summary "", "### Spike 4b: Stop-Process on emulator.exe only", '```text'
+          Get-EmulatorTree | Format-Table -AutoSize | Out-String -Width 200 | ForEach-Object { Add-Summary $_ }
+          Add-Summary '```'
+          Stop-Process -Id $boot.Process.Id -Force
+          Start-Sleep -Seconds 10
+          $orphans = Get-Process -Name 'qemu-system-*' -ErrorAction SilentlyContinue
+          Add-Summary "- qemu processes still running 10 s after killing emulator.exe ($($boot.Process.Id)): $(@($orphans).Count)"
+          Stop-EverythingEmulator
+
+      - name: Clean up
+        if: always()
+        run: |
+          Get-Process -Name 'emulator', 'qemu-system-*', 'crashpad_handler', 'netsimd' -ErrorAction SilentlyContinue |
+            Stop-Process -Force -ErrorAction SilentlyContinue
+          adb kill-server 2>$null; exit 0
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: emulator-logs-run-${{ matrix.run }}
+          path: ${{ runner.temp }}/logs
+          if-no-files-found: ignore
+
+  build:
+    # Spike 6: the C dependencies with MSVC, and whether aws-lc-sys needs NASM or CMake.
+    name: cargo build (MSVC)
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust (from rust-toolchain.toml)
+        run: rustup show active-toolchain; if ($LASTEXITCODE -ne 0) { rustup toolchain install }
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Tools on the runner
+        run: |
+          "## Spike 6: tools on the runner" >> $env:GITHUB_STEP_SUMMARY
+          foreach ($t in 'nasm', 'cmake', 'clang', 'perl', 'go', 'ninja') {
+            $c = Get-Command $t -ErrorAction SilentlyContinue
+            "- ${t}: $(if ($c) { $c.Source } else { 'not on PATH' })" >> $env:GITHUB_STEP_SUMMARY
+          }
+          "- rustc: $(rustc --version)" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Build the C dependencies alone
+        continue-on-error: true
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          cargo build -vv -p aws-lc-sys -p libz-sys -p lz4-sys -p liblzma-sys *> c-deps.log
+          $code = $LASTEXITCODE
+          "", "## Spike 6: C dependencies (exit $code, $([math]::Round($sw.Elapsed.TotalSeconds)) s)", '```text' >> $env:GITHUB_STEP_SUMMARY
+          Select-String -Path c-deps.log -Pattern 'nasm|cmake|prebuilt|AWS_LC_SYS|error' -CaseSensitive:$false |
+            Select-Object -First 60 | ForEach-Object { $_.Line.Substring(0, [math]::Min(220, $_.Line.Length)) } >> $env:GITHUB_STEP_SUMMARY
+          '```' >> $env:GITHUB_STEP_SUMMARY
+          exit $code
+
+      - name: cargo build -p jidr-root -p jidr-daemon
+        # Expected to stop at the Unix socket and other Unix-only code: the list
+        # of errors is the point (it maps W2-W5). --keep-going shows every crate.
+        continue-on-error: true
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          cargo build --keep-going -p jidr-root -p jidr-daemon *> build.log
+          $code = $LASTEXITCODE
+          "", "## Spike 6: cargo build -p jidr-root -p jidr-daemon (exit $code, $([math]::Round($sw.Elapsed.TotalSeconds)) s)", '```text' >> $env:GITHUB_STEP_SUMMARY
+          Select-String -Path build.log -Pattern '^(error|warning: build failed)|^\s+--> ' |
+            Select-Object -First 120 | ForEach-Object { $_.Line } >> $env:GITHUB_STEP_SUMMARY
+          '```' >> $env:GITHUB_STEP_SUMMARY
+          exit $code
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-logs
+          path: |
+            c-deps.log
+            build.log
+          if-no-files-found: ignore
