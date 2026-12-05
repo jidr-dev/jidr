@@ -28,6 +28,9 @@ zip.workspace = true
 fs4 = "1.1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "system-proxy"] }
 
+[target.'cfg(windows)'.dependencies]
+sysinfo.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 jidr-backend.workspace = true
