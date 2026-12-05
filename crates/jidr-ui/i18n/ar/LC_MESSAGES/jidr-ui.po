@@ -1509,6 +1509,10 @@ msgstr "يتكوّن Android ID من 16 رقمًا ستّ عشريًا: من 0 �
 msgid "The game controller was disconnected from this Mac."
 msgstr "فُصلت وحدة تحكم الألعاب عن جهاز ماك هذا."
 
+#: src/widgets/mod.rs
+msgid "Nothing was asking for a fingerprint. Open the lock screen or the app's fingerprint prompt first."
+msgstr "لم يكن شيء يطلب البصمة. افتح شاشة القفل أو نافذة البصمة في التطبيق أولًا."
+
 #: src/widgets/sync.rs
 msgid "Copying changes…"
 msgstr "جارٍ نسخ التغييرات…"
@@ -2706,6 +2710,30 @@ msgstr "رفع الإصبع"
 #: ui/widgets/panels.slint
 msgid "Recognised uses finger 1; enrol it once in Android's Security settings."
 msgstr "«مُعترف بها» تستخدم الإصبع 1؛ سجّله مرة واحدة في إعدادات الأمان في أندرويد."
+
+#: ui/widgets/panels.slint
+msgid "Dirty"
+msgstr "متّسخ"
+
+#: ui/widgets/panels.slint
+msgid "Partial"
+msgstr "جزئية"
+
+#: ui/widgets/panels.slint
+msgid "Insufficient"
+msgstr "غير كافية"
+
+#: ui/widgets/panels.slint
+msgid "Too fast"
+msgstr "سريع جدًا"
+
+#: ui/widgets/panels.slint
+msgid "Too slow"
+msgstr "بطيء جدًا"
+
+#: ui/widgets/panels.slint
+msgid "These reach the app that is asking for a fingerprint. Android 12 or later."
+msgstr "تصل هذه إلى التطبيق الذي يطلب البصمة. أندرويد 12 أو أحدث."
 
 #: ui/widgets/panels.slint
 msgid "Back camera"
