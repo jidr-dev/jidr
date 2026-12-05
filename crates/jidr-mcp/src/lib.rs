@@ -30,7 +30,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::device::DeviceIo;
+use crate::device::{DeviceIo, Kind};
 
 /// Methods that only make sense on a raw protocol connection.
 const NOT_CALLABLE: &[&str] = &[
@@ -504,11 +504,17 @@ impl JidrMcp {
             .client
             .call_as("simulator.connect_info", json!({ "device": selector }))
             .await?;
-        Ok(DeviceIo::simulator(self.client.clone(), info))
+        Ok(DeviceIo::new(
+            self.client.clone(),
+            Kind::Simulator,
+            info.udid,
+        ))
     }
 
     /// A running Jidr device, else a ready USB phone by serial (#92), else a
-    /// booted iOS simulator (D50).
+    /// booted iOS simulator (D50). The `connect_info` calls only tell which
+    /// kind of device the name is; the tools then go through the daemon's
+    /// commands (D53).
     async fn io(&self, selector: &str) -> JidrResult<DeviceIo> {
         if looks_like_udid(selector)
             && let Ok(io) = self.simulator(selector).await
@@ -520,7 +526,13 @@ impl JidrMcp {
             .call_as::<_, ConnectInfo>("device.connect_info", json!({ "device": selector }))
             .await
         {
-            Ok(info) => return Ok(DeviceIo::new(info)),
+            Ok(info) => {
+                return Ok(DeviceIo::new(
+                    self.client.clone(),
+                    Kind::Emulator,
+                    info.device.to_string(),
+                ));
+            }
             Err(e) if e.code == ErrorCode::NotFound => e,
             Err(e) => return Err(e),
         };
@@ -529,7 +541,11 @@ impl JidrMcp {
             .call_as::<_, PhoneConnectInfo>("physical.connect_info", json!({ "device": selector }))
             .await
         {
-            Ok(phone) => Ok(DeviceIo::phone(phone)),
+            Ok(phone) => Ok(DeviceIo::new(
+                self.client.clone(),
+                Kind::Phone,
+                phone.serial,
+            )),
             // A phone that isn't ready says what to do; otherwise the
             // device's own error.
             Err(pe) if phone_not_ready(&pe) => Err(pe),
@@ -717,9 +733,9 @@ impl JidrMcp {
             "screenshot" => {
                 let a: DeviceArgs = parse(args)?;
                 let io = self.io(&a.device).await?;
-                let (png, w, h) = io.screenshot().await?;
-                let screen = io.screen_size().await.unwrap_or((w, h));
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+                let shot = io.screenshot().await?;
+                let (w, h, screen) = (shot.width, shot.height, shot.screen);
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&shot.png);
                 let note = format!(
                     "Screenshot {w}×{h} of a {}×{} screen (×{:.3} to device pixels). tap/swipe use this image's coordinates by default.",
                     screen.0,

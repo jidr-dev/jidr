@@ -12,10 +12,6 @@ publish.workspace = true
 [dependencies]
 jidr-core.workspace = true
 jidr-client.workspace = true
-tempfile.workspace = true
-jidr-adb.workspace = true
-jidr-proto.workspace = true
-jidr-backend.workspace = true
 rmcp = { workspace = true, features = ["server", "transport-io"] }
 tokio.workspace = true
 serde.workspace = true
@@ -23,11 +19,11 @@ serde_json.workspace = true
 schemars.workspace = true
 tracing.workspace = true
 base64 = "0.22"
-png.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
 jidr-daemon.workspace = true
+jidr-backend.workspace = true
 tempfile.workspace = true
 rmcp = { workspace = true, features = ["client", "transport-child-process"] }
 
