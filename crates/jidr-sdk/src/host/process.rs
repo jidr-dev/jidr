@@ -180,20 +180,32 @@ mod windows {
         Some(sys)
     }
 
-    /// `pid` and its direct children. A process keeps its parent's pid
-    /// after the parent exits and Windows may reuse it, so a "child" that
-    /// started before `pid` belongs to someone else.
+    /// `pid` and all its descendants, parents before children: QEMU has
+    /// children of its own (`crashpad_handler.exe`, `netsimd.exe`, W0
+    /// spike 4) that nothing ends when it dies. A process keeps its
+    /// parent's pid after the parent exits and Windows may reuse it, so a
+    /// "child" that started before its parent belongs to someone else.
     fn tree_in(sys: &System, pid: u32) -> Vec<u32> {
         let mut pids = vec![pid];
-        let Some(root) = sys.process(Pid::from_u32(pid)) else {
+        if sys.process(Pid::from_u32(pid)).is_none() {
             return pids;
-        };
-        pids.extend(
-            sys.processes()
-                .values()
-                .filter(|p| p.parent() == Some(root.pid()) && p.start_time() >= root.start_time())
-                .map(|p| p.pid().as_u32()),
-        );
+        }
+        let mut i = 0;
+        while let Some(&parent) = pids.get(i) {
+            i += 1;
+            let Some(p) = sys.process(Pid::from_u32(parent)) else {
+                continue;
+            };
+            let started = p.start_time();
+            pids.extend(
+                sys.processes()
+                    .values()
+                    .filter(|c| c.parent() == Some(p.pid()) && c.start_time() >= started)
+                    .map(|c| c.pid().as_u32())
+                    .filter(|c| !pids.contains(c))
+                    .collect::<Vec<_>>(),
+            );
+        }
         pids
     }
 
@@ -204,7 +216,8 @@ mod windows {
             .is_some_and(|sys| sys.process(Pid::from_u32(pid)).is_some())
     }
 
-    /// `pid` and its direct children (the emulator launcher and its QEMU).
+    /// `pid` and all its descendants (the launcher, its QEMU and QEMU's own
+    /// children).
     pub fn tree(pid: u32) -> Vec<u32> {
         match snapshot(ProcessRefreshKind::nothing()) {
             Some(sys) => tree_in(&sys, pid),
@@ -238,10 +251,11 @@ mod windows {
             .collect()
     }
 
-    /// Host memory a process and its direct children use now, in MB: their
-    /// working sets. Guest RAM that WHPX maps may not count in the working
-    /// set, so this can be low for an emulator (W0 spike 1 compares it with
-    /// Task Manager). `None` when it can't be measured.
+    /// Host memory a process and its descendants use now, in MB: their
+    /// working sets. Guest RAM that WHPX maps doesn't all count in the
+    /// working set: W0 spike 4 measured QEMU at 2.9 GB working set against
+    /// 3.6 GB private bytes, so this can be low for an emulator. `None` when
+    /// it can't be measured.
     pub fn footprint_mb(pid: u32) -> Option<u64> {
         let sys = snapshot(ProcessRefreshKind::nothing().with_memory())?;
         let bytes: u64 = tree_in(&sys, pid)
