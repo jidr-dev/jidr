@@ -30,7 +30,7 @@ jobs:
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
       - name: GUI build deps
-        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev libudev-dev
       - run: cargo xtask ci
 
   # Does this change touch anything but docs/, site/ or Markdown?
@@ -93,6 +93,9 @@ jobs:
       - uses: arduino/setup-protoc@v3
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build deps
+        # libudev for game controllers (gilrs, #23).
+        run: sudo apt-get update && sudo apt-get install -y libudev-dev
       - run: cargo xtask release --scan --out dist
       - run: packaging/linux/smoke.sh dist
 
@@ -165,7 +168,7 @@ jobs:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
       - name: GUI build deps
         # `--workspace --features emulator` also builds the Slint crates.
-        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev libudev-dev
       - uses: android-actions/setup-android@v3
         with:
           packages: ""
