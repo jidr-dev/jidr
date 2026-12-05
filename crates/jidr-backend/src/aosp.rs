@@ -529,11 +529,24 @@ impl Backend for AospBackend {
     async fn has_clients(&self, instance: &InstanceInfo) -> bool {
         let port = instance.grpc_port;
         let own = process::tree(instance.pid);
+        let me = std::process::id();
+        if cfg!(windows) {
+            let out = Command::new("netstat")
+                .no_console()
+                .args(["-ano", "-p", "TCP"])
+                .output()
+                .await;
+            let mut exclude = own;
+            exclude.push(me);
+            return out
+                .map(|o| netstat_has_clients(&String::from_utf8_lossy(&o.stdout), port, &exclude))
+                .unwrap_or(false);
+        }
         let out = Command::new("lsof")
+            .no_console()
             .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:ESTABLISHED", "-Fp"])
             .output()
             .await;
-        let me = std::process::id();
         out.map(|o| {
             String::from_utf8_lossy(&o.stdout)
                 .lines()
@@ -600,6 +613,46 @@ async fn console_kill(instance: &InstanceInfo) -> bool {
             .await
     };
     matches!(timeout(CONSOLE_TIMEOUT, attempt).await, Ok(Ok(())))
+}
+
+/// True when `netstat -ano -p TCP` output (Windows) shows a client of
+/// `port`: a TCP connection with `port` at either end, owned by a pid that
+/// isn't 0 (a closed socket) or in `exclude` (the daemon, the emulator's
+/// tree). Windows translates the state column ("HERGESTELLT"), so it's only
+/// used to skip the English states that aren't a live connection; the pid
+/// and the ports decide.
+pub fn netstat_has_clients(text: &str, port: u16, exclude: &[u32]) -> bool {
+    const NOT_LIVE: [&str; 9] = [
+        "LISTENING",
+        "SYN_SENT",
+        "FIN_WAIT_1",
+        "FIN_WAIT_2",
+        "CLOSE_WAIT",
+        "CLOSING",
+        "LAST_ACK",
+        "TIME_WAIT",
+        "CLOSED",
+    ];
+    let port_of = |endpoint: &str| {
+        endpoint
+            .rsplit_once(':')
+            .and_then(|(_, p)| p.parse::<u16>().ok())
+    };
+    text.lines().any(|line| {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        let &[proto, local, foreign, state, pid] = cols.as_slice() else {
+            return false;
+        };
+        let Ok(pid) = pid.parse::<u32>() else {
+            return false;
+        };
+        proto.eq_ignore_ascii_case("TCP")
+            && !NOT_LIVE.contains(&state)
+            && port_of(foreign) != Some(0)
+            && pid != 0
+            && !exclude.contains(&pid)
+            && (port_of(local) == Some(port) || port_of(foreign) == Some(port))
+    })
 }
 
 /// The last `n` lines of a log file, for error reports.
@@ -833,5 +886,49 @@ mod tests {
             .await
             .unwrap_err();
         assert!(jidr_core::cancel::is_cancelled(&err), "{err}");
+    }
+
+    /// `netstat -ano -p TCP` on Windows: the daemon (pid 100) and a player
+    /// (pid 300) talk to the emulator's gRPC port 8554 (emulator pid 200).
+    const NETSTAT: &str = "
+Active Connections
+
+  Proto  Local Address          Foreign Address        State           PID
+  TCP    0.0.0.0:135            0.0.0.0:0              LISTENING       1000
+  TCP    127.0.0.1:8554         0.0.0.0:0              LISTENING       200
+  TCP    127.0.0.1:8554         127.0.0.1:50001        ESTABLISHED     200
+  TCP    127.0.0.1:50001        127.0.0.1:8554         ESTABLISHED     100
+  TCP    127.0.0.1:8554         127.0.0.1:50002        ESTABLISHED     200
+  TCP    127.0.0.1:50002        127.0.0.1:8554         ESTABLISHED     300
+  TCP    127.0.0.1:50003        127.0.0.1:8554         TIME_WAIT       0
+  TCP    [::1]:5037             [::]:0                 LISTENING       400
+";
+
+    #[test]
+    fn netstat_finds_other_clients() {
+        assert!(
+            netstat_has_clients(NETSTAT, 8554, &[100, 200]),
+            "the player"
+        );
+        assert!(!netstat_has_clients(NETSTAT, 8554, &[100, 200, 300]));
+        assert!(!netstat_has_clients(NETSTAT, 9000, &[100, 200]));
+        assert!(!netstat_has_clients("", 8554, &[]));
+    }
+
+    /// German Windows: the state words are translated, the pid decides.
+    #[test]
+    fn netstat_doesnt_need_english_states() {
+        let de = NETSTAT
+            .replace("ESTABLISHED", "HERGESTELLT")
+            .replace("LISTENING", "ABHÖREN")
+            .replace("TIME_WAIT", "WARTEND");
+        assert!(netstat_has_clients(&de, 8554, &[100, 200]));
+        assert!(!netstat_has_clients(&de, 8554, &[100, 200, 300]));
+        let only_listening =
+            "  TCP    127.0.0.1:8554         0.0.0.0:0              ABHÖREN         999\n";
+        assert!(
+            !netstat_has_clients(only_listening, 8554, &[]),
+            "a listening socket isn't a client"
+        );
     }
 }
