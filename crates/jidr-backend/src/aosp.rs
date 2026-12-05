@@ -18,7 +18,8 @@ use tokio::time::{Instant, sleep, timeout};
 use crate::grpc;
 use crate::ports::{PortAllocator, Ports};
 use crate::{
-    Backend, BootProgress, BootStage, InstanceInfo, LaunchOptions, LaunchSpec, default_gpu,
+    Backend, BootProgress, BootStage, InstanceInfo, LaunchOptions, LaunchSpec, SOFTWARE_GPU,
+    default_gpu,
 };
 
 /// How long the emulator gets to write its discovery file.
@@ -115,6 +116,66 @@ impl AospBackend {
         }
         a.extend(opts.extra_args.iter().cloned());
         a
+    }
+
+    /// Launches with `opts.gpu`, or `default` when it's unset. A defaulted
+    /// `host` that exits on a GL or Vulkan error gets one more try with
+    /// [`SOFTWARE_GPU`] (D52): desktops with broken or missing drivers,
+    /// remote desktops.
+    async fn start_with_gpu(
+        &self,
+        spec: &LaunchSpec,
+        opts: &LaunchOptions,
+        default: &str,
+        progress: BootProgress<'_>,
+        cancel: &Cancel,
+    ) -> JidrResult<InstanceInfo> {
+        let first = LaunchOptions {
+            gpu: Some(opts.gpu.clone().unwrap_or_else(|| default.into())),
+            ..opts.clone()
+        };
+        let result = self
+            .launch_on_free_ports(spec, &first, progress, cancel)
+            .await;
+        match result {
+            Err(e) if opts.gpu.is_none() && default == "host" && gpu_failed(&e) => {
+                tracing::warn!(
+                    avd = %spec.avd,
+                    "the emulator failed on the host GPU; retrying with -gpu {SOFTWARE_GPU}: {}",
+                    e.message
+                );
+                let software = LaunchOptions {
+                    gpu: Some(SOFTWARE_GPU.into()),
+                    ..opts.clone()
+                };
+                self.launch_on_free_ports(spec, &software, progress, cancel)
+                    .await
+            }
+            r => r,
+        }
+    }
+
+    async fn launch_on_free_ports(
+        &self,
+        spec: &LaunchSpec,
+        opts: &LaunchOptions,
+        progress: BootProgress<'_>,
+        cancel: &Cancel,
+    ) -> JidrResult<InstanceInfo> {
+        let mut in_use = HashSet::new();
+        for d in crate::discovery::scan() {
+            if let Some(p) = d.ports()
+                && process_alive(d.pid).await
+            {
+                in_use.extend([p.console, p.adb]);
+            }
+        }
+        let ports = self.ports.allocate_avoiding(&in_use)?;
+        let r = self.launch(spec, opts, ports, progress, cancel).await;
+        if r.is_err() {
+            self.ports.release(ports);
+        }
+        r
     }
 
     async fn launch(
@@ -366,24 +427,9 @@ impl Backend for AospBackend {
         {
             return Err(JidrError::busy(format!("{} is already starting", spec.avd)));
         }
-        let mut in_use = HashSet::new();
-        for d in crate::discovery::scan() {
-            if let Some(p) = d.ports()
-                && process_alive(d.pid).await
-            {
-                in_use.extend([p.console, p.adb]);
-            }
-        }
-        let result = match self.ports.allocate_avoiding(&in_use) {
-            Ok(ports) => {
-                let r = self.launch(spec, opts, ports, progress, cancel).await;
-                if r.is_err() {
-                    self.ports.release(ports);
-                }
-                r
-            }
-            Err(e) => Err(e),
-        };
+        let result = self
+            .start_with_gpu(spec, opts, default_gpu(), progress, cancel)
+            .await;
         self.launching
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -551,6 +597,43 @@ fn mentions_kvm(tail: &[String]) -> bool {
     })
 }
 
+/// True when a failed start was the emulator exiting on its GPU (and not
+/// on KVM), judged from the log tail the error carries.
+fn gpu_failed(e: &JidrError) -> bool {
+    let tail: Vec<String> = e
+        .data
+        .as_ref()
+        .and_then(|d| d.get("tail"))
+        .and_then(|t| t.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|l| l.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    !mentions_kvm(&tail) && mentions_gpu(&tail)
+}
+
+/// True when the emulator's log says the host GPU failed, e.g. "Could not
+/// initialize OpenglES emulation", "Failed to initialize EGL", "libGL
+/// error" or "vkCreateInstance failed".
+fn mentions_gpu(tail: &[String]) -> bool {
+    tail.iter().any(|l| {
+        let l = l.to_ascii_lowercase();
+        [
+            "opengl",
+            "egl",
+            "glx",
+            "libgl",
+            "vulkan",
+            "vkcreate",
+            "emulated framebuffer",
+        ]
+        .iter()
+        .any(|w| l.contains(w))
+    })
+}
+
 pub async fn process_alive(pid: u32) -> bool {
     Command::new("kill")
         .args(["-0", &pid.to_string()])
@@ -630,7 +713,7 @@ mod tests {
             cold_boot: true,
             snapshot: None,
             wipe: true,
-            gpu: Some("swiftshader_indirect".into()),
+            gpu: Some("swiftshader".into()),
             audio: false,
             snapshot_save: false,
             writable_system: true,
@@ -640,7 +723,7 @@ mod tests {
         };
         let all = AospBackend::args(&spec(), &opts, ports).join(" ");
         for want in [
-            "-gpu swiftshader_indirect",
+            "-gpu swiftshader",
             "-no-snapshot-load",
             "-no-snapshot-save",
             "-wipe-data",
@@ -746,6 +829,95 @@ mod tests {
         assert!(mentions_kvm(&[
             "This user doesn't have permissions to use KVM".to_string()
         ]));
+    }
+
+    /// A fake `emulator` that dies on the host GPU and fails differently in
+    /// software, echoing its arguments so the test sees which one ran.
+    fn gpu_fake(dir: &Path) -> LaunchSpec {
+        let emu = dir.join("emulator");
+        std::fs::write(
+            &emu,
+            "#!/bin/sh\necho \"args: $*\" >&2\ncase \"$*\" in\n  *'-gpu host'*) echo 'emulator: ERROR: Could not initialize OpenglES emulation' >&2 ;;\n  *) echo 'FATAL: no such AVD' >&2 ;;\nesac\nexit 1\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&emu, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        LaunchSpec {
+            emulator: emu,
+            log_dir: dir.join("logs"),
+            ..spec()
+        }
+    }
+
+    /// D52: a defaulted `host` that fails on the GPU is retried once with
+    /// `swiftshader`; a GPU the caller chose is not.
+    #[tokio::test]
+    async fn a_host_gpu_failure_retries_in_software() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = gpu_fake(dir.path());
+        let backend = AospBackend::new();
+        let err = backend
+            .start_with_gpu(
+                &s,
+                &LaunchOptions::default(),
+                "host",
+                &|_| {},
+                &Cancel::new(),
+            )
+            .await
+            .unwrap_err();
+        let tail = err.data.unwrap()["tail"].to_string();
+        assert!(tail.contains("-gpu swiftshader"), "{tail}");
+        assert!(tail.contains("no such AVD"), "{tail}");
+
+        let chosen = LaunchOptions {
+            gpu: Some("host".into()),
+            ..LaunchOptions::default()
+        };
+        let err = backend
+            .start_with_gpu(&s, &chosen, "host", &|_| {}, &Cancel::new())
+            .await
+            .unwrap_err();
+        let tail = err.data.unwrap()["tail"].to_string();
+        assert!(
+            tail.contains("OpenglES"),
+            "no retry for a chosen GPU: {tail}"
+        );
+
+        let headless = backend
+            .start_with_gpu(
+                &s,
+                &LaunchOptions::default(),
+                "swiftshader",
+                &|_| {},
+                &Cancel::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(!headless.message.contains("OpenglES"));
+    }
+
+    #[test]
+    fn gpu_failures_are_told_apart_from_kvm_ones() {
+        let lines = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(mentions_gpu(&lines(&["Failed to initialize EGL display"])));
+        assert!(mentions_gpu(&lines(&["vkCreateInstance failed: -9"])));
+        assert!(mentions_gpu(&lines(&[
+            "libGL error: failed to load driver: iris"
+        ])));
+        assert!(!mentions_gpu(&lines(&["FATAL: no such AVD"])));
+        let kvm = JidrError::sdk("exited").with_data(serde_json::json!({
+            "tail": ["/dev/kvm is not found", "Could not initialize OpenglES emulation"]
+        }));
+        assert!(!gpu_failed(&kvm), "a KVM failure isn't retried in software");
+        let gpu = JidrError::sdk("exited").with_data(serde_json::json!({
+            "tail": ["Could not initialize OpenglES emulation"]
+        }));
+        assert!(gpu_failed(&gpu));
+        assert!(!gpu_failed(&JidrError::sdk("no tail")));
     }
 
     /// Regression (Phase 13c): the emulator's default 20 s kill timer cut the
