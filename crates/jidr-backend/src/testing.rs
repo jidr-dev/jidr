@@ -3,8 +3,9 @@
 //!
 //! Three layers, so no test leaves an emulator behind whatever happens:
 //! 1. [`AvdGuard`]: kills the AVD's emulator when dropped (pass, failure, panic).
-//! 2. A reaper process per test process, in its own process group: when the
-//!    test process dies (SIGKILL, Ctrl-C, nextest timeout, where `Drop` never
+//! 2. A reaper process per test process (`jidr-fake-tool reap`, or `sh`
+//!    without `$JIDR_FAKE_TOOL`), in its own process group: when the test
+//!    process dies (SIGKILL, Ctrl-C, nextest timeout, where `Drop` never
 //!    runs) it kills every emulator whose AVD the test registered.
 //! 3. [`kill_orphans`]: at startup, kills orphaned emulators (parent gone)
 //!    left by earlier runs of test AVDs with a given prefix.
@@ -14,9 +15,11 @@
 
 use std::collections::HashSet;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+
+use jidr_core::process::NoConsole;
 
 use jidr_sdk::host::process::{self, Kill};
 
@@ -68,6 +71,37 @@ pub fn kill_orphans(prefix: &str) -> usize {
         .count()
 }
 
+/// What waits for test process `me` to exit, then kills the emulators of
+/// the AVDs in `list` by exact `-avd <name>` match: `jidr-fake-tool reap`
+/// when `$JIDR_FAKE_TOOL` names it (CI and `cargo xtask ci` set it), else a
+/// shell script, which only Unix has.
+fn reaper_command(me: u32, list: &Path) -> Option<Command> {
+    if let Some(tool) = std::env::var_os("JIDR_FAKE_TOOL")
+        .filter(|t| !t.is_empty())
+        .map(PathBuf::from)
+        .filter(|t| t.is_file())
+    {
+        let mut cmd = Command::new(tool);
+        cmd.arg("reap").arg(list);
+        return Some(cmd);
+    }
+    if !cfg!(unix) {
+        return None;
+    }
+    let script = format!(
+        r#"while kill -0 {me} 2>/dev/null; do sleep 2; done
+tail -n +2 "{list}" | while IFS= read -r avd; do
+  [ -n "$avd" ] || continue
+  ps -axo pid=,command= | awk -v a="$avd" '{{ for (i = 2; i < NF; i++) if ($i == "-avd" && $(i+1) == a) print $1 }}' | xargs kill -9 2>/dev/null
+done
+rm -f "{list}""#,
+        list = list.display()
+    );
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", &script]);
+    Some(cmd)
+}
+
 struct Reaper {
     list: PathBuf,
 }
@@ -79,22 +113,14 @@ fn reaper() -> Option<&'static Reaper> {
         .get_or_init(|| {
             let me = std::process::id();
             let list = std::env::temp_dir().join(format!("jidr-test-reaper-{me}.avds"));
-            std::fs::write(&list, "").ok()?;
-            // Waits for this process to exit, then kills the listed AVDs'
-            // emulators by exact `-avd <name>` match. Unix only until
-            // `jidr-fake-tool reap` (W1) replaces `sh`; on Windows the spawn
-            // fails and only the guard and `kill_orphans` clean up.
-            let script = format!(
-                r#"while kill -0 {me} 2>/dev/null; do sleep 2; done
-while IFS= read -r avd; do
-  [ -n "$avd" ] || continue
-  ps -axo pid=,command= | awk -v a="$avd" '{{ for (i = 2; i < NF; i++) if ($i == "-avd" && $(i+1) == a) print $1 }}' | xargs kill -9 2>/dev/null
-done < "{list}"
-rm -f "{list}""#,
-                list = list.display()
-            );
-            let mut cmd = Command::new("sh");
-            cmd.args(["-c", &script]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            // The first line is the pid to watch; `AvdGuard::new` appends
+            // the AVDs.
+            std::fs::write(&list, format!("{me}\n")).ok()?;
+            let mut cmd = reaper_command(me, &list)?;
+            cmd.no_console()
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
             #[cfg(unix)]
             {
                 use std::os::unix::process::CommandExt;
@@ -141,9 +167,16 @@ mod tests {
     /// its guard drops.
     #[test]
     fn guard_kills_its_avd_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let emulator = jidr_testkit::install_fake(
+            dir.path(),
+            "emulator",
+            &serde_json::json!([{ "sleep_ms": 300_000 }]),
+        )
+        .unwrap();
         let avd = unique_avd("jidr_guard_test");
-        let mut child = Command::new("sh")
-            .args(["-c", "sleep 300; :", "emulator", "-avd", &avd])
+        let mut child = Command::new(&emulator)
+            .args(["-avd", &avd])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
