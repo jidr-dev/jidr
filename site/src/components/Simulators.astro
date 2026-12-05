@@ -1,0 +1,44 @@
+---
+// iOS simulators and slim simulators (D50, D51), in the Workbench classes
+// (D41). Figures are from D51 and PR #129: about 4 GB stock, about 1 GB slim,
+// and the 16 GB Mac that booted four slim simulators and a stock one within
+// its 12 GB budget. Commands are the real ones from docs/cli.md and stay
+// English on both pages (D33).
+import Icon from "./Icon.astro";
+import Terminal from "./Terminal.astro";
+import { strings } from "../i18n";
+
+const t = strings(Astro.currentLocale);
+const s = t.simulators;
+---
+
+<section class="lp-sec" id="ios">
+  <span class="eyebrow">{s.eyebrow}</span>
+  <h2 class="lp-h2">{s.title}</h2>
+  <p class="lead">{s.lead}</p>
+  <div class="rshow">
+    <div class="rres" style="align-items:stretch;min-width:0">
+      <div class="usage" role="list" aria-label={s.usageLabel}>
+        <div class="ur" role="listitem"><span>{s.stock}</span><span class="meter"><i style="width:100%"></i></span><span class="num"><bdi>{s.stockSize}</bdi></span></div>
+        <div class="ur" role="listitem"><span><span class="tag p-positive"><Icon name="slim" class="ic" />{s.badge}</span> {s.slim}</span><span class="meter"><i style="width:25%;background:var(--jidr-color-positive)"></i></span><span class="num"><bdi>{s.slimSize}</bdi></span></div>
+      </div>
+      <dl class="proof">
+        {s.proof.map(([k, v]) => <><dt>{k}</dt><dd><bdi>{v}</bdi></dd></>)}
+      </dl>
+      <p class="mut" style="margin:0;font-size:15px;line-height:24px">{s.works}</p>
+    </div>
+    <div class="rres" style="align-items:stretch;min-width:0">
+      <Terminal
+        title={t.cli.terminal}
+        lines={[
+          "jidr sim lease --slim",
+          "jidr sim install <udid> build/MyApp.app",
+          "jidr sim launch <udid> com.example.app",
+          "jidr sim tap <udid> 600 1400",
+          "jidr sim release <udid>",
+        ]}
+      />
+      <div class="banner p-neutral"><Icon name="info" class="ic i14" /><span>{s.needs}</span></div>
+    </div>
+  </div>
+</section>

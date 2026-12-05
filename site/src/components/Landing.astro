@@ -8,6 +8,7 @@ import RootShowcase from "./RootShowcase.astro";
 import Features from "./Features.astro";
 import Compare from "./Compare.astro";
 import Agents from "./Agents.astro";
+import Simulators from "./Simulators.astro";
 import Ci from "./Ci.astro";
 import Docs from "./Docs.astro";
 import Sponsors from "./Sponsors.astro";
@@ -27,6 +28,7 @@ const t = strings(Astro.currentLocale);
         <AppShot />
         <RootShowcase />
         <Features />
+        <Simulators />
         <Compare />
         {phase === "launch" && <Agents />}
         {phase === "launch" && <Ci />}

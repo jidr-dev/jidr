@@ -70,7 +70,7 @@ Report what you checked with the final screenshot, and the log lines for any fai
 
 ## An iOS app on a simulator
 
-On a Mac with Xcode, lease a simulator of your own (`jidr --json sim lease`, or the MCP tool `simulator_lease`) and use its `udid` as `device` everywhere. Build the app for the simulator (for example `xcodebuild -scheme MyApp -sdk iphonesimulator -destination id=<udid> build`, or `flutter build ios --simulator`), then install and launch it:
+On a Mac with Xcode, lease a simulator of your own (`jidr --json sim lease --slim`, or the MCP tool `simulator_lease`, which slims it by default so it uses about 1 GB of RAM instead of 4; iOS 18.5 or later) and use its `udid` as `device` everywhere. Build the app for the simulator (for example `xcodebuild -scheme MyApp -sdk iphonesimulator -destination id=<udid> build`, or `flutter build ios --simulator`), then install and launch it:
 
 ```bash
 jidr sim install 0D3F5A1C-7E2B-4C91-9A64-2B8E1F6D7C30 build/Build/Products/Debug-iphonesimulator/MyApp.app

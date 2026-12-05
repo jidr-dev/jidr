@@ -15,6 +15,7 @@ const mark = symbol.replace("<svg", '<svg class="mark" aria-hidden="true"');
   <nav aria-label={t.nav.label}>
     <a class="hide-sm" href={`${t.home}#features`}>{t.nav.features}</a>
     <a class="hide-sm" href={`${t.home}#root`}>{t.nav.root}</a>
+    <a class="hide-sm" href={`${t.home}#ios`}>{t.nav.ios}</a>
     {phase === "launch" && <a class="hide-sm" href={`${t.home}#agents`}>{t.nav.agents}</a>}
     {phase === "launch" && <a class="hide-sm" href={`${t.home}#docs`}>{t.nav.docs}</a>}
     <a class="lang-switch" href={t.other.href} lang={t.other.lang} hreflang={t.other.lang}>{t.other.label}</a>

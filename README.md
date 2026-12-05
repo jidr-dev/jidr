@@ -1,11 +1,13 @@
 # Jidr (جذر)
 
-Android on your Mac, rooted in a minute.
+Android on your Mac, rooted in a minute. iOS simulators too, slimmed to about 1 GB.
 
 [![Latest release](https://img.shields.io/github/v/release/jidr-dev/jidr)](https://github.com/jidr-dev/jidr/releases/latest)
 ![macOS 14+ on Apple Silicon](https://img.shields.io/badge/macOS_14%2B-Apple_Silicon-black)
 
 Jidr creates and runs virtual Android phones and tablets on Apple Silicon Macs. Pick **Full root** and Magisk is patched in and verified for you; pick **Shell root** for `adb root`; or keep the device stock. It's a free, open-source alternative to Genymotion Desktop, written in Rust, with a desktop app, a CLI and an MCP server for AI agents.
+
+Building for iOS too? On a Mac with Xcode, Jidr also drives your iOS simulators, and slims them to about 1 GB of RAM each, so more of them fit next to your emulators. One tool for Android and iOS, whether you write native, Flutter or React Native apps.
 
 ```bash
 brew install --cask abdurahmanalmehdi/tap/jidr
@@ -26,6 +28,7 @@ Or [download the DMG](https://github.com/jidr-dev/jidr/releases/latest). Site: [
 - **CLI:** every action is a `jidr` command, with `--json` output and stable exit codes for CI.
 - **MCP server:** `jidr mcp` lets Claude and other MCP clients see and drive a device: screenshot, tap, type, UI tree, logs.
 - **iOS simulators (macOS with Xcode):** list, boot and drive the simulators Xcode has, preview them in the app, and give each agent session a fresh simulator of its own (`jidr sim lease`, or the `simulator_lease` MCP tool) that's deleted when the session ends.
+- **Slim simulators:** Slim… in the app, `jidr sim slim`, or `--slim` on create, clone and lease turns off about 170 background services a test run doesn't need (Siri, Spotlight, iCloud, widgets, photo analysis…), so a simulator uses about 1 GB of RAM instead of about 4 GB. The RAM budget counts what each booted simulator really uses, so on a 16 GB Mac four slim simulators and a stock one ran at once without going over it. Needs iOS 18.5 or later; `jidr sim unslim` turns the services back on.
 - **Languages:** the app is in English, العربية (right to left), Español, 简体中文 and Português (Brasil). It follows your Mac's preferred languages, or pick one in Settings › General. The CLI and MCP stay in English.
 
 No accounts, no telemetry, no paid tier.
@@ -34,7 +37,7 @@ No accounts, no telemetry, no paid tier.
 
 ## Install
 
-You need macOS 14 or later on Apple Silicon, and about 10 GB of free disk space for the SDK and one system image.
+You need macOS 14 or later on Apple Silicon, and about 10 GB of free disk space for the SDK and one system image. iOS simulators also need full Xcode with an iOS simulator runtime (iOS 18.5 or later for slim simulators); Jidr uses your Xcode and doesn't bundle or install it.
 
 - **Homebrew:** `brew install --cask abdurahmanalmehdi/tap/jidr` installs `Jidr.app` and puts the `jidr` CLI on your `PATH`. Update with `brew upgrade --cask jidr`.
 - **DMG:** download `Jidr-<version>-arm64.dmg` from the [latest release](https://github.com/jidr-dev/jidr/releases/latest) and drag Jidr to Applications. The CLI is at `/Applications/Jidr.app/Contents/Helpers/jidr`.
@@ -43,7 +46,7 @@ On first launch the app finds or downloads the Android SDK and a system image, a
 
 ### Linux (headless)
 
-On x86_64 Linux with KVM, Jidr ships as the `jidr` binary: the CLI, the daemon and the MCP server, with x86_64 system images. Download `jidr-<version>-x86_64-unknown-linux-gnu.tar.gz` from the [latest release](https://github.com/jidr-dev/jidr/releases/latest), unpack it and link `jidr` onto your `PATH`. The desktop app is macOS-only for now, and screen recording of a device isn't available on Linux yet. [docs/cli.md](docs/cli.md#linux-headless) has the steps, the KVM setup and what differs from the Mac. Windows is tracked in [#50](https://github.com/jidr-dev/jidr/issues/50).
+On x86_64 Linux with KVM, Jidr ships as the `jidr` binary: the CLI, the daemon and the MCP server, with x86_64 system images. Download `jidr-<version>-x86_64-unknown-linux-gnu.tar.gz` from the [latest release](https://github.com/jidr-dev/jidr/releases/latest), unpack it and link `jidr` onto your `PATH`. The desktop app is macOS-only for now, and screen recording of a device isn't available on Linux yet. [docs/cli.md](docs/cli.md#linux-headless) has the steps, the KVM setup and what differs from the Mac. Windows is tracked in [#50](https://github.com/jidr-dev/jidr/issues/50). iOS simulators need a Mac with Xcode.
 
 ## Quick start (CLI)
 
@@ -52,6 +55,15 @@ jidr image install 35 --accept-licenses   # download an API 35 image; you accept
 jidr device create Phone --image 35       # create a device
 jidr device start Phone                   # boot it and wait until it's ready
 jidr root set Phone magisk                # Full root with Magisk, verified
+```
+
+iOS, on a Mac with Xcode:
+
+```bash
+jidr sim lease --slim                     # a fresh, booted, slim iPhone simulator; prints its UDID
+jidr sim install <udid> build/MyApp.app   # a simulator build
+jidr sim launch <udid> com.example.app
+jidr sim release <udid>                   # shut it down and delete it
 ```
 
 ## Use it from an AI agent
