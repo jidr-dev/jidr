@@ -1284,9 +1284,10 @@ mod tests {
         let repo = Repository::parse(xml, "file:///x.xml").unwrap();
         let dir = tempfile::tempdir().unwrap();
         let tools = |root: &std::path::Path, version: &str| {
-            for f in ["emulator/emulator", "platform-tools/adb"] {
-                std::fs::create_dir_all(root.join(f).parent().unwrap()).unwrap();
-                std::fs::write(root.join(f), b"x").unwrap();
+            let sdk = jidr_sdk::Sdk::read_only(root);
+            for f in [sdk.emulator(), sdk.adb()] {
+                std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+                std::fs::write(f, b"x").unwrap();
             }
             std::fs::write(
                 root.join("emulator/source.properties"),
