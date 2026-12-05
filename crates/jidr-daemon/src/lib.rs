@@ -23,6 +23,7 @@ pub mod state;
 pub mod store;
 pub mod sync;
 pub mod testing;
+pub mod transport;
 pub mod validate;
 
 use std::future::Future;
@@ -169,14 +170,14 @@ impl Daemon {
             && self.state.lease_count() == 0
     }
 
-    /// Binds the socket, re-adopts running emulators and serves until
+    /// Starts listening, re-adopts running emulators and serves until
     /// `shutdown` resolves or the daemon has been idle for `idle_timeout`.
-    /// The socket file is removed on exit.
+    /// The endpoint (socket file or pipe) is gone on exit.
     pub async fn serve(self: Arc<Self>, shutdown: impl Future<Output = ()>) -> JidrResult<()> {
-        let path = self.state.paths.socket();
-        let listener = server::bind(&path)?;
+        let endpoint = self.state.paths.endpoint();
+        let mut listener = server::bind(&endpoint)?;
         self.state.adopt_running().await;
-        tracing::info!(socket = %path.display(), version = %self.version, "daemon listening");
+        tracing::info!(socket = %endpoint, version = %self.version, "daemon listening");
         let idle = {
             let me = self.clone();
             let timeout = self.idle_timeout;
@@ -233,8 +234,8 @@ impl Daemon {
                     break;
                 }
                 accepted = listener.accept() => match accepted {
-                    Ok((stream, _)) => {
-                        tokio::spawn(server::handle_connection(self.clone(), stream));
+                    Ok((r, w)) => {
+                        tokio::spawn(server::handle_connection(self.clone(), r, w));
                     }
                     Err(e) => tracing::warn!("accept failed: {e}"),
                 },
@@ -243,7 +244,11 @@ impl Daemon {
         sampler.abort();
         hibernator.abort();
         reaper.abort();
-        let _ = std::fs::remove_file(&path);
+        // Closes the pipe's listening instance on Windows.
+        drop(listener);
+        if let jidr_core::Endpoint::Unix(path) = &endpoint {
+            let _ = std::fs::remove_file(path);
+        }
         self.closing.send_replace(true);
         Ok(())
     }

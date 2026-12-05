@@ -47,7 +47,7 @@ async fn inject_checks_its_input_and_reports_an_unreachable_emulator() {
         l.local_addr().unwrap().port()
     };
     d.backend.set_grpc_port(port);
-    let c = Client::connect(&d.paths.socket(), "test").await.unwrap();
+    let c = Client::connect(&d.paths.endpoint(), "test").await.unwrap();
 
     let list = c.call("commands.list", json!({})).await.unwrap();
     let spec = |id: &str| {

@@ -49,7 +49,7 @@ fn loads_follows_events_and_reconnects() {
 
     // A device created by another client shows up through events.
     rt.block_on(async {
-        let c = Client::connect(&paths.socket(), "test").await.unwrap();
+        let c = Client::connect(&paths.endpoint(), "test").await.unwrap();
         c.call(
             "device.create",
             json!({"name": "Pixel-ish 6.1", "image": "35"}),

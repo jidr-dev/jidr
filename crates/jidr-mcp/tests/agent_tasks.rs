@@ -229,14 +229,14 @@ async fn five_agent_tasks() {
     let serving = tokio::spawn(daemon.serve(async {
         let _ = stop_rx.await;
     }));
-    while !paths.socket().exists() {
+    while !paths.endpoint().exists() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let human = jidr_client::Client::connect(&paths.socket(), "test")
+    let human = jidr_client::Client::connect(&paths.endpoint(), "test")
         .await
         .unwrap();
     let mcp = Mcp::connect(
-        jidr_client::Client::connect(&paths.socket(), "mcp")
+        jidr_client::Client::connect(&paths.endpoint(), "mcp")
             .await
             .unwrap(),
         McpOptions::default(),

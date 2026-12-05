@@ -31,7 +31,7 @@ async fn setup(root_mode: &str) -> Setup {
         .await
         .unwrap();
     let guest = FakeGuest::start(&d.studio.join("platform-tools/adb"), tmp.path()).unwrap();
-    let c = Client::connect(&d.paths.socket(), "test").await.unwrap();
+    let c = Client::connect(&d.paths.endpoint(), "test").await.unwrap();
     c.call(
         "device.create",
         json!({ "name": "P", "image": "35", "root_mode": root_mode }),

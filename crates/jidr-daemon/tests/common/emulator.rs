@@ -94,7 +94,7 @@ impl Emu {
         let task = tokio::spawn(daemon.clone().serve(async {
             let _ = rx.await;
         }));
-        while !paths.socket().exists() {
+        while !paths.endpoint().exists() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         Self {
@@ -109,7 +109,7 @@ impl Emu {
     }
 
     pub async fn client(&self) -> Conn {
-        let mut c = Conn::open(&self.paths.socket()).await;
+        let mut c = Conn::open(&self.paths.endpoint()).await;
         // A graceful stop (with its quick-boot save) takes minutes under load.
         c.read_timeout = Duration::from_secs(300);
         c.ok(

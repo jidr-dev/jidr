@@ -17,20 +17,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use jidr_core::rpc::{EVENT_METHOD, Event, HelloResult, Response, RpcError};
-use jidr_core::{ErrorCode, JidrError, JidrPaths, JidrResult, Job, JobState, ResultExt};
+use jidr_core::{Endpoint, ErrorCode, JidrError, JidrPaths, JidrResult, Job, JobState, ResultExt};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
-use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::{Mutex, broadcast, oneshot};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+pub mod transport;
+
 /// The client version sent in `hello`; must equal the daemon's.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-/// How long to wait for a freshly spawned daemon's socket.
+/// How long to wait for a freshly spawned daemon's endpoint.
 const SPAWN_TIMEOUT: Duration = Duration::from_secs(15);
 
 type Pending = Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Response>>>>;
@@ -63,13 +63,15 @@ impl SpawnOptions {
 }
 
 /// The `jidr` binary shipped with `exe`: `Contents/Helpers/jidr` in the macOS
-/// app bundle, else a `jidr` next to it. Never `exe` itself: on the default
-/// case-insensitive APFS volume, `Jidr.app/Contents/MacOS/jidr` *is* the GUI
-/// `MacOS/Jidr`, and spawning the GUI as the daemon makes every copy spawn
-/// another one.
+/// app bundle, else a `jidr` (`jidr.exe` on Windows) next to it. Never `exe`
+/// itself: on the default case-insensitive APFS volume,
+/// `Jidr.app/Contents/MacOS/jidr` *is* the GUI `MacOS/Jidr`, and spawning
+/// the GUI as the daemon makes every copy spawn another one. NTFS is
+/// case-insensitive too, which is why the Windows GUI is `jidr-gui.exe`.
 pub fn bundled_jidr(exe: &Path) -> Option<PathBuf> {
     let dir = exe.parent()?;
-    [dir.join("../Helpers/jidr"), dir.join("jidr")]
+    let name = format!("jidr{}", std::env::consts::EXE_SUFFIX);
+    [dir.join("../Helpers").join(&name), dir.join(&name)]
         .into_iter()
         .find(|p| p.is_file() && !same_file(p, exe))
 }
@@ -90,7 +92,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 pub struct Client {
-    writer: Mutex<OwnedWriteHalf>,
+    writer: Mutex<transport::Writer>,
     pending: Pending,
     events: broadcast::Sender<Event>,
     next: AtomicU64,
@@ -121,19 +123,22 @@ fn is_unavailable(e: &std::io::Error) -> bool {
 
 impl Client {
     /// Connects to a running daemon and says hello.
-    pub async fn connect(socket: &Path, client: &str) -> JidrResult<Self> {
-        let stream = UnixStream::connect(socket).await.map_err(|e| {
+    pub async fn connect(endpoint: &Endpoint, client: &str) -> JidrResult<Self> {
+        let (r, w) = transport::connect(endpoint).await.map_err(|e| {
             JidrError::new(
                 ErrorCode::Unexpected,
-                format!("no Jidr daemon at {}: {e}", socket.display()),
+                format!("no Jidr daemon at {endpoint}: {e}"),
             )
             .with_data(json!({ "unavailable": is_unavailable(&e) }))
         })?;
-        Self::handshake(stream, client).await
+        Self::handshake(r, w, client).await
     }
 
-    async fn handshake(stream: UnixStream, client: &str) -> JidrResult<Self> {
-        let (r, w) = stream.into_split();
+    async fn handshake(
+        r: transport::Reader,
+        w: transport::Writer,
+        client: &str,
+    ) -> JidrResult<Self> {
         let pending: Pending = Arc::default();
         let (events, _) = broadcast::channel(1024);
         let reader = tokio::spawn(read_loop(
@@ -168,11 +173,11 @@ impl Client {
         client: &str,
         opts: &SpawnOptions,
     ) -> JidrResult<Self> {
-        let socket = paths.socket();
-        match Self::connect(&socket, client).await {
+        let endpoint = paths.endpoint();
+        match Self::connect(&endpoint, client).await {
             Ok(c) => return Ok(c),
             Err(e) if e.code == ErrorCode::DaemonStale && opts.restart_stale => {
-                shutdown_daemon(&socket).await?;
+                shutdown_daemon(&endpoint).await?;
             }
             Err(e) if is_unavailable_err(&e) => {}
             Err(e) => return Err(e),
@@ -181,7 +186,7 @@ impl Client {
         let wait = opts.timeout.unwrap_or(SPAWN_TIMEOUT);
         let deadline = tokio::time::Instant::now() + wait;
         loop {
-            match Self::connect(&socket, client).await {
+            match Self::connect(&endpoint, client).await {
                 Ok(c) => return Ok(c),
                 Err(e) if !is_unavailable_err(&e) => return Err(e),
                 Err(_) if tokio::time::Instant::now() >= deadline => {
@@ -322,7 +327,7 @@ fn is_unavailable_err(e: &JidrError) -> bool {
 }
 
 async fn read_loop(
-    mut r: BufReader<tokio::net::unix::OwnedReadHalf>,
+    mut r: BufReader<transport::Reader>,
     pending: Pending,
     events: broadcast::Sender<Event>,
 ) {
@@ -364,18 +369,20 @@ async fn read_loop(
     pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
-/// Asks the daemon at `socket` to exit (allowed before `hello`) and waits for
-/// its socket to disappear.
-pub async fn shutdown_daemon(socket: &Path) -> JidrResult<()> {
-    let mut s = UnixStream::connect(socket).await.ctx(
-        ErrorCode::Unexpected,
-        format!("connecting to {}", socket.display()),
-    )?;
-    s.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"daemon.shutdown\"}\n")
+/// Asks the daemon at `endpoint` to exit (allowed before `hello`) and waits
+/// for its endpoint to disappear.
+pub async fn shutdown_daemon(endpoint: &Endpoint) -> JidrResult<()> {
+    let (_r, mut w) = transport::connect(endpoint)
+        .await
+        .ctx(ErrorCode::Unexpected, format!("connecting to {endpoint}"))?;
+    w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"daemon.shutdown\"}\n")
+        .await
+        .ctx(ErrorCode::Unexpected, "asking the daemon to exit")?;
+    w.flush()
         .await
         .ctx(ErrorCode::Unexpected, "asking the daemon to exit")?;
     for _ in 0..100 {
-        if !socket.exists() {
+        if !endpoint.exists() {
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -413,6 +420,15 @@ fn spawn_daemon(paths: &JidrPaths, opts: &SpawnOptions) -> JidrResult<()> {
         // Its own process group: Ctrl-C in the user's terminal doesn't reach it.
         cmd.process_group(0);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // No console of its own, and Ctrl-C in the user's console doesn't
+        // reach it: the daemon outlives the CLI that started it (D4).
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
     cmd.spawn().map_err(|e| {
         JidrError::unexpected(format!(
             "cannot start the daemon ({}): {e}",
@@ -438,6 +454,7 @@ mod tests {
         std::fs::write(p, b"bin").unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_app_bundle_uses_its_helper() {
         let tmp = tempfile::tempdir().unwrap();
@@ -462,12 +479,14 @@ mod tests {
         assert_eq!(bundled_jidr(&gui), None);
     }
 
+    /// Also the Windows layout: `jidr-gui.exe` next to `jidr.exe` (D54).
     #[test]
     fn a_sibling_jidr_outside_a_bundle() {
+        let exe = |name: &str| format!("bin/{name}{}", std::env::consts::EXE_SUFFIX);
         let tmp = tempfile::tempdir().unwrap();
-        let gui = tmp.path().join("bin/jidr-gui");
+        let gui = tmp.path().join(exe("jidr-gui"));
         touch(&gui);
-        touch(&tmp.path().join("bin/jidr"));
-        assert_eq!(bundled_jidr(&gui), Some(tmp.path().join("bin/jidr")));
+        touch(&tmp.path().join(exe("jidr")));
+        assert_eq!(bundled_jidr(&gui), Some(tmp.path().join(exe("jidr"))));
     }
 }
