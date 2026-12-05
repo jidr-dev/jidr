@@ -1,6 +1,6 @@
 # Research: dirty, partial, insufficient and too-fast fingerprint scenarios
 
-- **Status:** proposed (D52, awaiting the maintainer). Nothing is built yet.
+- **Status:** decided as D52 (2026-12-05). The maintainer chose `fingerprint.scenario` and a dex built in CI. The other open questions went with the proposals: `delivered: false` rather than an error, `too_slow` included, no "recognized by default" toggle. The build uses no Android SDK: javac against compile-only stubs, then D8 from R8's Maven release (section 4 first suggested the SDK's build tools).
 - **Date:** 2026-12-05
 - **Issue:** [#22](https://github.com/jidr-dev/jidr/issues/22) (R8 rich scenarios, post-MVP under D36/D37)
 - **Question:** how can Jidr give an app the fingerprint scenarios Genymotion's Biometrics widget has beyond recognised and unrecognised (dirty, partial, insufficient, too fast), on the API levels Jidr supports (D23)? The issue assumed a Magisk-module override of the fingerprint HAL on Full-root devices.
