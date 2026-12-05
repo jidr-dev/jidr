@@ -189,6 +189,12 @@ jobs:
       - name: GUI build deps
         # `--workspace --features emulator` also builds the Slint crates.
         run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev libudev-dev
+      - name: ffmpeg for media_emulator
+        # It checks recordings with ffprobe: WebM on Linux (D55), as the
+        # Mac's release gate checks MP4. Only this shard runs media_emulator;
+        # keep the name in sync if it moves.
+        if: matrix.shard.name == 'cacert, mcp, ui'
+        run: sudo apt-get install -y ffmpeg
       - uses: android-actions/setup-android@v3
         with:
           packages: ""
