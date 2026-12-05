@@ -193,12 +193,39 @@ pub fn whpx_problem(emulator: Option<&Path>) -> Option<String> {
 }
 
 /// A Windows tip, not a check: Defender's exclusions can't be read without
-/// administrator rights (D54).
-pub fn defender_tip(dir: &Path) -> String {
+/// administrator rights (D54). `dirs` are Jidr's folders.
+pub fn defender_tip(dirs: &[&Path]) -> String {
+    let dirs: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
     format!(
         "if devices start or install slowly, Microsoft Defender may be scanning every file the emulator writes: add an exclusion for {} in Windows Security > Virus & threat protection > Manage settings > Exclusions",
-        dir.display()
+        dirs.join(" and ")
     )
+}
+
+/// The Windows build number (`22631`); `None` on other hosts or when
+/// Windows won't say.
+pub fn windows_build() -> Option<u32> {
+    #[cfg(windows)]
+    {
+        sysinfo::System::kernel_version().ok()?.trim().parse().ok()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Windows 11 starts at build 22000.
+const WINDOWS_11_BUILD: u32 = 22000;
+
+/// A note when `build` is older than Windows 11, which is what Jidr is
+/// tested on (D54).
+pub fn windows_version_note(build: u32) -> Option<String> {
+    (build < WINDOWS_11_BUILD).then(|| {
+        format!(
+            "this is Windows 10 (build {build}): Jidr is tested on Windows 11; on Windows 10 22H2 it should work but isn't tested"
+        )
+    })
 }
 
 /// Bytes available to this user on the volume holding `path` (or its nearest
@@ -493,7 +520,14 @@ Pages purgeable:                                   8.
         assert!(a.contains("\"Windows Hypervisor Platform\""), "{a}");
         assert!(a.contains("BIOS/UEFI"), "{a}");
         assert!(a.contains("restart"), "{a}");
-        assert!(defender_tip(Path::new("C:/Users/me/AppData/Local/Jidr")).contains("Exclusions"));
+        let tip = defender_tip(&[Path::new("C:/Jidr/data"), Path::new("C:/Jidr/cache")]);
+        assert!(tip.contains("Exclusions"), "{tip}");
+        assert!(tip.contains("C:/Jidr/data and C:/Jidr/cache"), "{tip}");
+        assert!(windows_version_note(19045).unwrap().contains("Windows 10"));
+        assert_eq!(windows_version_note(22631), None);
+        if !cfg!(windows) {
+            assert_eq!(windows_build(), None);
+        }
         if !cfg!(windows) {
             assert_eq!(whpx_problem(None), None);
             assert_eq!(hypervisor_problem(None), kvm_problem());

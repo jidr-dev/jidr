@@ -1,6 +1,7 @@
 //! `jidr`: the Jidr CLI, daemon and MCP server.
 
 mod cli;
+mod doctor;
 mod output;
 mod phone;
 mod shell;
@@ -373,6 +374,12 @@ async fn before_connect(paths: &JidrPaths, cmd: &Cmd, out: Out) -> JidrResult<bo
         out.ok(&json!({ "stopped": true }), |_| "Daemon stopped.".into());
         return Ok(true);
     }
+    if let Cmd::Doctor = cmd {
+        let report = doctor::run(paths);
+        let v = serde_json::to_value(&report).unwrap_or(Value::Null);
+        out.ok(&v, |_| doctor::text(&report));
+        return Ok(true);
+    }
     if let Cmd::Uninstall { purge, yes } = cmd {
         let what = if *purge {
             "Remove Jidr's daemon, MCP entries, caches, logs AND all Jidr devices and its private SDK"
@@ -529,6 +536,7 @@ async fn first_copy(
 async fn dispatch(c: &Client, cmd: Cmd, out: Out) -> JidrResult<()> {
     match cmd {
         Cmd::Completions { .. }
+        | Cmd::Doctor
         | Cmd::Uninstall { .. }
         | Cmd::Daemon {
             action: None | Some(DaemonCmd::Run | DaemonCmd::Stop),
