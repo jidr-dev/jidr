@@ -215,20 +215,12 @@ fn run(ctx: &Rc<Ctx>, id: Uuid, method: &'static str, params: Value) {
     );
 }
 
-/// The macOS file picker for a certificate.
+/// Asks for a certificate file.
 fn choose_file() -> Option<PathBuf> {
-    let prompt = crate::i18n::applescript_string(&tr!(
-        "Choose a CA certificate (PEM or DER), e.g. Burp's cacert.der"
-    ));
-    let out = std::process::Command::new("osascript")
-        .args([
-            "-e",
-            &format!("POSIX path of (choose file with prompt {prompt})"),
-        ])
-        .output()
-        .ok()?;
-    let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!p.is_empty()).then(|| PathBuf::from(p))
+    crate::desktop::choose_file(
+        &tr!("Choose a CA certificate (PEM or DER), e.g. Burp's cacert.der"),
+        crate::desktop::Filter::default(),
+    )
 }
 
 #[cfg(test)]

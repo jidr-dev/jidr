@@ -34,22 +34,14 @@ pub struct State {
 
 pub type Shared = Rc<RefCell<State>>;
 
-/// System appearance (macOS `AppleInterfaceStyle`).
+/// The system's dark mode.
 pub fn system_dark() -> bool {
-    std::process::Command::new("defaults")
-        .args(["read", "-g", "AppleInterfaceStyle"])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "Dark")
-        .unwrap_or(true)
+    crate::desktop::system_dark()
 }
 
-/// macOS Reduce Motion.
+/// The system's Reduce Motion.
 pub fn system_reduce_motion() -> bool {
-    std::process::Command::new("defaults")
-        .args(["read", "com.apple.universalaccess", "reduceMotion"])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "1")
-        .unwrap_or(false)
+    crate::desktop::system_reduce_motion()
 }
 
 /// Pushes `state` into the window's models.
@@ -248,7 +240,7 @@ impl Ctx {
         self.rerender();
     }
 
-    /// Applies the Appearance pref (System follows macOS).
+    /// Applies the Appearance pref (System follows the OS).
     pub fn apply_appearance(&self) {
         let dark = match self.prefs.borrow().appearance {
             1 => false,

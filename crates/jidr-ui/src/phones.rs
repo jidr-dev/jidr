@@ -22,6 +22,7 @@ use tokio::task::JoinHandle;
 
 use crate::AppWindow;
 use crate::app::{Ctx, report, toast};
+use crate::i18n::tr;
 
 /// Fastest the screen refreshes; screencap itself usually takes longer.
 const MIN_FRAME: Duration = Duration::from_millis(250);
@@ -399,9 +400,15 @@ fn push(ctx: &Rc<Ctx>, serial: &str, file: PathBuf) {
 }
 
 fn pull(ctx: &Rc<Ctx>, serial: &str) {
-    let Some(remote) = ask("Path of the file on the phone", "/sdcard/Download/") else {
-        return;
-    };
+    let remote =
+        match crate::desktop::ask_text("Path of the file on the phone", "/sdcard/Download/") {
+            Ok(Some(r)) => r,
+            Ok(None) => return,
+            Err(e) => {
+                toast(&ctx.app.as_weak(), e);
+                return;
+            }
+        };
     let base = remote
         .rsplit('/')
         .next()
@@ -434,26 +441,9 @@ fn in_terminal(ctx: &Rc<Ctx>, serial: &str, args: &str) {
                     sh_quote(&info.adb_path.to_string_lossy()),
                     sh_quote(&info.serial)
                 );
-                let ok = std::process::Command::new("osascript")
-                    .args([
-                        "-e",
-                        "on run argv",
-                        "-e",
-                        "tell application \"Terminal\"",
-                        "-e",
-                        "activate",
-                        "-e",
-                        "do script (item 1 of argv)",
-                        "-e",
-                        "end tell",
-                        "-e",
-                        "end run",
-                        &cmd,
-                    ])
-                    .status()
-                    .is_ok_and(|s| s.success());
+                let ok = crate::desktop::run_in_terminal(&cmd);
                 if !ok {
-                    toast(&w, format!("Couldn't open Terminal; run: {cmd}"));
+                    toast(&w, tr!("Couldn't open a terminal; run: {}", cmd));
                 }
             }
             Err(e) => toast(&w, e.message),
@@ -472,49 +462,12 @@ fn file_name(p: &Path) -> String {
         .unwrap_or_default()
 }
 
-fn osascript(lines: &[&str], args: &[&str]) -> Option<String> {
-    let mut cmd = std::process::Command::new("osascript");
-    for l in lines {
-        cmd.args(["-e", l]);
-    }
-    let out = cmd.args(args).output().ok()?;
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (out.status.success() && !s.is_empty()).then_some(s)
-}
-
 fn choose(prompt: &str) -> Option<PathBuf> {
-    osascript(
-        &[
-            "on run argv",
-            "POSIX path of (choose file with prompt (item 1 of argv))",
-            "end run",
-        ],
-        &[prompt],
-    )
-    .map(PathBuf::from)
-}
-
-fn ask(prompt: &str, default: &str) -> Option<String> {
-    osascript(
-        &[
-            "on run argv",
-            "text returned of (display dialog (item 1 of argv) default answer (item 2 of argv))",
-            "end run",
-        ],
-        &[prompt, default],
-    )
+    crate::desktop::choose_file(prompt, crate::desktop::Filter::default())
 }
 
 fn save_as(name: &str) -> Option<PathBuf> {
-    osascript(
-        &[
-            "on run argv",
-            "POSIX path of (choose file name with prompt \"Save the phone's file as\" default name (item 1 of argv))",
-            "end run",
-        ],
-        &[name],
-    )
-    .map(PathBuf::from)
+    crate::desktop::save_file("Save the phone's file as", name)
 }
 
 /// True when the open phone screen takes dropped files (no device tab in
