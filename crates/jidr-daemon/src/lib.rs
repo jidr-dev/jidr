@@ -22,6 +22,7 @@ pub mod simulator;
 pub mod state;
 pub mod store;
 pub mod sync;
+#[cfg(feature = "testing")]
 pub mod testing;
 pub mod transport;
 pub mod validate;

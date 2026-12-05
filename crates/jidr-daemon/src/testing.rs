@@ -1,6 +1,7 @@
 //! Test helpers shared by the daemon, client, CLI and MCP tests: an
 //! in-process daemon on a temp socket with the fake backend and a fake
-//! Android Studio SDK. Not used by the product.
+//! Android Studio SDK. Behind the `testing` feature; not used by the
+//! product.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,6 +11,8 @@ use jidr_backend::fake::FakeBackend;
 use jidr_core::provider::CommandProvider;
 use jidr_core::{ImageRef, JidrPaths, JidrResult};
 use jidr_sdk::host::HostMemory;
+use jidr_testkit::install_fake;
+use serde_json::json;
 
 use crate::{Daemon, DaemonConfig};
 
@@ -19,26 +22,20 @@ pub fn fake_image() -> ImageRef {
     ImageRef::new(35, "google_apis", jidr_sdk::host::host_abi())
 }
 
-fn write_exec(path: &Path, body: &str) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(path, body)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
-    }
-    Ok(())
-}
-
 /// A Studio-like SDK: an `emulator` stub, an `adb` that answers like a
 /// device, and two complete images.
 pub fn fake_studio(root: &Path) -> std::io::Result<PathBuf> {
-    write_exec(&root.join("emulator/emulator"), "#!/bin/sh\nexit 0\n")?;
-    write_exec(
-        &root.join("platform-tools/adb"),
-        "#!/bin/sh\nwhile [ \"$1\" = -s ]; do shift 2; done\ncase \"$1\" in\n  install) echo Success;;\n  uninstall) echo Success;;\n  logcat) echo 'I/fake: hello';;\n  shell) echo 'fake shell';;\n  *) echo ok;;\nesac\n",
+    install_fake(&root.join("emulator"), "emulator", &json!([{ "exit": 0 }]))?;
+    install_fake(
+        &root.join("platform-tools"),
+        "adb",
+        &json!([
+            { "args": ["install"], "skip_serial": true, "stdout": "Success\n" },
+            { "args": ["uninstall"], "skip_serial": true, "stdout": "Success\n" },
+            { "args": ["logcat"], "skip_serial": true, "stdout": "I/fake: hello\n" },
+            { "args": ["shell"], "skip_serial": true, "stdout": "fake shell\n" },
+            { "stdout": "ok\n" }
+        ]),
     )?;
     for img in [
         fake_image(),

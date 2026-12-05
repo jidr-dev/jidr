@@ -71,9 +71,15 @@ pub(crate) fn workspace_root() -> PathBuf {
 
 /// Runs a command in the workspace root and fails if it exits non-zero.
 pub(crate) fn run(program: &str, args: &[&str]) -> Result<()> {
+    run_with_env(program, args, &[])
+}
+
+/// [`run`] with extra environment variables.
+fn run_with_env(program: &str, args: &[&str], env: &[(&str, &Path)]) -> Result<()> {
     println!("xtask: $ {program} {}", args.join(" "));
     let status = Command::new(program)
         .args(args)
+        .envs(env.iter().copied())
         .current_dir(workspace_root())
         .status()
         .with_context(|| format!("spawning {program}"))?;
@@ -81,6 +87,23 @@ pub(crate) fn run(program: &str, args: &[&str]) -> Result<()> {
         bail!("`{program} {}` failed with {status}", args.join(" "));
     }
     Ok(())
+}
+
+/// Tells `jidr-testkit` where the prebuilt fake tool is.
+const FAKE_TOOL_ENV: &str = "JIDR_FAKE_TOOL";
+
+/// Builds `jidr-fake-tool` (the tests' fake `adb`, `emulator`, `simctl`)
+/// once for the test run, so `jidr-testkit` doesn't build it in every test
+/// process, and returns its path.
+fn fake_tool() -> Result<PathBuf> {
+    run(&cargo(), &["build", "-p", "jidr-fake-tool", "--locked"])?;
+    let root = workspace_root();
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(|t| root.join(t))
+        .unwrap_or_else(|| root.join("target"));
+    Ok(target
+        .join("debug")
+        .join(format!("jidr-fake-tool{}", std::env::consts::EXE_SUFFIX)))
 }
 
 fn ci() -> Result<()> {
@@ -99,7 +122,8 @@ fn ci() -> Result<()> {
             "warnings",
         ],
     )?;
-    run(
+    let fake_tool = fake_tool()?;
+    run_with_env(
         &cargo,
         &[
             "nextest",
@@ -108,6 +132,7 @@ fn ci() -> Result<()> {
             "--locked",
             "--no-tests=pass",
         ],
+        &[(FAKE_TOOL_ENV, &fake_tool)],
     )?;
     license_check::run()?;
     skills::run()?;
@@ -127,7 +152,8 @@ fn e2e_mac() -> Result<()> {
     // The fingerprint scenario tests push this dex (D52).
     fingerprint_dex::build()?;
     let cargo = cargo();
-    run(
+    let fake_tool = fake_tool()?;
+    run_with_env(
         &cargo,
         &[
             "nextest",
@@ -137,6 +163,7 @@ fn e2e_mac() -> Result<()> {
             "emulator",
             "--no-tests=pass",
         ],
+        &[(FAKE_TOOL_ENV, &fake_tool)],
     )?;
     for script in [
         "scripts/e2e-cli.sh",

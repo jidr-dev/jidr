@@ -1,0 +1,17 @@
+[package]
+name = "jidr-fake-tool"
+description = "Tests only: a stand-in for adb, emulator, simctl and other tools, driven by a JSON rule file, so fakes need no shell (Windows, #50)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+# std and serde_json only: it is built once per test run.
+[dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

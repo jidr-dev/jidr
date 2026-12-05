@@ -1468,6 +1468,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b5343afd4a8365a643ac588dab4cf234a190c7f6c88c9f6dd6ffe00837661b7"
 
 [[package]]
+name = "escargot"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "189159de09e965c688ce1bfae3d974b8fc6826e2eaefcb6e0d40f337ec98492b"
+dependencies = [
+ "log",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "euclid"
 version = "0.22.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2973,6 +2984,7 @@ name = "jidr-adb"
 version = "0.10.0"
 dependencies = [
  "jidr-core",
+ "jidr-testkit",
  "schemars",
  "serde",
  "serde_json",
@@ -2991,6 +3003,7 @@ dependencies = [
  "jidr-core",
  "jidr-proto",
  "jidr-sdk",
+ "jidr-testkit",
  "schemars",
  "serde",
  "serde_json",
@@ -3008,6 +3021,7 @@ dependencies = [
  "jidr-backend",
  "jidr-core",
  "jidr-daemon",
+ "jidr-testkit",
  "serde",
  "serde_json",
  "tempfile",
@@ -3052,8 +3066,10 @@ dependencies = [
  "jidr-backend",
  "jidr-client",
  "jidr-core",
+ "jidr-daemon",
  "jidr-sdk",
  "jidr-simctl",
+ "jidr-testkit",
  "notify",
  "proptest",
  "schemars",
@@ -3065,6 +3081,13 @@ dependencies = [
  "uuid",
  "windows-sys 0.61.2",
  "zip",
+]
+
+[[package]]
+name = "jidr-fake-tool"
+version = "0.10.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]
@@ -3082,6 +3105,7 @@ dependencies = [
  "hex",
  "jidr-adb",
  "jidr-core",
+ "jidr-testkit",
  "rustix 1.1.5",
  "serde",
  "serde_json",
@@ -3139,6 +3163,7 @@ dependencies = [
  "jidr-daemon",
  "jidr-helper",
  "jidr-sdk",
+ "jidr-testkit",
  "jidr-widgets",
  "md-5",
  "schemars",
@@ -3185,12 +3210,22 @@ dependencies = [
  "futures",
  "jidr-core",
  "jidr-sdk",
+ "jidr-testkit",
  "schemars",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "jidr-testkit"
+version = "0.10.0"
+dependencies = [
+ "escargot",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -3240,6 +3275,7 @@ dependencies = [
  "jidr-helper",
  "jidr-proto",
  "jidr-sdk",
+ "jidr-testkit",
  "objc2 0.6.5",
  "objc2-av-foundation",
  "objc2-avf-audio",

@@ -8,35 +8,54 @@
 // daemon starts any thread, and nextest runs each test in its own process.
 #![allow(unsafe_code)]
 
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use jidr_client::Client;
 use jidr_core::ErrorCode;
 use jidr_daemon::testing::TestDaemon;
 use jidr_helper::host::HELPER_DIR_ENV;
+use jidr_testkit::{Call, Reply, install_fake_fn};
 use serde_json::{Value, json};
 
-const FAKE_ADB: &str = r#"#!/bin/sh
-dir="$(dirname "$0")/fp"
-while [ "$1" = -s ]; do shift 2; done
-echo "$*" >> "$dir/log"
-case "$1" in
-  push) cp "$2" "$dir/pushed"; echo "1 file pushed";;
-  shell)
-    case "$2" in
-      "getprop service.bootanim.exit") echo 1;;
-      "dumpsys fingerprint") cat "$dir/dumpsys";;
-      "sha256sum "*)
-        [ -f "$dir/pushed" ] || exit 1
-        sha256sum "$dir/pushed" 2>/dev/null || shasum -a 256 "$dir/pushed";;
-      *app_process*)
-        echo "ok sensor=0 user=0"
-        exit "$(cat "$dir/exit" 2>/dev/null || echo 0)";;
-      *) echo ok;;
-    esac;;
-  *) echo ok;;
-esac
-"#;
+/// The fake `adb`: records every call (without its `-s` pair) in `fp/log`,
+/// answers `dumpsys fingerprint` from `fp/dumpsys`, keeps a pushed file as
+/// `fp/pushed`, and exits the injector with the code in `fp/exit` (default 0).
+fn fake_adb(fp: &Path, call: &Call, reply: &mut Reply) -> i32 {
+    let rest = call.rest();
+    let mut log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(fp.join("log"))
+        .unwrap();
+    writeln!(log, "{}", rest.join(" ")).unwrap();
+    let pushed = fp.join("pushed");
+    match (call.arg(0), call.arg(1)) {
+        ("push", local) => {
+            std::fs::copy(local, &pushed).unwrap();
+            reply.out("1 file pushed\n");
+        }
+        ("shell", "getprop service.bootanim.exit") => reply.out("1\n"),
+        ("shell", "dumpsys fingerprint") => {
+            reply.out(std::fs::read(fp.join("dumpsys")).unwrap_or_default());
+        }
+        ("shell", cmd) if cmd.starts_with("sha256sum ") => {
+            let Ok(sum) = jidr_helper::sha256_file(&pushed) else {
+                return 1;
+            };
+            reply.out(format!("{sum}  {}\n", pushed.display()));
+        }
+        ("shell", cmd) if cmd.contains("app_process") => {
+            reply.out("ok sensor=0 user=0\n");
+            return std::fs::read_to_string(fp.join("exit"))
+                .ok()
+                .and_then(|c| c.trim().parse().ok())
+                .unwrap_or(0);
+        }
+        _ => reply.out("ok\n"),
+    }
+    0
+}
 
 /// API 35 while Settings' BiometricPrompt runs, one finger enrolled.
 const AIDL_LISTENING: &str = r#"Dumping for sensorId: 0, provider: FingerprintProvider
@@ -76,11 +95,11 @@ async fn setup(dumpsys: &str, dex: bool) -> Setup {
     let fp = adb.parent().unwrap().join("fp");
     std::fs::create_dir_all(&fp).unwrap();
     std::fs::write(fp.join("dumpsys"), dumpsys).unwrap();
-    std::fs::write(&adb, FAKE_ADB).unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&adb, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    let dir = fp.clone();
+    install_fake_fn(adb.parent().unwrap(), "adb", move |call, reply| {
+        fake_adb(&dir, call, reply)
+    })
+    .unwrap();
     let c = Client::connect(&d.paths.endpoint(), "test").await.unwrap();
     c.call("device.create", json!({ "name": "P", "image": "35" }))
         .await
