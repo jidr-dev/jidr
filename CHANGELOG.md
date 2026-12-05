@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.0](https://github.com/jidr-dev/jidr/compare/v0.10.0...v0.11.0) (2026-12-05)
+
+
+### Features
+
+* **site:** pitch Jidr to iOS and Android developers and add a slim simulators section ([c14f52f](https://github.com/jidr-dev/jidr/commit/c14f52fb85bf7473eb8859a8b0f1a4fd12758ee1))
+
 ## [0.10.0](https://github.com/jidr-dev/jidr/compare/v0.9.0...v0.10.0) (2026-12-02)
 
 
