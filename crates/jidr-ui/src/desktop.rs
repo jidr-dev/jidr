@@ -2,7 +2,7 @@
 //! URLs and folders, a terminal, and the system's appearance.
 //!
 //! macOS keeps its native tools (`osascript`, `pbcopy`, `pbpaste`, `open`,
-//! `defaults`). Linux (#50, D52) uses `rfd` (the XDG desktop portal),
+//! `defaults`). Linux (#50, D55) uses `rfd` (the XDG desktop portal),
 //! `arboard` (X11 and Wayland), the `open` crate (`xdg-open`), a terminal
 //! emulator from `$TERMINAL` or the usual names, and GNOME's or KDE's
 //! settings for dark mode and reduced motion.

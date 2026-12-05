@@ -3,7 +3,7 @@ name: Release
 # Builds the arm64 DMG and the MCP bundle (.mcpb) for a release tag and
 # uploads them, with SHA256SUMS.txt, to that tag's GitHub Release. A Linux job
 # adds the x86_64 tarball, AppImage and .deb (the app, CLI, daemon and MCP;
-# #50, D49, D52) and their .sha256 files to the same release, and adds their
+# #50, D49, D55) and their .sha256 files to the same release, and adds their
 # checksums to SHA256SUMS.txt. Then it
 # bumps the Homebrew cask in AbdurahmanAlmehdi/homebrew-tap and publishes
 # server.json to the MCP Registry (GitHub OIDC, no secret). Called by release-please.yml when a release
@@ -137,7 +137,7 @@ jobs:
 
   linux-x86_64:
     name: Linux x86_64 packages
-    # The desktop app and `jidr` (D52). Ubuntu 22.04 links against glibc
+    # The desktop app and `jidr` (D55). Ubuntu 22.04 links against glibc
     # 2.35, so the binaries also run on older distributions than
     # ubuntu-latest's; AppImages run only on systems at least that new.
     runs-on: ubuntu-22.04

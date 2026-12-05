@@ -2,7 +2,7 @@
 //! the daemon streams frames from the emulator and encodes MP4/H.264 at a
 //! constant frame rate (D13; no 180 s cap), with the device's audio as AAC
 //! (#28) from gRPC `streamAudio`. Elsewhere the emulator records WebM
-//! itself, up to 180 s ([`webm`], D52).
+//! itself, up to 180 s ([`webm`], D55).
 
 pub mod audio;
 #[cfg(target_os = "macos")]
@@ -437,7 +437,7 @@ async fn record(
     }))
 }
 
-/// The emulator records WebM itself (D52).
+/// The emulator records WebM itself (D55).
 #[cfg(not(target_os = "macos"))]
 async fn record(
     ctx: &CallCtx,
@@ -480,7 +480,7 @@ mod tests {
         assert_eq!(record_size(1601, 2561), (800, 1280));
     }
 
-    /// Off macOS recordings are WebM in ~/Videos (D52), MP4 in ~/Movies on macOS.
+    /// Off macOS recordings are WebM in ~/Videos (D55), MP4 in ~/Movies on macOS.
     #[test]
     fn the_recording_format_follows_the_host() {
         let (ext, folder) = record_format();

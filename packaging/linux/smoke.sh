@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Checks the Linux packages that `cargo xtask release` wrote to <dist> (#50,
-# D52): the checksums match, each package has the layout the docs describe
+# D55): the checksums match, each package has the layout the docs describe
 # (jidr and jidr-gui, the x86_64 on-device helper and the fingerprint injector
 # next to them, the .desktop
 # file and icons, the licences), and jidr runs and reports the release's

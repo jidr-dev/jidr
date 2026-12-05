@@ -22,7 +22,7 @@ jidr --json device start Phone --timeout 300 || exit $?
 
 ## Linux
 
-On x86_64 Linux, Jidr ships the desktop app (`jidr-gui`) and the `jidr` binary: the CLI, the daemon and the MCP server (D49, D52). Everything above works the same way.
+On x86_64 Linux, Jidr ships the desktop app (`jidr-gui`) and the `jidr` binary: the CLI, the daemon and the MCP server (D49, D55). Everything above works the same way.
 
 You need:
 

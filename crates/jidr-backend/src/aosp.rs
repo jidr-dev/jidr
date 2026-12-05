@@ -120,7 +120,7 @@ impl AospBackend {
 
     /// Launches with `opts.gpu`, or `default` when it's unset. A defaulted
     /// `host` that exits on a GL or Vulkan error gets one more try with
-    /// [`SOFTWARE_GPU`] (D52): desktops with broken or missing drivers,
+    /// [`SOFTWARE_GPU`] (D55): desktops with broken or missing drivers,
     /// remote desktops.
     async fn start_with_gpu(
         &self,
@@ -852,7 +852,7 @@ mod tests {
         }
     }
 
-    /// D52: a defaulted `host` that fails on the GPU is retried once with
+    /// D55: a defaulted `host` that fails on the GPU is retried once with
     /// `swiftshader`; a GPU the caller chose is not.
     #[tokio::test]
     async fn a_host_gpu_failure_retries_in_software() {

@@ -329,7 +329,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     select_backend()?;
     let app = AppWindow::new()?;
     // macOS draws its own traffic lights; elsewhere the window manager
-    // draws the title bar (D52).
+    // draws the title bar (D55).
     app.set_draw_lights(false);
     app.global::<Theme>()
         .set_reduce_motion(system_reduce_motion());
@@ -411,7 +411,7 @@ fn select_backend() -> Result<(), slint::PlatformError> {
             .with_title_hidden(true)
     });
     // The Wayland app ID and X11 class: desktops match them to
-    // `ly.jidr.Jidr.desktop` for the dock icon (D52).
+    // `ly.jidr.Jidr.desktop` for the dock icon (D55).
     #[cfg(target_os = "linux")]
     let selector = selector.with_winit_window_attributes_hook(|attrs| {
         use slint::winit_030::winit::platform::wayland::WindowAttributesExtWayland;

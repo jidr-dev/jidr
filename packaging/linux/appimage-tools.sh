@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Downloads the pinned appimagetool and AppImage runtime that
-# `cargo xtask release` packs the AppImage with (#50, D52), checks their
+# `cargo xtask release` packs the AppImage with (#50, D55), checks their
 # SHA-256 (the digests GitHub publishes for the release assets), and prints
 # the environment for xtask: APPIMAGETOOL and APPIMAGE_RUNTIME.
 #

@@ -119,7 +119,7 @@ pub fn default_gpu() -> &'static str {
 /// `host` on macOS (ADR-0001) and on desktops with a display, where the
 /// GPU drivers are real; [`SOFTWARE_GPU`] on headless hosts such as
 /// servers and CI. A `host` launch that fails on the GPU is retried once
-/// in software (D52).
+/// in software (D55).
 pub fn gpu_for(os: &str, display: bool) -> &'static str {
     if os == "macos" || display {
         "host"

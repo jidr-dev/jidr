@@ -1,5 +1,5 @@
 //! `cargo xtask release`: the macOS release artifacts (Phases 12a and 12b),
-//! or, on x86_64 Linux, the tarball, the AppImage and the `.deb` (#50, D52,
+//! or, on x86_64 Linux, the tarball, the AppImage and the `.deb` (#50, D55,
 //! see [`run_linux`]).
 //!
 //! Builds `jidr` and `jidr-gui` in release mode and the arm64 on-device
@@ -75,7 +75,7 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     if !cfg!(target_os = "macos") {
         bail!(
-            "release builds the macOS app and DMG on macOS, or the Linux packages on x86_64 Linux (D15, D52)"
+            "release builds the macOS app and DMG on macOS, or the Linux packages on x86_64 Linux (D15, D55)"
         );
     }
     let root = workspace_root();
@@ -215,7 +215,7 @@ const LINUX_ICON_SIZES: [u32; 7] = [16, 32, 48, 64, 128, 256, 512];
 /// `jidr` next to it and the daemon finds `helper/` next to itself.
 const LINUX_LIB: &str = "usr/lib/jidr";
 
-/// The Linux release (#50, D49, D52): `jidr` (CLI, daemon and MCP),
+/// The Linux release (#50, D49, D55): `jidr` (CLI, daemon and MCP),
 /// `jidr-gui` (the desktop app), the x86_64 on-device helper, the
 /// fingerprint scenario injector, a `.desktop` file, icons and the licences,
 /// packed three ways:
@@ -1176,7 +1176,7 @@ mod tests {
         assert_eq!(names, ["classes.dex", "jidr-helper", "payload.bin", "adb"]);
     }
 
-    /// The Linux packages (#50, D52): `jidr` and `jidr-gui` are the only
+    /// The Linux packages (#50, D55): `jidr` and `jidr-gui` are the only
     /// extra ELFs let through, and only where the package puts them.
     #[test]
     fn linux_scan_allows_only_our_binaries() {

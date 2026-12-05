@@ -136,7 +136,7 @@ async fn media_screenshot_and_five_minute_recording() {
     drop(feed);
     hang_up(&env).await;
 
-    // Off macOS the emulator records WebM itself, up to 180 s (D52).
+    // Off macOS the emulator records WebM itself, up to 180 s (D55).
     if !cfg!(target_os = "macos") {
         let err = env
             .client

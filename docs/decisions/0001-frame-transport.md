@@ -41,7 +41,7 @@ Estimated input-to-photon with `-gpu host`: 13.5 ms (measured) + up to one 60 Hz
 - The backend (Phase 3b) launches with `-gpu host` by default and exposes the GPU mode in `LaunchOptions`.
 - Streaming at 2× Retina costs ~330 MB/s on loopback and ~40% of one core in the player. Acceptable. Re-check if multiple players are open at once.
 - CI (Linux KVM, no GPU) needs software rendering: `-gpu swiftshader`, the default on hosts without a display. It replaced `swiftshader_indirect`, deprecated since emulator 36.4.9. CI only runs functional tests, not the fps budget.
-- Linux desktops (D52) start with `-gpu host` and retry once with `swiftshader` when the emulator exits on a GL or Vulkan error. Their fps and latency under `-no-window` haven't been measured like the Mac's above.
+- Linux desktops (D55) start with `-gpu host` and retry once with `swiftshader` when the emulator exits on a GL or Vulkan error. Their fps and latency under `-no-window` haven't been measured like the Mac's above.
 
 ## Not verified by the spike
 

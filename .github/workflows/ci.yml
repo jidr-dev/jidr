@@ -91,7 +91,7 @@ jobs:
   # The check job already builds and tests `jidr` on Linux. This one runs the
   # release packaging (`cargo xtask release` on Linux: release build, x86_64
   # helper, tarball, .deb, AppImage, scan) when that code changes, so a broken
-  # package shows up on the pull request rather than on release day (#50, D52).
+  # package shows up on the pull request rather than on release day (#50, D55).
   linux-tarball:
     name: Linux x86_64 packages
     needs: changes

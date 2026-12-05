@@ -1,5 +1,5 @@
 #!/bin/sh
-# AppRun for Jidr's AppImage (#50, D52). The daemon that the app starts
+# AppRun for Jidr's AppImage (#50, D55). The daemon that the app starts
 # outlives it, but the AppImage's mount goes away when the app quits, so the
 # daemon (`jidr`) and the on-device helper run from a copy in Jidr's data
 # folder, one per version. The app finds that copy through JIDR_DAEMON_BIN.

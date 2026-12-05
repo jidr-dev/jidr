@@ -1,4 +1,4 @@
-//! Screen recording off macOS (#50, D52): the emulator's own recorder,
+//! Screen recording off macOS (#50, D55): the emulator's own recorder,
 //! console `screenrecord start [--fps N] [--time-limit S] <file>.webm`.
 //! It writes WebM (VP9 video, Vorbis audio) at the device's resolution, and
 //! stops on its own after at most 180 s.

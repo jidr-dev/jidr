@@ -527,7 +527,7 @@ export component Scroll inherits Rectangle {
 }
 
 /// macOS traffic lights, drawn in snapshots; the live app leaves room for the native ones.
-/// Off macOS the window manager draws the title bar, so this takes no room (D52).
+/// Off macOS the window manager draws the title bar, so this takes no room (D55).
 export component TrafficLights inherits Rectangle {
     in property <bool> drawn: true;
     width: Platform.mac ? 52px : 0px;
