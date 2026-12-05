@@ -39,7 +39,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       code: ${{ steps.filter.outputs.code }}
-      release: ${{ steps.filter.outputs.release }}
+      release: ${{ steps.release.outputs.release }}
     steps:
       - uses: actions/checkout@v4
       - uses: dorny/paths-filter@v3
@@ -52,11 +52,21 @@ jobs:
               - '!docs/**'
               - '!site/**'
               - '!**/*.md'
+      # A separate step because `every` (above) needs a file to match all of a
+      # filter's patterns, so a list of alternatives would never match. The
+      # default quantifier, `some`, matches a file against any of them.
+      - uses: dorny/paths-filter@v3
+        id: release
+        with:
+          filters: |
             release:
               - 'xtask/src/release.rs'
               - 'xtask/src/helper.rs'
+              - 'xtask/src/fingerprint_dex.rs'
+              - 'helpers/jidr-fingerprint/**'
               - 'packaging/linux/**'
               - '.github/workflows/release.yml'
+              - '.github/workflows/ci.yml'
 
   # macOS compile + lint gate for macOS-only code (VideoToolbox, Slint's
   # macOS backend, bundling). Hosted macOS can't boot the emulator and queues
