@@ -34,6 +34,10 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(120);
 /// `POWER_OFF_PROBE`.
 const POWER_OFF_MISSES: u32 = 3;
 const POWER_OFF_PROBE: Duration = Duration::from_secs(2);
+/// How long the console `kill` may take to connect, and each kill to end
+/// the emulator.
+const CONSOLE_TIMEOUT: Duration = Duration::from_secs(5);
+const KILL_WAIT: Duration = Duration::from_secs(10);
 
 /// Exit status of an emulator we spawned: `None` while running.
 pub type ExitWatch = watch::Receiver<Option<Option<i32>>>;
@@ -404,13 +408,19 @@ impl Backend for AospBackend {
             Err(_) => false,
         };
         if !(graceful && self.wait_exit(instance, SHUTDOWN_TIMEOUT).await) {
+            // Then the console's `kill`, which ends QEMU from the inside
+            // (Windows has no SIGTERM), then the process tree.
+            let console = console_kill(instance).await;
             tracing::warn!(
                 pid = instance.pid,
                 graceful,
+                console,
                 "emulator did not shut down; killing"
             );
-            kill(instance.pid).await;
-            self.wait_exit(instance, Duration::from_secs(10)).await;
+            if !(console && self.wait_exit(instance, KILL_WAIT).await) {
+                kill_tree(instance.pid).await;
+                self.wait_exit(instance, KILL_WAIT).await;
+            }
         }
         if !instance.ports().auto_discovered() {
             // The adb binary isn't known here; the daemon disconnects TCP serials.
@@ -580,8 +590,16 @@ async fn kill_tree(pid: u32) {
     let _ = tokio::task::spawn_blocking(move || process::terminate_tree(pid, Kill::Hard)).await;
 }
 
-async fn kill(pid: u32) {
-    let _ = tokio::task::spawn_blocking(move || process::terminate(pid, Kill::Hard)).await;
+/// Sends `kill` to the emulator's console; true if it was sent.
+async fn console_kill(instance: &InstanceInfo) -> bool {
+    let token = crate::console::default_token_path();
+    let attempt = async {
+        crate::console::Console::connect(instance.console_port, token.as_deref())
+            .await?
+            .kill()
+            .await
+    };
+    matches!(timeout(CONSOLE_TIMEOUT, attempt).await, Ok(Ok(())))
 }
 
 /// The last `n` lines of a log file, for error reports.
