@@ -804,15 +804,15 @@ Dump the device log
 
 #### `media.record`
 
-Record the screen and the device's audio to MP4 (H.264, AAC) until media.record_stop or max_seconds · long-running (job)
+Record the screen and the device's audio until media.record_stop or max_seconds: MP4 (H.264, AAC) on macOS, WebM (VP9, Vorbis, up to 180 s) elsewhere · long-running (job)
 
 | Param | Type | Required | Description |
 |---|---|---|---|
 | `device` | string | yes |  |
-| `path` | string |  | Where to save the MP4 (default `~/Movies/Jidr/<device> <time>.mp4`). |
-| `max_seconds` | integer |  | Stop on its own after this many seconds (default 3600). |
+| `path` | string |  | Where to save the recording: MP4 on macOS (default `~/Movies/Jidr/<device> <time>.mp4`), WebM elsewhere (default `~/Videos/Jidr/<device> <time>.webm`). |
+| `max_seconds` | integer |  | Stop on its own after this many seconds (default 3600; at most 180 off macOS, the emulator's limit). |
 | `fps` | integer |  | Frames per second (default 30). |
-| `audio` | boolean |  | Also record the device's audio (AAC; default true). If the emulator's audio stream fails, the recording goes on without it. |
+| `audio` | boolean |  | Also record the device's audio (AAC; default true). If the emulator's audio stream fails, the recording goes on without it. Off macOS the WebM always has the emulator's audio track. |
 
 #### `media.record_stop`
 
@@ -1863,3 +1863,5 @@ The UI hierarchy as uiautomator XML
 | 0.1 (additive) | #22 (D52): `fingerprint.scenario {device, scenario, finger?}` → `{scenario, finger?, delivered}` (widgets provider). `scenario` is `recognized` or `unrecognized` (a console touch and lift, every API; `finger` defaults to 1 and 10) or `dirty`, `partial`, `insufficient`, `too_fast`, `too_slow` (Android's biometric test session, API 31 and later, an enrolled finger needed; older APIs, a device without a sensor or without an enrolled finger are `usage`; an injector that isn't built is `not_found`). `delivered` says whether an authentication or detection was running (from `dumpsys fingerprint`), `null` when Android doesn't show it. No existing command changed. |
 | 0.1 (additive) | D53, remote hosts phase 1 (MCP and the CLI drive devices only through the daemon): new `input.tap {device, x, y}` → `{tapped: [x, y]}`, `input.swipe {device, x1, y1, x2, y2, duration_ms?}` → `{swiped, duration_ms}`, `input.text {device, text}` → `{typed}` (printable ASCII, `usage` otherwise), `input.screen {device}` → `{width, height}` (screen pixels, rotation applied) and `ui.dump {device}` → `{xml}` for emulators (widgets provider), and `physical.screen {device}` and `physical.ui_dump {device}` for phones, with the same results. `media.screenshot`, `physical.screenshot` and `simulator.screenshot` gain `inline` and `max_size`: `max_size` (16 or more) fits the image in a square of that many pixels (keeping its aspect ratio; smaller images stay as they are), and with `inline: true` nothing is saved and the result is `{png, width, height, screen?}` instead of `{path, width, height}`: `png` is the PNG in base64, `screen` the screen's own size when `max_size` scaled the image. An inline PNG over 3 MB is `usage` (pass `max_size`), and `inline` with `path` is `usage`. Without `inline` and `max_size` nothing changed. |
 | 0.1 (transport) | D54: on Windows the daemon listens on the named pipe `\\.\pipe\jidr-<16 hex digits of the SHA-256 of the lowercased data directory>`, readable and writable only by the current user, remote clients refused, instead of a Unix socket. Framing, methods, results and errors are unchanged. `daemon.status.socket` holds the pipe name there. |
+| 0.1 (additive) | #50 (D55): `input.gamepad.list` and `input.gamepad.connect` read the host's controllers on Linux too (evdev through `gilrs`), not only on macOS. Other hosts still answer `usage`. No params or results changed. |
+| 0.1 (additive) | #50 (D55): `media.record` works off macOS. There the emulator records WebM itself (console `screenrecord`: VP9 video, Vorbis audio, the device's resolution): the default path is `~/Videos/Jidr/<device> <time>.webm`, a given `path` must end in `.webm` (`usage` otherwise), recordings stop at 180 s, the emulator's limit, whatever `max_seconds` asks, and `audio` has no effect. The off-macOS result is `{path, format: "webm", fps, duration_s, width, height, audio: true, max_seconds}` (no `frames`). The macOS result gains `format: "mp4"`. Off macOS `media.record` used to fail with `sdk`. |

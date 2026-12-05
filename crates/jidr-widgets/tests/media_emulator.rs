@@ -155,23 +155,49 @@ async fn media_screenshot_and_five_minute_recording() {
     drop(feed);
     hang_up(&env).await;
 
-    // Recording encodes with AVFoundation (VideoToolbox): macOS only.
-    // Elsewhere it fails with a typed error that says so (#50).
+    // Off macOS the emulator records WebM itself, up to 180 s (D55).
     if !cfg!(target_os = "macos") {
         let err = env
             .client
             .run(
                 "media.record",
-                json!({ "device": env.device, "max_seconds": 1 }),
+                json!({ "device": env.device, "path": env.tmp.path().join("a.mp4"), "max_seconds": 1 }),
                 |_| {},
             )
             .await
             .unwrap_err();
-        assert_eq!(err.code, jidr_core::ErrorCode::Sdk, "{err}");
-        assert!(
-            err.message.contains("not supported on this platform"),
-            "{err}"
+        assert_eq!(err.code, jidr_core::ErrorCode::Usage, "{err}");
+        assert!(err.message.contains(".webm"), "{err}");
+
+        // A path with a space, as the default ones have.
+        let webm = env.tmp.path().join("my recording.webm");
+        let rec = env
+            .run(
+                "media.record",
+                json!({ "path": webm, "max_seconds": 4, "fps": 30 }),
+            )
+            .await;
+        println!("webm recording: {rec}");
+        assert_eq!(rec["format"], "webm", "{rec}");
+        assert_eq!(rec["max_seconds"], 4, "{rec}");
+        let v = probe(&webm, "v");
+        let codec = v["streams"][0]["codec_name"].as_str().unwrap_or_default();
+        assert!(matches!(codec, "vp9" | "vp8"), "{v}");
+        assert_eq!(v["streams"][0]["width"], 720, "{v}");
+        let duration = secs(&v["format"]["duration"]);
+        assert!((3.0..=5.5).contains(&duration), "duration {duration}");
+
+        // Longer than the emulator's 180 s: capped, not refused.
+        let long = env.tmp.path().join("long.webm");
+        let (rec, ()) = tokio::join!(
+            env.run("media.record", json!({ "path": long, "max_seconds": 3600 })),
+            async {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                env.call("media.record_stop", json!({})).await;
+            }
         );
+        assert_eq!(rec["max_seconds"], 180, "{rec}");
+        assert!(long.exists());
         env.stop().await;
         return;
     }

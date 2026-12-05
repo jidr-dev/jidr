@@ -27,11 +27,7 @@ fn test_image() -> ImageRef {
 }
 
 fn gpu() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "host"
-    } else {
-        "swiftshader_indirect"
-    }
+    jidr_backend::default_gpu()
 }
 
 fn free_console_port() -> u16 {

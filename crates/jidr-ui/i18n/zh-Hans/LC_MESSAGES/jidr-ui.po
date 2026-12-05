@@ -29,6 +29,10 @@ msgstr "正在连接守护进程…"
 msgid "Reconnecting to the daemon…"
 msgstr "正在重新连接守护进程…"
 
+#: src/desktop.rs
+msgid "Install zenity or kdialog to type a path here"
+msgstr "请安装 zenity 或 kdialog 以在此输入路径"
+
 #: src/device_form/mod.rs src/wizard/mod.rs
 msgid "Installed · {}"
 msgstr "已安装 · {}"
@@ -566,6 +570,10 @@ msgstr "切换浅色和深色外观"
 #: src/palette/mod.rs ui/settings.slint
 msgid "Appearance"
 msgstr "外观"
+
+#: src/phones.rs
+msgid "Couldn't open a terminal; run: {}"
+msgstr "无法打开终端；请运行：{}"
 
 #: src/player/drop.rs
 msgid "Release to install {}"
@@ -1443,6 +1451,10 @@ msgstr "纬度和经度必须是数字"
 msgid "Choose a GPX or KML route"
 msgstr "选择 GPX 或 KML 路线"
 
+#: src/widgets/gps.rs
+msgid "GPX or KML route"
+msgstr "GPX 或 KML 路线"
+
 #: src/widgets/identity.rs
 msgid "An Android ID is 16 hexadecimal digits (0–9 and a–f)."
 msgstr "Android ID 由 16 位十六进制数字组成（0–9 和 a–f）。"
@@ -1450,6 +1462,10 @@ msgstr "Android ID 由 16 位十六进制数字组成（0–9 和 a–f）。"
 #: src/widgets/mod.rs
 msgid "The game controller was disconnected from this Mac."
 msgstr "游戏控制器已与这台 Mac 断开连接。"
+
+#: src/widgets/mod.rs
+msgid "The game controller was disconnected from this computer."
+msgstr "游戏控制器已与这台电脑断开连接。"
 
 #: src/widgets/mod.rs
 msgid "Nothing was asking for a fingerprint. Open the lock screen or the app's fingerprint prompt first."
@@ -1580,6 +1596,10 @@ msgid "Your Mac has {}."
 msgstr "你的 Mac 有 {}。"
 
 #: ui/device_form.slint
+msgid "This computer has {}."
+msgstr "这台电脑有 {}。"
+
+#: ui/device_form.slint
 msgid "CPU cores"
 msgstr "CPU 核心数"
 
@@ -1653,6 +1673,10 @@ msgid "Hibernating saves a device's whole state; Resume brings it back in second
 msgstr "休眠会保存设备的完整状态；“唤醒”可在几秒内将其恢复。仍然启动可能导致 Mac 使用交换内存而变慢。"
 
 #: ui/forms.slint
+msgid "Hibernating saves a device's whole state; Resume brings it back in seconds. Starting anyway can make the computer swap and slow down."
+msgstr "休眠会保存设备的完整状态；“唤醒”可在几秒内将其恢复。仍然启动可能导致电脑使用交换内存而变慢。"
+
+#: ui/forms.slint
 msgid "Start anyway"
 msgstr "仍然启动"
 
@@ -1672,6 +1696,10 @@ msgstr "接受 Google 的 SDK 许可"
 #: ui/forms.slint ui/wizard.slint
 msgid "Jidr downloads Google's Android Emulator and a system image to your Mac. Google's license applies to those files. Jidr shows it in full, unchanged."
 msgstr "Jidr 会将 Google 的 Android 模拟器和一个系统映像下载到你的 Mac。这些文件受 Google 的许可约束。Jidr 会完整、原样地显示该许可。"
+
+#: ui/forms.slint ui/wizard.slint
+msgid "Jidr downloads Google's Android Emulator and a system image to this computer. Google's license applies to those files. Jidr shows it in full, unchanged."
+msgstr "Jidr 会将 Google 的 Android 模拟器和一个系统映像下载到这台电脑。这些文件受 Google 的许可约束。Jidr 会完整、原样地显示该许可。"
 
 #: ui/forms.slint ui/wizard.slint
 msgid "You reached the end. Accept to continue, or decline to leave the SDK uninstalled."
@@ -1787,8 +1815,8 @@ msgid "Manage snapshots"
 msgstr "管理快照"
 
 #: ui/launcher.slint
-msgid "No snapshots yet. Save one from the device window with ⌘S."
-msgstr "尚无快照。在设备窗口中按 ⌘S 保存快照。"
+msgid "No snapshots yet. Save one from the device window with {}."
+msgstr "尚无快照。在设备窗口中按 {} 保存快照。"
 
 #: ui/launcher.slint
 msgid "Session"
@@ -1834,6 +1862,10 @@ msgstr "Jidr 需要 Google 的 Android 模拟器和一个系统映像才能创�
 #: ui/launcher.slint
 msgid "Find an Android SDK on this Mac, or install one"
 msgstr "在这台 Mac 上查找 Android SDK，或安装一个"
+
+#: ui/launcher.slint
+msgid "Find an Android SDK on this computer, or install one"
+msgstr "在这台电脑上查找 Android SDK，或安装一个"
 
 #: ui/launcher.slint
 msgid "Read and accept Google's SDK license"
@@ -2060,6 +2092,10 @@ msgid "System follows the order of your Mac's preferred languages."
 msgstr "“系统”会按照 Mac 偏好语言的顺序选择。"
 
 #: ui/settings.slint
+msgid "System follows your desktop's language."
+msgstr "“系统”会使用你桌面环境的语言。"
+
+#: ui/settings.slint
 msgid "Save a quick-boot snapshot when a device stops"
 msgstr "设备停止时保存快速启动快照"
 
@@ -2094,6 +2130,10 @@ msgstr "更改…"
 #: ui/settings.slint
 msgid "Show in Finder"
 msgstr "在访达中显示"
+
+#: ui/settings.slint
+msgid "Open folder"
+msgstr "打开文件夹"
 
 #: ui/settings.slint ui/shell.slint
 msgid "Devices"
@@ -2152,6 +2192,10 @@ msgid "Version {} · macOS 14+ · Apple Silicon"
 msgstr "版本 {} · macOS 14+ · Apple 芯片"
 
 #: ui/settings.slint
+msgid "Version {} · Linux x86_64"
+msgstr "版本 {} · Linux x86_64"
+
+#: ui/settings.slint
 msgid "Check for updates"
 msgstr "检查更新"
 
@@ -2176,8 +2220,16 @@ msgid "Magisk, downloaded on your Mac"
 msgstr "Magisk，在你的 Mac 上下载"
 
 #: ui/settings.slint
+msgid "Magisk, downloaded on this computer"
+msgstr "Magisk，在这台电脑上下载"
+
+#: ui/settings.slint
 msgid "Android Emulator and system images, downloaded on your Mac"
 msgstr "Android 模拟器和系统映像，在你的 Mac 上下载"
+
+#: ui/settings.slint
+msgid "Android Emulator and system images, downloaded on this computer"
+msgstr "Android 模拟器和系统映像，在这台电脑上下载"
 
 #: ui/settings.slint
 msgid "Android SDK License"
@@ -2239,8 +2291,8 @@ msgid "Commands and devices"
 msgstr "命令和设备"
 
 #: ui/shell.slint
-msgid "No devices yet. Create one with ⌘N."
-msgstr "尚无设备。按 ⌘N 创建。"
+msgid "No devices yet. Create one with {}."
+msgstr "尚无设备。按 {} 创建。"
 
 #: ui/shell.slint
 msgid "No devices yet. They appear here once the SDK is ready."
@@ -2437,6 +2489,10 @@ msgstr "HTTP(S) 流量将通过 {}。对于 HTTPS，请在“更多 › 开发�
 #: ui/widgets/panels.slint
 msgid "Off. 10.0.2.2 is this Mac; Burp and mitmproxy listen on 8080."
 msgstr "关闭。10.0.2.2 即这台 Mac；Burp 和 mitmproxy 监听 8080 端口。"
+
+#: ui/widgets/panels.slint
+msgid "Off. 10.0.2.2 is this computer; Burp and mitmproxy listen on 8080."
+msgstr "关闭。10.0.2.2 即这台电脑；Burp 和 mitmproxy 监听 8080 端口。"
 
 #: ui/widgets/panels.slint
 msgid "Rotation"
@@ -2678,12 +2734,20 @@ msgid "Copies a folder on this Mac to the device and keeps it up to date, deleti
 msgstr "将此 Mac 上的文件夹复制到设备并保持最新，包括删除操作。跳过 .git 和 node_modules。"
 
 #: ui/widgets/panels.slint
+msgid "Copies a folder on this computer to the device and keeps it up to date, deletions included. Skips .git and node_modules."
+msgstr "将这台电脑上的文件夹复制到设备并保持最新，包括删除操作。跳过 .git 和 node_modules。"
+
+#: ui/widgets/panels.slint
 msgid "Game controller"
 msgstr "游戏控制器"
 
 #: ui/widgets/panels.slint
 msgid "Use this Mac's controller"
 msgstr "使用这台 Mac 的游戏控制器"
+
+#: ui/widgets/panels.slint
+msgid "Use this computer's controller"
+msgstr "使用这台电脑的游戏控制器"
 
 #: ui/widgets/panels.slint
 msgid "Android sees an Xbox 360 controller."
@@ -2744,6 +2808,10 @@ msgstr "已找到 Android SDK"
 #: ui/wizard.slint
 msgid "No Android SDK on this Mac"
 msgstr "这台 Mac 上没有 Android SDK"
+
+#: ui/wizard.slint
+msgid "No Android SDK on this computer"
+msgstr "这台电脑上没有 Android SDK"
 
 #: ui/wizard.slint
 msgid "Downloaded"

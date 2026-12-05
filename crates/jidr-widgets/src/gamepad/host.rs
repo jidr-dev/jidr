@@ -1,5 +1,5 @@
 //! The game controllers on this machine, read with `gilrs` (IOKit on
-//! macOS). Other hosts are refused for now: `gilrs` needs libudev on Linux.
+//! macOS, evdev and libudev on Linux, #50). Other hosts are refused for now.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -45,18 +45,20 @@ pub fn pick(all: &[Controller], id: Option<usize>) -> JidrResult<Controller> {
     })
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use imp::{list, open};
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub use unsupported::{list, open};
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod unsupported {
     use super::*;
 
     fn refuse() -> jidr_core::JidrError {
-        jidr_core::JidrError::usage("game controllers can only be forwarded from macOS for now")
+        jidr_core::JidrError::usage(
+            "game controllers can only be forwarded from macOS and Linux for now",
+        )
     }
 
     pub fn list() -> JidrResult<Vec<Controller>> {
@@ -72,7 +74,7 @@ mod unsupported {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod imp {
     use std::sync::atomic::Ordering;
     use std::time::Duration;

@@ -43,12 +43,15 @@ pub struct Case {
 pub fn apply<C: ComponentHandle>(c: &C, v: Variant)
 where
     for<'a> Theme<'a>: slint::Global<'a, C>,
+    for<'a> crate::Platform<'a>: slint::Global<'a, C>,
 {
     // Slint loads its bundled translations with the first component and
     // picks the machine's locale; select the snapshot's language instead.
     let lang = i18n::current();
     i18n::set(lang);
     i18n::theme(c);
+    // Snapshots show the macOS window on every host.
+    c.global::<crate::Platform>().set_mac(true);
     let theme = c.global::<Theme>();
     theme.set_dark(v != Variant::Light);
     theme.set_rtl(v == Variant::Rtl || lang.rtl());

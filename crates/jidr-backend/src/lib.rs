@@ -60,7 +60,8 @@ pub struct LaunchOptions {
     pub snapshot: Option<String>,
     /// `-wipe-data`.
     pub wipe: bool,
-    /// `-gpu` mode; `None` = `host` on macOS (ADR-0001), `swiftshader_indirect` elsewhere.
+    /// `-gpu` mode; `None` = [`default_gpu`], with one [`SOFTWARE_GPU`]
+    /// retry when `host` fails to start.
     pub gpu: Option<String>,
     /// `-camera-back`: `emulated`, `virtualscene`, `none` or `webcamN` (R7, D36).
     pub camera_back: Option<String>,
@@ -102,11 +103,28 @@ pub fn valid_camera(v: &str) -> bool {
             .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
 }
 
+/// The software renderer: no GL or Vulkan drivers needed. It replaces
+/// `swiftshader_indirect`, deprecated since emulator 36.4.9 (#50).
+pub const SOFTWARE_GPU: &str = "swiftshader";
+
+/// The `-gpu` mode used when a launch doesn't pick one: [`gpu_for`] this
+/// host, with a display when `DISPLAY` or `WAYLAND_DISPLAY` is set.
 pub fn default_gpu() -> &'static str {
-    if cfg!(target_os = "macos") {
+    let display = ["DISPLAY", "WAYLAND_DISPLAY"]
+        .iter()
+        .any(|v| std::env::var_os(v).is_some_and(|s| !s.is_empty()));
+    gpu_for(std::env::consts::OS, display)
+}
+
+/// `host` on macOS (ADR-0001) and on desktops with a display, where the
+/// GPU drivers are real; [`SOFTWARE_GPU`] on headless hosts such as
+/// servers and CI. A `host` launch that fails on the GPU is retried once
+/// in software (D55).
+pub fn gpu_for(os: &str, display: bool) -> &'static str {
+    if os == "macos" || display {
         "host"
     } else {
-        "swiftshader_indirect"
+        SOFTWARE_GPU
     }
 }
 
@@ -239,6 +257,23 @@ mod tests {
         for bad in ["webcam", "webcamX", "front", "", "webcam0; rm"] {
             assert!(!valid_camera(bad), "{bad}");
         }
+    }
+
+    /// Regression (#50): off macOS the default was `swiftshader_indirect`,
+    /// deprecated since emulator 36.4.9, even on desktops with a GPU.
+    #[test]
+    fn the_default_gpu_is_host_with_a_display_and_software_without() {
+        assert_eq!(gpu_for("macos", false), "host");
+        assert_eq!(gpu_for("macos", true), "host");
+        assert_eq!(gpu_for("linux", true), "host");
+        assert_eq!(gpu_for("linux", false), "swiftshader");
+        assert_eq!(SOFTWARE_GPU, "swiftshader");
+        for os in ["macos", "linux", "windows"] {
+            for display in [false, true] {
+                assert!(!gpu_for(os, display).contains("indirect"));
+            }
+        }
+        assert!(!default_gpu().contains("indirect"));
     }
 
     #[test]

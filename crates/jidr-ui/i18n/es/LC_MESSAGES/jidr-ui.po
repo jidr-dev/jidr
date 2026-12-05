@@ -29,6 +29,10 @@ msgstr "Conectando con el daemon…"
 msgid "Reconnecting to the daemon…"
 msgstr "Reconectando con el daemon…"
 
+#: src/desktop.rs
+msgid "Install zenity or kdialog to type a path here"
+msgstr "Instala zenity o kdialog para escribir una ruta aquí"
+
 #: src/device_form/mod.rs src/wizard/mod.rs
 msgid "Installed · {}"
 msgstr "Instalado · {}"
@@ -575,6 +579,10 @@ msgstr "Alternar claro y oscuro"
 #: src/palette/mod.rs ui/settings.slint
 msgid "Appearance"
 msgstr "Apariencia"
+
+#: src/phones.rs
+msgid "Couldn't open a terminal; run: {}"
+msgstr "No se pudo abrir una terminal; ejecuta: {}"
 
 #: src/player/drop.rs
 msgid "Release to install {}"
@@ -1458,6 +1466,10 @@ msgstr "La latitud y la longitud deben ser números"
 msgid "Choose a GPX or KML route"
 msgstr "Elige una ruta GPX o KML"
 
+#: src/widgets/gps.rs
+msgid "GPX or KML route"
+msgstr "Ruta GPX o KML"
+
 #: src/widgets/identity.rs
 msgid "An Android ID is 16 hexadecimal digits (0–9 and a–f)."
 msgstr "Un Android ID tiene 16 dígitos hexadecimales (0–9 y a–f)."
@@ -1465,6 +1477,10 @@ msgstr "Un Android ID tiene 16 dígitos hexadecimales (0–9 y a–f)."
 #: src/widgets/mod.rs
 msgid "The game controller was disconnected from this Mac."
 msgstr "El mando se desconectó de este Mac."
+
+#: src/widgets/mod.rs
+msgid "The game controller was disconnected from this computer."
+msgstr "El mando se desconectó de este ordenador."
 
 #: src/widgets/mod.rs
 msgid "Nothing was asking for a fingerprint. Open the lock screen or the app's fingerprint prompt first."
@@ -1600,6 +1616,10 @@ msgid "Your Mac has {}."
 msgstr "Tu Mac tiene {}."
 
 #: ui/device_form.slint
+msgid "This computer has {}."
+msgstr "Este ordenador tiene {}."
+
+#: ui/device_form.slint
 msgid "CPU cores"
 msgstr "Núcleos de CPU"
 
@@ -1672,6 +1692,10 @@ msgid "Hibernating saves a device's whole state; Resume brings it back in second
 msgstr "Al hibernar se guarda todo el estado del dispositivo; Reanudar lo recupera en segundos. Iniciar igualmente puede hacer que el Mac use swap y vaya más lento."
 
 #: ui/forms.slint
+msgid "Hibernating saves a device's whole state; Resume brings it back in seconds. Starting anyway can make the computer swap and slow down."
+msgstr "Al hibernar se guarda todo el estado del dispositivo; Reanudar lo recupera en segundos. Iniciar igualmente puede hacer que el ordenador use swap y vaya más lento."
+
+#: ui/forms.slint
 msgid "Start anyway"
 msgstr "Iniciar igualmente"
 
@@ -1692,6 +1716,10 @@ msgstr "Aceptar la licencia del SDK de Google"
 #: ui/forms.slint ui/wizard.slint
 msgid "Jidr downloads Google's Android Emulator and a system image to your Mac. Google's license applies to those files. Jidr shows it in full, unchanged."
 msgstr "Jidr descarga en tu Mac el Android Emulator de Google y una imagen del sistema. La licencia de Google se aplica a esos archivos. Jidr la muestra completa y sin cambios."
+
+#: ui/forms.slint ui/wizard.slint
+msgid "Jidr downloads Google's Android Emulator and a system image to this computer. Google's license applies to those files. Jidr shows it in full, unchanged."
+msgstr "Jidr descarga en este ordenador el Android Emulator de Google y una imagen del sistema. La licencia de Google se aplica a esos archivos. Jidr la muestra completa y sin cambios."
 
 #: ui/forms.slint ui/wizard.slint
 msgid "You reached the end. Accept to continue, or decline to leave the SDK uninstalled."
@@ -1806,8 +1834,8 @@ msgid "Manage snapshots"
 msgstr "Gestionar instantáneas"
 
 #: ui/launcher.slint
-msgid "No snapshots yet. Save one from the device window with ⌘S."
-msgstr "Aún no hay instantáneas. Guarda una desde la ventana del dispositivo con ⌘S."
+msgid "No snapshots yet. Save one from the device window with {}."
+msgstr "Aún no hay instantáneas. Guarda una desde la ventana del dispositivo con {}."
 
 #: ui/launcher.slint
 msgid "Session"
@@ -1852,6 +1880,10 @@ msgstr "Jidr necesita el Android Emulator de Google y una imagen del sistema par
 #: ui/launcher.slint
 msgid "Find an Android SDK on this Mac, or install one"
 msgstr "Buscar un SDK de Android en este Mac o instalar uno"
+
+#: ui/launcher.slint
+msgid "Find an Android SDK on this computer, or install one"
+msgstr "Buscar un SDK de Android en este ordenador o instalar uno"
 
 #: ui/launcher.slint
 msgid "Read and accept Google's SDK license"
@@ -2078,6 +2110,10 @@ msgid "System follows the order of your Mac's preferred languages."
 msgstr "«Sistema» sigue el orden de los idiomas preferidos de tu Mac."
 
 #: ui/settings.slint
+msgid "System follows your desktop's language."
+msgstr "«Sistema» sigue el idioma de tu escritorio."
+
+#: ui/settings.slint
 msgid "Save a quick-boot snapshot when a device stops"
 msgstr "Guardar una instantánea de arranque rápido al detener un dispositivo"
 
@@ -2112,6 +2148,10 @@ msgstr "Cambiar…"
 #: ui/settings.slint
 msgid "Show in Finder"
 msgstr "Mostrar en Finder"
+
+#: ui/settings.slint
+msgid "Open folder"
+msgstr "Abrir carpeta"
 
 #: ui/settings.slint ui/shell.slint
 msgid "Devices"
@@ -2170,6 +2210,10 @@ msgid "Version {} · macOS 14+ · Apple Silicon"
 msgstr "Versión {} · macOS 14+ · Apple Silicon"
 
 #: ui/settings.slint
+msgid "Version {} · Linux x86_64"
+msgstr "Versión {} · Linux x86_64"
+
+#: ui/settings.slint
 msgid "Check for updates"
 msgstr "Buscar actualizaciones"
 
@@ -2194,8 +2238,16 @@ msgid "Magisk, downloaded on your Mac"
 msgstr "Magisk, descargado en tu Mac"
 
 #: ui/settings.slint
+msgid "Magisk, downloaded on this computer"
+msgstr "Magisk, descargado en este ordenador"
+
+#: ui/settings.slint
 msgid "Android Emulator and system images, downloaded on your Mac"
 msgstr "Android Emulator e imágenes del sistema, descargados en tu Mac"
+
+#: ui/settings.slint
+msgid "Android Emulator and system images, downloaded on this computer"
+msgstr "Android Emulator e imágenes del sistema, descargados en este ordenador"
 
 #: ui/settings.slint
 msgid "Android SDK License"
@@ -2257,8 +2309,8 @@ msgid "Commands and devices"
 msgstr "Comandos y dispositivos"
 
 #: ui/shell.slint
-msgid "No devices yet. Create one with ⌘N."
-msgstr "Aún no hay dispositivos. Crea uno con ⌘N."
+msgid "No devices yet. Create one with {}."
+msgstr "Aún no hay dispositivos. Crea uno con {}."
 
 #: ui/shell.slint
 msgid "No devices yet. They appear here once the SDK is ready."
@@ -2455,6 +2507,10 @@ msgstr "El tráfico HTTP(S) pasa por {}. Para HTTPS, confía en la CA del proxy 
 #: ui/widgets/panels.slint
 msgid "Off. 10.0.2.2 is this Mac; Burp and mitmproxy listen on 8080."
 msgstr "Desactivado. 10.0.2.2 es este Mac; Burp y mitmproxy escuchan en el 8080."
+
+#: ui/widgets/panels.slint
+msgid "Off. 10.0.2.2 is this computer; Burp and mitmproxy listen on 8080."
+msgstr "Desactivado. 10.0.2.2 es este ordenador; Burp y mitmproxy escuchan en el 8080."
 
 #: ui/widgets/panels.slint
 msgid "Rotation"
@@ -2695,12 +2751,20 @@ msgid "Copies a folder on this Mac to the device and keeps it up to date, deleti
 msgstr "Copia una carpeta de este Mac al dispositivo y la mantiene al día, borrados incluidos. Omite .git y node_modules."
 
 #: ui/widgets/panels.slint
+msgid "Copies a folder on this computer to the device and keeps it up to date, deletions included. Skips .git and node_modules."
+msgstr "Copia una carpeta de este ordenador al dispositivo y la mantiene al día, borrados incluidos. Omite .git y node_modules."
+
+#: ui/widgets/panels.slint
 msgid "Game controller"
 msgstr "Mando de juegos"
 
 #: ui/widgets/panels.slint
 msgid "Use this Mac's controller"
 msgstr "Usar el mando de este Mac"
+
+#: ui/widgets/panels.slint
+msgid "Use this computer's controller"
+msgstr "Usar el mando de este ordenador"
 
 #: ui/widgets/panels.slint
 msgid "Android sees an Xbox 360 controller."
@@ -2761,6 +2825,10 @@ msgstr "Se encontró un SDK de Android"
 #: ui/wizard.slint
 msgid "No Android SDK on this Mac"
 msgstr "No hay ningún SDK de Android en este Mac"
+
+#: ui/wizard.slint
+msgid "No Android SDK on this computer"
+msgstr "No hay ningún SDK de Android en este ordenador"
 
 #: ui/wizard.slint
 msgid "Downloaded"

@@ -128,7 +128,7 @@ const en = {
     size: (mb: string) => `${mb} MB`,
     sha: "SHA-256",
     all: "All releases and notes on GitHub",
-    linux: "On x86_64 Linux? Get the headless CLI and MCP server (no desktop app yet)",
+    linux: "On x86_64 Linux? Get the desktop app as an AppImage, a .deb or a tarball",
   },
   copy: { label: "Copy", done: "Copied" },
   docs: {
@@ -295,7 +295,7 @@ const ar: Strings = {
     size: (mb: string) => `${mb} MB`,
     sha: "SHA-256",
     all: "كل الإصدارات وملاحظاتها على GitHub",
-    linux: "على لينكس x86_64؟ نزّل أداة سطر الأوامر وخادم MCP (من دون تطبيق سطح المكتب حاليًا)",
+    linux: "على لينكس x86_64؟ نزّل تطبيق سطح المكتب بصيغة AppImage أو ‎.deb أو أرشيف tar",
   },
   copy: { label: "نسخ", done: "نُسخ" },
   docs: {

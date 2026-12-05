@@ -281,6 +281,11 @@ impl Bridge {
             }
             p.screen = cache.screens.get(&p.serial).copied().flatten();
         }
+        // iOS simulators are macOS-only (D50): elsewhere the section stays
+        // hidden without asking the daemon.
+        if cache.sims.is_none() && !cfg!(target_os = "macos") {
+            cache.sims = Some(Vec::new());
+        }
         if cache.sims.is_none() {
             let all: Vec<jidr_core::Simulator> = c
                 .call_as("simulator.list", json!({}))

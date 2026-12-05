@@ -44,9 +44,15 @@ You need macOS 14 or later on Apple Silicon, and about 10 GB of free disk space 
 
 On first launch the app finds or downloads the Android SDK and a system image, after you accept Google's license.
 
-### Linux (headless)
+### Linux
 
-On x86_64 Linux with KVM, Jidr ships as the `jidr` binary: the CLI, the daemon and the MCP server, with x86_64 system images. Download `jidr-<version>-x86_64-unknown-linux-gnu.tar.gz` from the [latest release](https://github.com/jidr-dev/jidr/releases/latest), unpack it and link `jidr` onto your `PATH`. The desktop app is macOS-only for now, and screen recording of a device isn't available on Linux yet. [docs/cli.md](docs/cli.md#linux-headless) has the steps, the KVM setup and what differs from the Mac. Windows is tracked in [#50](https://github.com/jidr-dev/jidr/issues/50). iOS simulators need a Mac with Xcode.
+On x86_64 Linux with KVM, Jidr ships the desktop app and the `jidr` binary (the CLI, the daemon and the MCP server), with x86_64 system images. From the [latest release](https://github.com/jidr-dev/jidr/releases/latest), take one of:
+
+- **AppImage:** `Jidr-<version>-x86_64.AppImage`. Make it executable and run it.
+- **Debian and Ubuntu:** `jidr_<version>_amd64.deb`. Install it with `sudo apt install ./jidr_<version>_amd64.deb`; it puts `jidr` and `jidr-gui` on your `PATH` and Jidr in your app menu.
+- **Tarball:** `jidr-<version>-x86_64-unknown-linux-gnu.tar.gz`, for any distribution with glibc 2.35 or later.
+
+The app uses your desktop's title bar and shortcuts with Ctrl. Screen recordings are WebM and stop at 180 s, the emulator's limit. [docs/cli.md](docs/cli.md#linux) has the steps, the KVM setup and what differs from the Mac. Windows is tracked in [#50](https://github.com/jidr-dev/jidr/issues/50). iOS simulators need a Mac with Xcode.
 
 ## Quick start (CLI)
 

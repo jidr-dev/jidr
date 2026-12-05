@@ -255,20 +255,16 @@ pub fn map_click(ctx: &Rc<Ctx>, device: uuid::Uuid, nx: f32, ny: f32) {
     set_location(ctx, device);
 }
 
-/// Asks for a GPX/KML file with the macOS file chooser.
+/// Asks for a GPX/KML route file.
 pub fn choose_file() -> Option<PathBuf> {
-    let prompt = crate::i18n::applescript_string(&tr!("Choose a GPX or KML route"));
-    let out = std::process::Command::new("osascript")
-        .args([
-            "-e",
-            &format!(
-                "POSIX path of (choose file with prompt {prompt} of type {{\"gpx\", \"kml\", \"public.xml\", \"com.topografix.gpx\"}})"
-            ),
-        ])
-        .output()
-        .ok()?;
-    let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!p.is_empty()).then(|| PathBuf::from(p))
+    crate::desktop::choose_file(
+        &tr!("Choose a GPX or KML route"),
+        crate::desktop::Filter {
+            name: &tr!("GPX or KML route"),
+            extensions: &["gpx", "kml"],
+            mac_types: &["public.xml", "com.topografix.gpx"],
+        },
+    )
 }
 
 /// Starts replaying `path`; progress lands in the view model.
