@@ -184,6 +184,7 @@ export struct PaletteItem {
     kind: PaletteKind,
     title: string,
     subtitle: string,
+    /// The key after ⌘ (or Ctrl+), e.g. "N"; empty for none.
     kbd: string,
     /// Opaque action id handled in Rust.
     action: string,

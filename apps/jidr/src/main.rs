@@ -16,8 +16,8 @@ use std::time::Duration;
 use clap::{CommandFactory, Parser};
 use cli::{
     AudioCmd, BaseCmd, CacheCmd, CertCmd, Cli, Cmd, DaemonCmd, DeviceCmd, FingerCmd, GamepadCmd,
-    Hardware, ImageCmd, JobsCmd, NetworkCmd, PoolCmd, ProfileCmd, ProxyCmd, RootCmd, SdkCmd,
-    Selection, SettingsCmd, SnapshotCmd, SyncCmd,
+    Hardware, ImageCmd, InputCmd, JobsCmd, NetworkCmd, PoolCmd, ProfileCmd, ProxyCmd, RootCmd,
+    SdkCmd, Selection, SettingsCmd, SnapshotCmd, SyncCmd,
 };
 use jidr_client::{Client, SpawnOptions};
 use jidr_core::{ErrorCode, JidrError, JidrPaths, JidrResult, Job, JobState};
@@ -164,6 +164,60 @@ async fn follow(
             .with_data(json!({ "job": job })));
         }
     }
+}
+
+/// `jidr input …`: touch, keys, text and the UI tree of a running device.
+async fn input(c: &Client, out: Out, cmd: InputCmd) -> JidrResult<()> {
+    match cmd {
+        InputCmd::Tap { device, x, y } => {
+            let v = exec(
+                c,
+                out,
+                "input.tap",
+                json!({ "device": device, "x": x, "y": y }),
+            )
+            .await?;
+            out.ok(&v, |_| String::new());
+        }
+        InputCmd::Swipe {
+            device,
+            x1,
+            y1,
+            x2,
+            y2,
+            ms,
+        } => {
+            let mut p = json!({ "device": device, "x1": x1, "y1": y1, "x2": x2, "y2": y2 });
+            if let Some(ms) = ms {
+                p["duration_ms"] = json!(ms);
+            }
+            let v = exec(c, out, "input.swipe", p).await?;
+            out.ok(&v, |_| String::new());
+        }
+        InputCmd::Text { device, text } => {
+            let v = exec(
+                c,
+                out,
+                "input.text",
+                json!({ "device": device, "text": text }),
+            )
+            .await?;
+            out.ok(&v, |_| String::new());
+        }
+        InputCmd::Key { device, key } => {
+            let v = exec(c, out, "key.press", json!({ "device": device, "key": key })).await?;
+            out.ok(&v, |_| String::new());
+        }
+        InputCmd::Screen { device } => {
+            let v = exec(c, out, "input.screen", json!({ "device": device })).await?;
+            out.ok(&v, output::screen_size);
+        }
+        InputCmd::Tree { device } => {
+            let v = exec(c, out, "ui.dump", json!({ "device": device })).await?;
+            out.ok(&v, |v| v["xml"].as_str().unwrap_or_default().to_string());
+        }
+    }
+    Ok(())
 }
 
 /// Calls a method and follows its job if it starts one.
@@ -1081,6 +1135,7 @@ async fn dispatch(c: &Client, cmd: Cmd, out: Out) -> JidrResult<()> {
                 }
             });
         }
+        Cmd::Input { cmd } => input(c, out, cmd).await?,
         Cmd::Gamepad {
             cmd: GamepadCmd::List,
         } => {

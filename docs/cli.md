@@ -20,17 +20,22 @@ In CI, add `--json` and check the exit code:
 jidr --json device start Phone --timeout 300 || exit $?
 ```
 
-## Linux (headless)
+## Linux
 
-On x86_64 Linux, Jidr ships as the `jidr` binary alone: the CLI, the daemon and the MCP server, with no desktop app. The desktop app is macOS-only for now (D49, #50). Everything above works the same way.
+On x86_64 Linux, Jidr ships the desktop app (`jidr-gui`) and the `jidr` binary: the CLI, the daemon and the MCP server (D49, D55). Everything above works the same way.
 
 You need:
 
 - an x86_64 machine with glibc 2.35 or later (Ubuntu 22.04, Debian 12, Fedora 36 or newer);
 - KVM (see below);
-- about 10 GB of free disk space for the SDK and one system image.
+- about 10 GB of free disk space for the SDK and one system image;
+- for the app, a desktop session (X11 or Wayland). File pickers use the XDG desktop portal (`xdg-desktop-portal` and your desktop's backend), and "type a path" prompts use `zenity` or `kdialog`.
 
-Install the tarball from the [latest release](https://github.com/jidr-dev/jidr/releases/latest):
+The [latest release](https://github.com/jidr-dev/jidr/releases/latest) has three packages, each with a `.sha256`:
+
+- **AppImage** (`Jidr-<version>-x86_64.AppImage`): `chmod +x` it and run it. The first run copies `jidr` and the on-device helper to `~/.local/share/Jidr/appimage/<version>`, so the daemon keeps running after the app quits; use that `jidr` for the CLI and MCP.
+- **`.deb`** (`jidr_<version>_amd64.deb`, Debian and Ubuntu): `sudo apt install ./jidr_<version>_amd64.deb`. It installs to `/usr/lib/jidr`, links `jidr` and `jidr-gui` into `/usr/bin`, and adds Jidr to the app menu.
+- **Tarball**, for any distribution:
 
 ```bash
 version=X.Y.Z   # the latest release, without the v
@@ -41,10 +46,12 @@ sha256sum --check $name.tar.gz.sha256
 mkdir -p ~/.local/opt ~/.local/bin
 tar -xzf $name.tar.gz -C ~/.local/opt
 ln -sf ~/.local/opt/$name/jidr ~/.local/bin/jidr
+ln -sf ~/.local/opt/$name/jidr-gui ~/.local/bin/jidr-gui
+cp -r ~/.local/opt/$name/share/. ~/.local/share/   # Jidr in the app menu
 jidr --version
 ```
 
-Link `jidr` onto your `PATH`, don't copy it on its own: the daemon finds the on-device helper in `helper/` next to the binary's real path. `~/.local/bin` is on the `PATH` of most distributions; if it isn't, add it. To upgrade, unpack the new release the same way and run the `ln -sf` line again; if a daemon of the old version is still running, the next command says so and `--restart-stale` replaces it.
+Link `jidr` and `jidr-gui` onto your `PATH`, don't copy them on their own: the daemon finds the on-device helper in `helper/` next to the binary's real path, and the app finds `jidr` next to its own. `~/.local/bin` is on the `PATH` of most distributions; if it isn't, add it. To upgrade, unpack the new release the same way and run the `ln -sf` line again; if a daemon of the old version is still running, the next command says so and `--restart-stale` replaces it.
 
 **KVM.** The emulator needs hardware virtualization through `/dev/kvm`:
 
@@ -63,9 +70,9 @@ jidr device create Phone --image 35
 jidr device start Phone
 ```
 
-**What's different from the Mac.** Devices render in software (`-gpu swiftshader_indirect`), so they need no GL drivers. Screen recording of a device (`media.record`) isn't available yet: it fails with exit code 6 and says so. Screenshots work, and so does `phone record` for USB phones. Logs are in `~/.local/share/Jidr/logs`.
+**What's different from the Mac.** The app uses your desktop's title bar, and shortcuts use Ctrl where the Mac uses ⌘. iOS simulators need a Mac, so their section isn't there. Devices render in software (`-gpu swiftshader`) on a host without a display, so they need no GL drivers. With a display (`DISPLAY` or `WAYLAND_DISPLAY`) they use the host GPU, and fall back to `swiftshader` once if it fails. Screen recordings of a device (`jidr record`, `media.record`) are WebM (VP9 video, Vorbis audio) made by the emulator itself, saved to `~/Videos/Jidr`, and stop at 180 s, the emulator's limit. A `-o` path must end in `.webm`. Screenshots work as on the Mac, and so does `phone record` for USB phones. Game controllers work if your user can read their `/dev/input/event*` device, as desktop sessions allow. USB phones need the usual udev rules (`android-sdk-platform-tools-common` on Debian and Ubuntu). Logs are in `~/.local/share/Jidr/logs`.
 
-**MCP.** Add Jidr to Claude Code with `claude mcp add jidr -- jidr mcp` (or the full path, `~/.local/bin/jidr`, if Claude Code doesn't see your `PATH`). The `.mcpb` bundle for Claude Desktop is macOS-only. See [mcp.md](mcp.md).
+**MCP.** Add Jidr to Claude Code with `claude mcp add jidr -- jidr mcp` (or the full path, `~/.local/bin/jidr`, if Claude Code doesn't see your `PATH`). The `.mcpb` bundle for Claude Desktop is macOS-only, since Claude Desktop has no official Linux build. See [mcp.md](mcp.md).
 
 ## Commands
 
@@ -84,11 +91,12 @@ jidr device start Phone
 | `logcat <name> [-n N] [--filter spec…] [-f] [--clear]` | Dump, follow (`-f`) or clear the log. |
 | `flash <name> <zip>` | Flash a zip (`file.flash`, ADR-0004). A Magisk or Zygisk module installs on a running Full-root device, which reboots; Jidr then checks that Magisk loaded it. Recovery (TWRP, GApps), Riru and OTA/factory image zips are refused with exit 2 and the reason; a module zip with `module.prop` in a subfolder or an invalid id is refused with the fix. A module on a device without Full root, and any other zip, is copied to `/sdcard/Download`. See [root.md](root.md#flashable-zips). |
 | `phone list`, `phone details <phone>` | USB phones adb sees (USB debugging on, #92): serial, state (`ready`, `unauthorized`, `offline`, `no_permissions`…), model, Android version and battery; `details` adds the screen size. A phone that isn't ready gets a hint (unlock it and tap Allow on the USB debugging prompt…). See [Phones](#phones). |
-| `record <name> [-o path] [--seconds N] [--fps N] [--no-audio]` | Record a running device's screen and audio to MP4 (H.264 + AAC, `media.record`, default `~/Movies/Jidr`) until Ctrl-C or `--seconds` (default 3600). The audio is what the device plays, from the emulator (48 kHz stereo), with silence while it plays nothing. `--no-audio` records video only; a device that starts with `-no-audio` (the `agent-lean` profile) or an audio stream that fails also gives a video-only file, and the result says `no audio`. macOS only. |
+| `record <name> [-o path] [--seconds N] [--fps N] [--no-audio]` | Record a running device's screen and audio to MP4 (H.264 + AAC, `media.record`, default `~/Movies/Jidr`) until Ctrl-C or `--seconds` (default 3600). On Linux it's WebM (VP9 + Vorbis, default `~/Videos/Jidr`), made by the emulator and stopped at 180 s; there `--no-audio` has no effect. The audio is what the device plays, from the emulator (48 kHz stereo), with silence while it plays nothing. `--no-audio` records video only; a device that starts with `-no-audio` (the `agent-lean` profile) or an audio stream that fails also gives a video-only file, and the result says `no audio`. |
 | `phone screenshot <phone> [-o path]`, `phone record <phone> [-o path] [--seconds N]` | A PNG of the screen (default `~/Pictures/Jidr`), or an MP4 (`screenrecord`, default `~/Movies/Jidr`) until Ctrl-C or `--seconds` (Android stops it at 180 s). |
 | `phone install <phone> <apk> [--no-replace] [--grant] [--downgrade]`, `phone push <phone> <local> [remote]`, `phone pull <phone> <remote> <local>` | Apps and files, as `install`, `push` and `pull` do for devices. |
 | `phone logcat <phone> [-n N] [--filter spec…] [-f]`, `phone shell <phone> [command…]`, `phone reboot <phone>` | The log, a shell command (an interactive `adb shell` without one; exit 1 when the command fails) and a reboot. |
 | `phone tap <phone> <x> <y>`, `phone swipe <phone> <x1> <y1> <x2> <y2> [--ms N]`, `phone key <phone> <key>`, `phone text <phone> <text>` | Input in screen pixels; keys as `back`, `home`, `recents`, `power`, `volume_up`, `enter`, a W3C name or a `KEYCODE_*`. |
+| `phone screen <phone>`, `phone tree <phone>` | The screen size with the current rotation applied (`physical.screen`), and the UI hierarchy as uiautomator XML (`physical.ui_dump`). |
 | `image list [--installed]`, `image install <img> [--accept-licenses]` | System images, API 29–37 (D23). `image list` prints each one as the `<img>` that `install` and `device create` take, e.g. `37.0:google_apis`. Previews (`-betaN`) aren't listed. When an image needs a newer emulator than the one in use (Android 17 needs 37.2), `image install` downloads it into Jidr's SDK too. |
 | `profile list` | Built-in hardware profiles (D24). `agent-lean` (720×1280, 2 GB, 2 cores, no audio or cameras) costs ~4 GB of host RAM instead of ~7.6 GB. |
 | `budget` | Host RAM, the device budget (`settings set --budget-percent`, 75% by default) and what each running device is expected to use and uses now (D42). Booted iOS simulators count too, at the larger of 1 GB slim or 4 GB stock and their measured footprint (D51), so slim ones leave room for more. |
@@ -108,6 +116,8 @@ jidr device start Phone
 | `identity <name> [--android-id id]` | Without `--android-id`, show the device's Android ID and IMEI (`identity.get`, no root needed). `--android-id` (16 hex digits) gives that ID to every installed app (its SSAID) and to `settings get secure android_id`, restarting the Android framework (`identity.set`, a job, through the on-device helper; needs root mode `adb` or `magisk`). It's kept across cold boots. The IMEI is read only. See docs/root.md. |
 | `finger touch <name> [--finger N]`, `finger remove <name>`, `finger scenario <name> <scenario> [--finger N]` | The fingerprint sensor (widgets provider, `fingerprint.*`). `touch` rests finger N (default 1) on the sensor until `remove`. `scenario` plays one to the app that is authenticating (lock screen, BiometricPrompt): `recognized` and `unrecognized` touch and lift (finger 1 and 10 by default), `dirty`, `partial`, `insufficient`, `too-fast` and `too-slow` need API 31 or later and an enrolled fingerprint (exit 2 otherwise). It says when nothing was authenticating. See [Fingerprint](#fingerprint). |
 | `audio inject <name> <file> [--loop] [--rate Hz [--channels 1\|2]] [--no-wait]`, `audio stop <name>` | Play a WAV as the device's microphone (widgets provider, `audio.*`); `--rate` reads the file as headerless 16-bit PCM. See [Microphone](#microphone). |
+| `input tap <name> <x> <y>`, `input swipe <name> <x1> <y1> <x2> <y2> [--ms N]`, `input text <name> <text>`, `input key <name> <key>` | Input on a running device in screen pixels (`input.*`, `key.press`), as `phone tap` and the others do for phones; `input screen <name>` prints the screen size with the current rotation applied, the space these coordinates use. Keys as `back`, `home`, `recents`, `power`, `volume_up`, `enter` or a W3C name; text is printable ASCII. |
+| `input tree <name>` | The UI hierarchy as uiautomator XML (`ui.dump`): `text`, `resource-id` and `bounds` to find what to tap. |
 | `gamepad list`, `gamepad connect <name> [--controller ID] [--no-wait]`, `gamepad disconnect <name>` | Drive a running device with a game controller connected to this Mac (widgets provider, `input.gamepad.*`). See [Game controller](#game-controller). |
 | `jobs list [--all]`, `jobs wait <job>`, `jobs cancel <job>` | Long-running operations. |
 | `commands` | Every protocol command (what the GUI and MCP see). |
@@ -237,7 +247,7 @@ jidr gamepad connect Phone --controller 1 --no-wait
 jidr gamepad disconnect Phone
 ```
 
-The device sees a USB Xbox 360 controller, whatever you hold: Android loads its stock key layout for it, and games read the left and right sticks, both triggers, the D-pad, A/B/X/Y, the bumpers, Back, Start, Guide and the stick clicks. Jidr adds that controller with Android's own `hid` command over `adb shell`, which needs no root, and replays every button and stick change into it. Disconnecting (or Ctrl-C) removes it from the device. One controller per device; a second `gamepad connect` exits 4. The job also ends when the controller is switched off or unplugged, or the device stops. Rumble isn't sent back to the controller. Reading controllers works on macOS only for now.
+The device sees a USB Xbox 360 controller, whatever you hold: Android loads its stock key layout for it, and games read the left and right sticks, both triggers, the D-pad, A/B/X/Y, the bumpers, Back, Start, Guide and the stick clicks. Jidr adds that controller with Android's own `hid` command over `adb shell`, which needs no root, and replays every button and stick change into it. Disconnecting (or Ctrl-C) removes it from the device. One controller per device; a second `gamepad connect` exits 4. The job also ends when the controller is switched off or unplugged, or the device stops. Rumble isn't sent back to the controller. Reading controllers works on macOS and Linux. On Linux the controller's `/dev/input/event*` device must be readable by your user, which desktop sessions grant to the logged-in user.
 
 ## Phones
 

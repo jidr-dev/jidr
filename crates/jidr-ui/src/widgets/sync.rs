@@ -179,19 +179,9 @@ fn start(ctx: &Rc<Ctx>, device: Uuid, folder: PathBuf) {
     );
 }
 
-/// Asks for a folder with the macOS chooser.
+/// Asks for the folder to sync.
 fn choose_folder() -> Option<PathBuf> {
-    let prompt =
-        crate::i18n::applescript_string(&tr!("Choose a folder to keep copied to the device"));
-    let out = std::process::Command::new("osascript")
-        .args([
-            "-e",
-            &format!("POSIX path of (choose folder with prompt {prompt})"),
-        ])
-        .output()
-        .ok()?;
-    let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!p.is_empty()).then(|| PathBuf::from(p))
+    crate::desktop::choose_folder(&tr!("Choose a folder to keep copied to the device"))
 }
 
 #[cfg(test)]

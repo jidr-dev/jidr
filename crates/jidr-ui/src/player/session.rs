@@ -290,10 +290,10 @@ impl Session {
         let host_to_device = tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_millis(800)).await;
-                let Ok(out) = tokio::process::Command::new("pbpaste").output().await else {
+                let Ok(Some(text)) = tokio::task::spawn_blocking(crate::desktop::paste_text).await
+                else {
                     continue;
                 };
-                let text = String::from_utf8_lossy(&out.stdout).into_owned();
                 let send = {
                     let mut l = lock(&last);
                     if !text.is_empty() && *l != text {

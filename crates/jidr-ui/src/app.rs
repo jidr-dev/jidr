@@ -34,22 +34,14 @@ pub struct State {
 
 pub type Shared = Rc<RefCell<State>>;
 
-/// System appearance (macOS `AppleInterfaceStyle`).
+/// The system's dark mode.
 pub fn system_dark() -> bool {
-    std::process::Command::new("defaults")
-        .args(["read", "-g", "AppleInterfaceStyle"])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "Dark")
-        .unwrap_or(true)
+    crate::desktop::system_dark()
 }
 
-/// macOS Reduce Motion.
+/// The system's Reduce Motion.
 pub fn system_reduce_motion() -> bool {
-    std::process::Command::new("defaults")
-        .args(["read", "com.apple.universalaccess", "reduceMotion"])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "1")
-        .unwrap_or(false)
+    crate::desktop::system_reduce_motion()
 }
 
 /// Pushes `state` into the window's models.
@@ -248,7 +240,7 @@ impl Ctx {
         self.rerender();
     }
 
-    /// Applies the Appearance pref (System follows macOS).
+    /// Applies the Appearance pref (System follows the OS).
     pub fn apply_appearance(&self) {
         let dark = match self.prefs.borrow().appearance {
             1 => false,
@@ -336,7 +328,9 @@ pub fn apply_data(app: &AppWindow, data: Data) {
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     select_backend()?;
     let app = AppWindow::new()?;
-    app.set_draw_lights(!cfg!(target_os = "macos"));
+    // macOS draws its own traffic lights; elsewhere the window manager
+    // draws the title bar (D55).
+    app.set_draw_lights(false);
     app.global::<Theme>()
         .set_reduce_motion(system_reduce_motion());
 
@@ -415,6 +409,13 @@ fn select_backend() -> Result<(), slint::PlatformError> {
             .with_titlebar_transparent(true)
             .with_fullsize_content_view(true)
             .with_title_hidden(true)
+    });
+    // The Wayland app ID and X11 class: desktops match them to
+    // `ly.jidr.Jidr.desktop` for the dock icon (D55).
+    #[cfg(target_os = "linux")]
+    let selector = selector.with_winit_window_attributes_hook(|attrs| {
+        use slint::winit_030::winit::platform::wayland::WindowAttributesExtWayland;
+        attrs.with_name("ly.jidr.Jidr", "jidr")
     });
     selector.select()
 }

@@ -17,6 +17,7 @@ pub use ui::*;
 
 pub mod app;
 pub mod bridge;
+pub mod desktop;
 pub mod device_form;
 pub mod fixtures;
 pub mod goldens;

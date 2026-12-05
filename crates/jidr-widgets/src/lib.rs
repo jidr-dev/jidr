@@ -1,7 +1,8 @@
 //! `CommandProvider` for sensors, phone, network, dev tools, screenshots,
-//! recording, microphone injection, snapshots, game controllers and
-//! fingerprint scenarios (plan Phases 8a, 8b, 10a, 10b; #70, #23, #22). Registered in the daemon by Stream A through [`provider`]
-//! (gap A1). Apache-2.0, no Slint.
+//! recording, microphone injection, snapshots, game controllers,
+//! fingerprint scenarios and touch input (plan Phases 8a, 8b, 10a, 10b;
+//! #70, #23, #22; D53). Registered in the daemon by Stream A through
+//! [`provider`] (gap A1). Apache-2.0, no Slint.
 
 use std::sync::Arc;
 
@@ -27,6 +28,7 @@ pub mod phone;
 pub mod running;
 pub mod sensors;
 pub mod snapshots;
+pub mod touch;
 
 /// The widgets provider, ready to register with the daemon.
 pub fn provider() -> Arc<dyn CommandProvider> {
@@ -63,6 +65,7 @@ impl CommandProvider for WidgetsProvider {
         v.extend(identity::specs());
         v.extend(media::specs());
         v.extend(snapshots::specs());
+        v.extend(touch::specs());
         v
     }
 
@@ -80,7 +83,10 @@ impl CommandProvider for WidgetsProvider {
             }
             "fingerprint" | "camera" => extras::call(ctx, method, params).await,
             "gps" => gps::call(ctx, &self.routes, method, params).await,
-            "input" => gamepad::call(ctx, &self.pads, method, params).await,
+            "input" if method.starts_with("input.gamepad.") => {
+                gamepad::call(ctx, &self.pads, method, params).await
+            }
+            "input" | "ui" => touch::call(ctx, method, params).await,
             "identity" => identity::call(ctx, method, params).await,
             "media" => media::call(ctx, &self.recordings, method, params).await,
             "snapshot" => snapshots::call(ctx, method, params).await,

@@ -9,6 +9,7 @@ pub mod physical;
 pub mod process;
 pub mod provider;
 pub mod rpc;
+pub mod shot;
 pub mod simulator;
 pub mod track;
 

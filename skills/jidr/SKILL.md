@@ -40,13 +40,16 @@ The daemon runs devices headless. To see the screen, the user opens the Jidr app
 ```bash
 jidr --json call media.screenshot '{"device":"Phone"}'        # result.path is the PNG; read it to see the screen
 jidr call sensor.rotate '{"device":"Phone","angle":90}'       # 0, 90, 180 or 270
-jidr call key.press '{"device":"Phone","key":"back"}'         # back, home, recents, enter, power, volume_up…
+jidr input key Phone back                                     # back, home, recents, enter, power, volume_up…
+jidr input tap Phone 540 1200                                 # screen pixels (jidr input screen Phone)
+jidr input text Phone 'hello world'                           # printable ASCII into the focused field
+jidr input tree Phone                                         # the UI tree as uiautomator XML
 jidr call app.launch '{"device":"Phone","package":"com.example.app"}'
 jidr logcat Phone -n 200 --filter ActivityManager:I
 jidr logcat Phone --clear
 ```
 
-`media.screenshot` takes an optional `"path"`; without it the PNG goes to the user's Pictures/Jidr folder. Taps, swipes, text and the UI tree go through `adb -s <serial> shell input …` or the MCP tools; see jidr-app-testing.
+`media.screenshot` takes an optional `"path"`; without it the PNG goes to the user's Pictures/Jidr folder. `jidr input swipe Phone 540 1600 540 600` scrolls; see jidr-app-testing for the loop.
 
 To keep a folder on the Mac copied to a running device while you edit it (web assets, fixtures), use `jidr sync start Phone <folder> [device-folder]` (default `/sdcard/Download/<folder name>`); it waits for the first copy, then mirrors each change, deletions included, until `jidr sync stop <id>` or the device stops. It skips `.git`, `node_modules` and `.DS_Store` and refuses folders with more than 10000 files. `jidr sync list` shows what's syncing. Sync only folders the user named.
 

@@ -2,8 +2,9 @@ name: Release
 
 # Builds the arm64 DMG and the MCP bundle (.mcpb) for a release tag and
 # uploads them, with SHA256SUMS.txt, to that tag's GitHub Release. A Linux job
-# adds the headless x86_64 tarball (CLI, daemon and MCP; #50, D49) and its
-# .sha256 to the same release. Then it
+# adds the x86_64 tarball, AppImage and .deb (the app, CLI, daemon and MCP;
+# #50, D49, D55) and their .sha256 files to the same release, and adds their
+# checksums to SHA256SUMS.txt. Then it
 # bumps the Homebrew cask in AbdurahmanAlmehdi/homebrew-tap and publishes
 # server.json to the MCP Registry (GitHub OIDC, no secret). Called by release-please.yml when a release
 # PR is merged; run it by hand (Actions › Release › Run workflow) to rebuild
@@ -135,10 +136,10 @@ jobs:
           rm -f "$RUNNER_TEMP/notary-key.p8"
 
   linux-x86_64:
-    name: Linux x86_64 tarball
-    # Headless `jidr` only: the desktop app is macOS-only for now (D49).
-    # Ubuntu 22.04 links against glibc 2.35, so the binary also runs on
-    # older distributions than ubuntu-latest's.
+    name: Linux x86_64 packages
+    # The desktop app and `jidr` (D55). Ubuntu 22.04 links against glibc
+    # 2.35, so the binaries also run on older distributions than
+    # ubuntu-latest's; AppImages run only on systems at least that new.
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     steps:
@@ -157,13 +158,18 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+      - name: Build deps
+        # The desktop app's (Slint) and game controllers' (gilrs, libudev).
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev libudev-dev
+      - name: Pinned appimagetool and AppImage runtime
+        run: packaging/linux/appimage-tools.sh "$RUNNER_TEMP/appimage" >> "$GITHUB_ENV"
       - name: Build, package and scan
         run: cargo xtask release --scan --out dist
       - name: Check the version matches the tag
         run: |
           version="$(cat dist/VERSION)"
           [ "v${version}" = "${{ inputs.tag }}" ] || { echo "::error::built ${version}, tag is ${{ inputs.tag }}"; exit 1; }
-      - name: Smoke test the tarball
+      - name: Smoke test the packages
         run: packaging/linux/smoke.sh dist
       - name: Upload to the GitHub Release
         env:
@@ -171,7 +177,33 @@ jobs:
         run: |
           gh release upload "${{ inputs.tag }}" \
             dist/jidr-*-x86_64-unknown-linux-gnu.tar.gz \
-            dist/jidr-*-x86_64-unknown-linux-gnu.tar.gz.sha256 --clobber
+            dist/jidr_*_amd64.deb \
+            dist/Jidr-*-x86_64.AppImage \
+            dist/*.sha256 --clobber
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-sums
+          path: dist/SHA256SUMS.txt
+
+  checksums:
+    name: SHA256SUMS.txt
+    # The macOS job uploads SHA256SUMS.txt for the DMG and the .mcpb; this
+    # adds the Linux packages' lines to it.
+    needs: [macos-arm64, linux-x86_64]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-sums
+          path: linux
+      - name: Merge and upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "${{ inputs.tag }}" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS.txt --dir mac
+          sort -u -k2,2 mac/SHA256SUMS.txt linux/SHA256SUMS.txt > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release upload "${{ inputs.tag }}" --repo "$GITHUB_REPOSITORY" SHA256SUMS.txt --clobber
 
   homebrew:
     name: Homebrew cask

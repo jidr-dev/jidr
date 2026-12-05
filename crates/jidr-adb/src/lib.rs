@@ -228,6 +228,33 @@ impl Adb {
         Ok(png)
     }
 
+    /// The screen size in device pixels with the current rotation applied
+    /// (`wm size`, then `SurfaceOrientation` from `dumpsys input`): the space
+    /// `input tap` and screenshots use.
+    pub async fn screen_size(&self) -> JidrResult<(u32, u32)> {
+        let wm = self.shell("wm size").await?;
+        let (w, h) = parse_wm_size(&wm).ok_or_else(|| {
+            JidrError::unexpected(format!("can't read the screen size from {:?}", wm.trim()))
+        })?;
+        let input = self
+            .shell("dumpsys input | grep -m1 SurfaceOrientation")
+            .await
+            .unwrap_or_default();
+        Ok(if is_rotated(&input) { (h, w) } else { (w, h) })
+    }
+
+    /// The UI hierarchy as uiautomator XML, dumped to `file` on the device
+    /// and read back.
+    pub async fn ui_dump(&self, file: &str) -> JidrResult<String> {
+        let f = shell_quote(file);
+        let out = self
+            .shell(&format!("uiautomator dump {f} >/dev/null && cat {f}"))
+            .await?;
+        ui_hierarchy(&out).ok_or_else(|| {
+            JidrError::unexpected(format!("uiautomator gave no hierarchy: {}", out.trim()))
+        })
+    }
+
     /// `adb track-devices -l`: one frame of `devices -l` lines per change,
     /// the first at once. Ends when the adb server goes away; dropping it
     /// kills the process.
@@ -530,6 +557,35 @@ pub fn input_text_command(text: &str) -> String {
     format!("input text '{arg}'")
 }
 
+/// `Physical size: 1080x2400` / `Override size: 720x1600` (override wins).
+pub fn parse_wm_size(text: &str) -> Option<(u32, u32)> {
+    let pick = |label: &str| {
+        text.lines().find_map(|l| {
+            let rest = l.trim().strip_prefix(label)?.trim();
+            let (w, h) = rest.split_once('x')?;
+            Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+        })
+    };
+    pick("Override size:").or_else(|| pick("Physical size:"))
+}
+
+/// Whether `SurfaceOrientation: <n>` (from `dumpsys input`) is a quarter
+/// turn, so width and height swap.
+pub fn is_rotated(dumpsys_line: &str) -> bool {
+    dumpsys_line
+        .split(':')
+        .nth(1)
+        .and_then(|o| o.trim().parse::<u32>().ok())
+        .is_some_and(|o| o % 2 == 1)
+}
+
+/// The XML in `uiautomator dump … && cat …` output, without the
+/// "UI hierchary dumped to" line before it.
+pub fn ui_hierarchy(out: &str) -> Option<String> {
+    let start = out.find("<?xml").or_else(|| out.find("<hierarchy"))?;
+    Some(out[start..].trim().to_string())
+}
+
 pub fn parse_devices(text: &str) -> Vec<DeviceEntry> {
     text.lines()
         .skip_while(|l| !l.starts_with("List of devices"))
@@ -563,6 +619,42 @@ pub fn parse_install_failure(text: &str) -> Option<InstallFailure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wm_size() {
+        assert_eq!(
+            parse_wm_size("Physical size: 1080x2400\n"),
+            Some((1080, 2400))
+        );
+        assert_eq!(
+            parse_wm_size("Physical size: 1080x2400\nOverride size: 720x1600"),
+            Some((720, 1600))
+        );
+        assert_eq!(parse_wm_size("nope"), None);
+    }
+
+    #[test]
+    fn surface_orientation() {
+        assert!(!is_rotated("    SurfaceOrientation: 0"));
+        assert!(is_rotated("    SurfaceOrientation: 1"));
+        assert!(!is_rotated("    SurfaceOrientation: 2"));
+        assert!(is_rotated("    SurfaceOrientation: 3"));
+        assert!(!is_rotated(""));
+    }
+
+    #[test]
+    fn ui_hierarchy_skips_the_dump_message() {
+        let out = "UI hierchary dumped to: /sdcard/x.xml\n<?xml version='1.0'?><hierarchy rotation=\"0\"/>\n";
+        assert_eq!(
+            ui_hierarchy(out).as_deref(),
+            Some("<?xml version='1.0'?><hierarchy rotation=\"0\"/>")
+        );
+        assert_eq!(
+            ui_hierarchy("<hierarchy/>").as_deref(),
+            Some("<hierarchy/>")
+        );
+        assert_eq!(ui_hierarchy("ERROR: could not get idle state."), None);
+    }
 
     #[test]
     fn shell_quote_survives_quotes_and_spaces() {

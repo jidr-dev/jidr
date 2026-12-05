@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jidr_adb::physical::{self as adbp, LongEntry};
-use jidr_adb::{Adb, InstallOptions};
+use jidr_adb::{Adb, InstallOptions, parse_wm_size};
 use jidr_core::provider::{
     CallCtx, CommandProvider, CommandSpec, DaemonContext, NoParams, parse_params,
 };
@@ -58,6 +58,12 @@ pub struct ScreenshotParams {
     /// Where to save the PNG (default `~/Pictures/Jidr/<model> <time>.png`).
     #[serde(default)]
     pub path: Option<PathBuf>,
+    /// Return the PNG in the answer (`png`, base64) instead of saving a file.
+    #[serde(default)]
+    pub inline: bool,
+    /// Fit the image in a square of this many pixels, keeping its aspect ratio.
+    #[serde(default)]
+    pub max_size: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -206,7 +212,15 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         CommandSpec::new::<ScreenshotParams>(
             "physical.screenshot",
-            "Save a PNG of a phone's screen (adb screencap)",
+            "Save a PNG of a phone's screen (adb screencap), or return it inline",
+        ),
+        CommandSpec::new::<PhoneParams>(
+            "physical.screen",
+            "A phone's screen size in pixels with the current rotation applied: the space physical.tap and physical.swipe use",
+        ),
+        CommandSpec::new::<PhoneParams>(
+            "physical.ui_dump",
+            "A phone's UI hierarchy as uiautomator XML",
         ),
         CommandSpec::new::<RecordParams>(
             "physical.record",
@@ -272,11 +286,24 @@ impl CommandProvider for PhysicalProvider {
             }
             "physical.screenshot" => {
                 let p: ScreenshotParams = parse_params(params)?;
+                jidr_core::shot::check_params(p.inline, p.path.is_some(), p.max_size)?;
                 let (adb, phone) = self.ready(ctx, &p.device).await?;
                 let png = adb
+                    .clone()
                     .with_timeout(Duration::from_secs(30))
                     .screencap_png()
                     .await?;
+                let png = match p.max_size {
+                    Some(m) => jidr_core::shot::fit_png(&png, m)?.0,
+                    None => png,
+                };
+                if p.inline {
+                    let screen = match p.max_size {
+                        Some(_) => adb.with_timeout(QUICK).screen_size().await.ok(),
+                        None => None,
+                    };
+                    return jidr_core::shot::inline_answer(&png, screen);
+                }
                 let path = p.path.unwrap_or_else(|| {
                     jidr_core::paths::capture_path(
                         &jidr_core::paths::capture_dir("Pictures"),
@@ -285,7 +312,7 @@ impl CommandProvider for PhysicalProvider {
                     )
                 });
                 write_file(&path, &png)?;
-                let (w, h) = png_size(&png).unwrap_or((0, 0));
+                let (w, h) = jidr_core::shot::png_size(&png).unwrap_or((0, 0));
                 Ok(json!({ "path": path, "width": w, "height": h }))
             }
             "physical.record" => {
@@ -377,6 +404,22 @@ impl CommandProvider for PhysicalProvider {
                 adb.with_timeout(QUICK).run(&["reboot"]).await?;
                 lock(&self.props).remove(&phone.serial);
                 Ok(json!({ "rebooting": phone.serial }))
+            }
+            "physical.screen" => {
+                let p: PhoneParams = parse_params(params)?;
+                let (adb, _) = self.ready(ctx, &p.device).await?;
+                let (w, h) = adb.with_timeout(QUICK).screen_size().await?;
+                Ok(json!({ "width": w, "height": h }))
+            }
+            "physical.ui_dump" => {
+                let p: PhoneParams = parse_params(params)?;
+                let (adb, _) = self.ready(ctx, &p.device).await?;
+                // Kept out of the user's shared storage.
+                let xml = adb
+                    .with_timeout(Duration::from_secs(60))
+                    .ui_dump("/data/local/tmp/jidr_ui.xml")
+                    .await?;
+                Ok(json!({ "xml": xml }))
             }
             "physical.tap" => {
                 let p: TapParams = parse_params(params)?;
@@ -758,18 +801,6 @@ async fn screen_of(adb: &Adb) -> Option<PhoneScreen> {
     })
 }
 
-/// `Physical size: 1080x2400` / `Override size: 720x1600` (override wins).
-pub fn parse_wm_size(text: &str) -> Option<(u32, u32)> {
-    let pick = |label: &str| {
-        text.lines().find_map(|l| {
-            let rest = l.trim().strip_prefix(label)?.trim();
-            let (w, h) = rest.split_once('x')?;
-            Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
-        })
-    };
-    pick("Override size:").or_else(|| pick("Physical size:"))
-}
-
 /// `Physical density: 420` / `Override density: 480`.
 pub fn parse_wm_density(text: &str) -> Option<u32> {
     let pick = |label: &str| {
@@ -816,16 +847,6 @@ fn write_file(path: &std::path::Path, bytes: &[u8]) -> JidrResult<()> {
     }
     std::fs::write(path, bytes)
         .map_err(|e| JidrError::unexpected(format!("{}: {e}", path.display())))
-}
-
-/// Width and height from a PNG's IHDR chunk.
-pub fn png_size(png: &[u8]) -> Option<(u32, u32)> {
-    if png.get(..8)? != b"\x89PNG\r\n\x1a\n" || png.get(12..16)? != b"IHDR" {
-        return None;
-    }
-    let w = u32::from_be_bytes(png.get(16..20)?.try_into().ok()?);
-    let h = u32::from_be_bytes(png.get(20..24)?.try_into().ok()?);
-    Some((w, h))
 }
 
 #[cfg(test)]

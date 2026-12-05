@@ -1,0 +1,20 @@
+#!/bin/sh
+# AppRun for Jidr's AppImage (#50, D55). The daemon that the app starts
+# outlives it, but the AppImage's mount goes away when the app quits, so the
+# daemon (`jidr`) and the on-device helper run from a copy in Jidr's data
+# folder, one per version. The app finds that copy through JIDR_DAEMON_BIN.
+set -eu
+here="$(dirname "$(readlink -f "$0")")"
+version="@VERSION@"
+data="${XDG_DATA_HOME:-$HOME/.local/share}/Jidr"
+dest="$data/appimage/$version"
+if [ ! -x "$dest/jidr" ]; then
+  tmp="$data/appimage/.$version.$$"
+  mkdir -p "$tmp"
+  cp "$here/usr/lib/jidr/jidr" "$tmp/jidr"
+  cp -R "$here/usr/lib/jidr/helper" "$tmp/helper"
+  rm -rf "$dest"
+  mv "$tmp" "$dest" 2>/dev/null || rm -rf "$tmp"
+fi
+export JIDR_DAEMON_BIN="$dest/jidr"
+exec "$here/usr/lib/jidr/jidr-gui" "$@"

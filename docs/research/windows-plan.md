@@ -1,7 +1,7 @@
 # Plan: Jidr on Windows x86_64 (#50, phases 2 and 3)
 
 - **Status:** approved plan for D54. Nothing is built yet. The decisions below were settled with the maintainer on 2026-12-05 in two rounds (Q1–Q21).
-- **Builds on:** `docs/research/linux-windows.md` (PR #134), sections 2–4, 6, 7, 9 and 10, plus the Linux desktop work, which takes **D52**. The remote-devices research took **D53**. Windows gets **D54**.
+- **Builds on:** `docs/research/linux-windows.md` (PR #134), sections 2–4, 6, 7, 9 and 10, plus the Linux desktop work, which takes **D55**. The remote-devices research took **D53**. Windows gets **D54**.
 - **Evidence:** `cargo check --target x86_64-pc-windows-msvc` on the Mac, 2026-12-05:
   - `jidr-core` and `jidr-adb` compile.
   - `jidr-client` fails with exactly 3 errors, all from the Unix socket: `crates/jidr-client/src/lib.rs:25` (`UnixStream`), `:26` (`tokio::net::unix`) and `:325` (`unix::OwnedReadHalf`).
@@ -17,7 +17,7 @@
 | Q4 | MSI scope: per-user, in `%LOCALAPPDATA%\Programs\Jidr`, on the user `PATH`, with no admin prompt. |
 | Q5 | Minimum OS: Windows 11 x64 is supported and tested. Windows 10 22H2 isn't blocked but is documented as "untested, best effort". |
 | Q6 | Windows arm64 is out of scope, with no compile job. Revisit when Google ships a stable arm64 emulator. |
-| Q7 | Recording: the same choice as Linux (D52). If Linux uses the emulator's WebM recorder, Windows gets it unchanged. No Media Foundation. |
+| Q7 | Recording: the same choice as Linux (D55). If Linux uses the emulator's WebM recorder, Windows gets it unchanged. No Media Foundation. |
 | Q8 | Process control on Windows only (`cfg(windows)`): `sysinfo` for alive checks, the process tree, RSS and terminate; `netstat -ano -p TCP` parsing for `has_clients`; the emulator console's `kill` before `TerminateProcess`. The Unix code stays as it is. |
 | Q9 | Test fakes: a dev-only Rust fake-tool binary driven by a JSON rule file, switched over on every OS (the `#!/bin/sh` fakes go away). `simctl` tests stay `cfg(target_os = "macos")`. |
 | Q10 | Windows emulator tests: a spike boots an x86_64 API 35 image on `windows-2025`. If it boots, add a small non-required Windows emulator CI job. If not, add a manual `cargo xtask e2e-windows` release gate (like D28). |
@@ -27,13 +27,13 @@
 | Q14 | Folders: `%LOCALAPPDATA%\Jidr\{data,cache,logs}`. On Windows, `dirs::data_local_dir()` and `dirs::cache_dir()` are the same folder, so the research's `%LOCALAPPDATA%\Jidr` would mix data and cache, and cleaning caches would delete the SDK. |
 | Q15 | Host setup is advice only: WHPX ("Windows Hypervisor Platform" plus BIOS virtualization) and a Defender exclusion tip, shown in `jidr doctor`, `sdk.status` and the wizard. Jidr never runs `Enable-WindowsOptionalFeature` or `Add-MpPreference`. |
 | Q16 | Order: W0–W7 start now, alongside Linux desktop. W8–W9 (the app and installer) start after the Linux desktop PR merges. The only shared file is `jidr-backend/src/lib.rs` (`default_gpu`); whichever PR lands second rebases. |
-| Q17 | The decision row is its own: **D54**, amending D15, D28, D32, D49 and D52. |
+| Q17 | The decision row is its own: **D54**, amending D15, D28, D32, D49 and D55. |
 | Q18 | The `windows` CI job lands non-required, then becomes required in the PR that makes the full suite pass on Windows. A Windows emulator job (if any) stays non-required. |
 | Q19 | MSI uninstall runs `jidr.exe daemon stop` (which stops the daemon's emulators) and keeps `%LOCALAPPDATA%\Jidr`. `jidr uninstall --purge` deletes the data. |
 | Q20 | winget: the first manifest is a manual PR to `microsoft/winget-pkgs`; after that `komac` in `release.yml` opens the update PR, with a fine-grained token scoped to a fork. No Scoop, no Store. |
 | Q21 | Game controllers: `gilrs` on Windows in phase 3, if Linux turns it on. Otherwise it stays macOS-only on both. |
 
-**Settled by the Linux session, reused here:** the GPU default off macOS (replacing the deprecated `swiftshader_indirect`), window chrome, the desktop glue crates (`rfd`, `arboard`, `open`), Ctrl in shortcut labels, hiding the Simulators section off macOS, and recording. When this plan was written those questions had been asked there but not yet answered. W8 follows whatever D52 says.
+**Settled by the Linux session, reused here:** the GPU default off macOS (replacing the deprecated `swiftshader_indirect`), window chrome, the desktop glue crates (`rfd`, `arboard`, `open`), Ctrl in shortcut labels, hiding the Simulators section off macOS, and recording. When this plan was written those questions had been asked there but not yet answered. W8 follows whatever D55 says.
 
 ## Phase overview
 
@@ -60,7 +60,7 @@ W1, W2 and W4 don't depend on each other and can land in any order. W3 needs W2.
 ## W0 — Decision, ADR and spikes (S)
 
 **Commits**
-- `docs: record D54, Jidr on Windows x86_64`: `docs/decisions/log.md` (the row below), and a pointer from D52.
+- `docs: record D54, Jidr on Windows x86_64`: `docs/decisions/log.md` (the row below), and a pointer from D55.
 - `docs: ADR-0005, the daemon transport on Windows`: `docs/decisions/0005-windows-transport.md`. It covers the named pipe, the pipe name, the DACL, why not `interprocess`, AF_UNIX or TCP, and why the `unsafe` module is allowed.
 - The spike runs on a throwaway branch (`spike/windows-emulator`), using a `workflow_dispatch` workflow on `windows-2025`. It isn't merged; its results go in ADR-0005 and the W10 PR.
 
@@ -77,7 +77,7 @@ W1, W2 and W4 don't depend on each other and can land in any order. W3 needs W2.
 
 **Draft D54 row**
 
-> | D54 | Windows x86_64 (2026-12-xx, #50, amends D15, D28, D32, D49 and D52, plan in `docs/research/windows-plan.md`, ADR-0005): Jidr supports x86_64 Windows 11 (Windows 10 22H2 isn't blocked but is untested). The CLI, daemon and MCP ship first as `jidr-<version>-x86_64-pc-windows-msvc.zip` (preview), then the app (`jidr-gui.exe`) in a per-user MSI under `%LOCALAPPDATA%\Programs\Jidr`, Authenticode-signed through the SignPath Foundation and published to winget; Scoop, the Microsoft Store and the `.mcpb` are left out. On Windows the daemon listens on the named pipe `\\.\pipe\jidr-<16 hex digits of the SHA-256 of its data directory>`, readable and writable only by the current user and refusing remote clients; the NDJSON protocol doesn't change. Jidr's folders are `%LOCALAPPDATA%\Jidr\data`, `cache` and `logs`; Android Studio's SDK is read from `%LOCALAPPDATA%\Android\Sdk` (read-only, D3). The emulator needs the Windows Hypervisor Platform (AEHD ends 2026-12-31, HAXM is gone); Jidr says how to turn it on and never changes Windows settings itself. Process control uses `sysinfo` on Windows only. GPU mode, window chrome and screen recording follow D52. iOS simulators stay macOS-only, USB phones need the maker's USB driver, and Windows arm64 waits for a stable arm64 emulator from Google. CI builds and tests on `windows-latest`; emulator tests run <on `windows-2025` / through `cargo xtask e2e-windows` on a Windows 11 PC before release>. |
+> | D54 | Windows x86_64 (2026-12-xx, #50, amends D15, D28, D32, D49 and D55, plan in `docs/research/windows-plan.md`, ADR-0005): Jidr supports x86_64 Windows 11 (Windows 10 22H2 isn't blocked but is untested). The CLI, daemon and MCP ship first as `jidr-<version>-x86_64-pc-windows-msvc.zip` (preview), then the app (`jidr-gui.exe`) in a per-user MSI under `%LOCALAPPDATA%\Programs\Jidr`, Authenticode-signed through the SignPath Foundation and published to winget; Scoop, the Microsoft Store and the `.mcpb` are left out. On Windows the daemon listens on the named pipe `\\.\pipe\jidr-<16 hex digits of the SHA-256 of its data directory>`, readable and writable only by the current user and refusing remote clients; the NDJSON protocol doesn't change. Jidr's folders are `%LOCALAPPDATA%\Jidr\data`, `cache` and `logs`; Android Studio's SDK is read from `%LOCALAPPDATA%\Android\Sdk` (read-only, D3). The emulator needs the Windows Hypervisor Platform (AEHD ends 2026-12-31, HAXM is gone); Jidr says how to turn it on and never changes Windows settings itself. Process control uses `sysinfo` on Windows only. GPU mode, window chrome and screen recording follow D55. iOS simulators stay macOS-only, USB phones need the maker's USB driver, and Windows arm64 waits for a stable arm64 emulator from Google. CI builds and tests on `windows-latest`; emulator tests run <on `windows-2025` / through `cargo xtask e2e-windows` on a Windows 11 PC before release>. |
 
 ---
 
@@ -209,7 +209,7 @@ Today there are three copies of "is this pid alive / kill it": `jidr-sdk/src/avd
 4. `feat(backend): emulator discovery on Windows`: `discovery.rs` `discovery_dirs` gets a `cfg(windows)` branch with the folder confirmed by spike 2 (expected `temp_dir()/avd/running`), and stops looking at `/tmp/android-$USER` and `XDG_RUNTIME_DIR` there.
 5. `test(backend): Windows-safe orphan reaper`: `testing.rs` `kill_avd` and `kill_orphans` use `host::process` and `sysinfo`'s command line instead of `ps`/`kill`. The reaper spawns `jidr-fake-tool reap <list>` instead of `sh` (from W1).
 
-**GPU:** `lib.rs` `default_gpu` follows D52. If D52 says `host` with a `swiftshader` retry, Windows uses the same code. On CI (`windows-2025`, no GPU), `JIDR_TEST_GPU=swiftshader` or the retry covers it.
+**GPU:** `lib.rs` `default_gpu` follows D55. If D55 says `host` with a `swiftshader` retry, Windows uses the same code. On CI (`windows-2025`, no GPU), `JIDR_TEST_GPU=swiftshader` or the retry covers it.
 **New dependencies:** none beyond W4.
 **Protocol:** none.
 **Tests:**
@@ -259,7 +259,7 @@ Today there are three copies of "is this pid alive / kill it": `jidr-sdk/src/avd
 5. `docs: Windows preview`, covering:
    - README (install, requirements: Windows 11, WHPX, the USB driver note for phones);
    - `docs/cli.md`;
-   - `docs/parity.md` (a Windows column: iOS simulators ❌, recording per D52, everything else ✅);
+   - `docs/parity.md` (a Windows column: iOS simulators ❌, recording per D55, everything else ✅);
    - `CONTRIBUTING.md` (Windows dev setup: Visual Studio Build Tools, what spike 6 says about NASM/CMake);
    - `AGENTS.md` (Windows CI, the new crates);
    - `skills/jidr/SKILL.md` (installing on Windows, `jidr.exe` on `PATH`), then run `cargo xtask skills-check`;

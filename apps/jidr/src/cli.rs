@@ -161,14 +161,15 @@ pub enum Cmd {
         #[arg(long)]
         android_id: Option<String>,
     },
-    /// Record a running device's screen and audio to MP4 (H.264 + AAC)
-    /// until Ctrl-C (default ~/Movies/Jidr).
+    /// Record a running device's screen and audio until Ctrl-C: MP4 with
+    /// H.264 and AAC on macOS (default ~/Movies/Jidr), WebM with VP9 and
+    /// Vorbis on Linux (default ~/Videos/Jidr, at most 180 s).
     Record {
         device: String,
-        /// Where to save it.
+        /// Where to save it (`.webm` on Linux).
         #[arg(long, short)]
         output: Option<PathBuf>,
-        /// Stop after this many seconds (default 3600).
+        /// Stop after this many seconds (default 3600; Linux stops at 180).
         #[arg(long)]
         seconds: Option<u64>,
         /// Frames per second (1–60, default 30).
@@ -182,6 +183,12 @@ pub enum Cmd {
     Audio {
         #[command(subcommand)]
         cmd: AudioCmd,
+    },
+    /// Touch, keys, text and the UI tree of a running device, in screen
+    /// pixels with the current rotation applied (`jidr input screen`).
+    Input {
+        #[command(subcommand)]
+        cmd: InputCmd,
     },
     /// Drive a device with a game controller connected to this Mac.
     Gamepad {
@@ -525,6 +532,10 @@ pub enum PhoneCmd {
     Key { phone: String, key: String },
     /// Type text into the focused field (printable ASCII).
     Text { phone: String, text: String },
+    /// The screen size in pixels, rotation applied.
+    Screen { phone: String },
+    /// The UI hierarchy as uiautomator XML.
+    Tree { phone: String },
 }
 
 /// `jidr sim …`: every command takes the simulator's UDID (or its name,
@@ -1127,6 +1138,31 @@ pub enum AudioCmd {
     },
     /// Stop the audio playing into the microphone.
     Stop { device: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum InputCmd {
+    /// Tap at screen pixels.
+    Tap { device: String, x: u32, y: u32 },
+    /// Swipe between two points (screen pixels).
+    Swipe {
+        device: String,
+        x1: u32,
+        y1: u32,
+        x2: u32,
+        y2: u32,
+        /// Duration in milliseconds (default 300).
+        #[arg(long)]
+        ms: Option<u32>,
+    },
+    /// Type text into the focused field (printable ASCII).
+    Text { device: String, text: String },
+    /// Press a key: back, home, recents, power, volume_up, enter, …
+    Key { device: String, key: String },
+    /// The screen size in pixels, rotation applied.
+    Screen { device: String },
+    /// The UI hierarchy as uiautomator XML.
+    Tree { device: String },
 }
 
 #[derive(Debug, Subcommand)]

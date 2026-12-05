@@ -1,6 +1,7 @@
 // First-run setup window (the Workbench setup design):
 // find SDK → Google's license → download → first device.
 
+import { Platform } from "platform.slint";
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { T, Role, Tone, Tones, Icon, Button, ButtonKind, Pill, Bar, TextField, Checkbox, TrafficLights, Hint, FieldLabel } from "components/base.slint";
@@ -208,7 +209,7 @@ export component SetupWindow inherits Window {
         width: bw;
         height: 26px;
         role: Role.headline;
-        text: root.step == 1 ? (root.sdk-found ? @tr("Found an Android SDK") : @tr("No Android SDK on this Mac"))
+        text: root.step == 1 ? (root.sdk-found ? @tr("Found an Android SDK") : (Platform.mac ? @tr("No Android SDK on this Mac") : @tr("No Android SDK on this computer")))
             : root.step == 2 ? @tr("Accept Google's SDK license")
             : root.step == 3 ? (root.downloads-done ? @tr("Downloaded") : @tr("Downloading"))
             : @tr("Create your first device");
@@ -222,7 +223,7 @@ export component SetupWindow inherits Window {
         vertical-alignment: top;
         color: Theme.text-secondary;
         text: root.step == 1 ? (root.sdk-found ? @tr("Jidr will use it read-only and keep its own downloads in a separate folder.") : @tr("Jidr looked in the usual places. It can install what it needs in its own folder and leave your other tools alone."))
-            : root.step == 2 ? @tr("Jidr downloads Google's Android Emulator and a system image to your Mac. Google's license applies to those files. Jidr shows it in full, unchanged.")
+            : root.step == 2 ? (Platform.mac ? @tr("Jidr downloads Google's Android Emulator and a system image to your Mac. Google's license applies to those files. Jidr shows it in full, unchanged.") : @tr("Jidr downloads Google's Android Emulator and a system image to this computer. Google's license applies to those files. Jidr shows it in full, unchanged."))
             : root.step == 3 ? root.accepted-note
             : @tr("Defaults are filled in. Change what you need, then create.");
     }
@@ -515,7 +516,7 @@ export component SetupWindow inherits Window {
             }
             if root.step == 3: Button {
                 text: @tr("Cancel");
-                kbd: "⌘.";
+                kbd: Platform.cmd(".");
                 enabled: !root.downloads-done;
                 clicked => { root.cancel-download(); }
             }
@@ -534,7 +535,7 @@ export component SetupWindow inherits Window {
             if root.step == 4: Button {
                 kind: ButtonKind.primary;
                 text: @tr("Create");
-                kbd: "⌘↵";
+                kbd: Platform.cmd("↵");
                 clicked => { root.create(root.form); }
             }
         }

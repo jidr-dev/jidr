@@ -461,6 +461,11 @@ pub fn certs(v: &Value) -> String {
     )
 }
 
+/// An `input.screen` or `physical.screen` result.
+pub fn screen_size(v: &Value) -> String {
+    format!("{}×{}", v["width"], v["height"])
+}
+
 /// An `input.gamepad.list` result.
 pub fn gamepads(v: &Value) -> String {
     let all = v["controllers"].as_array().cloned().unwrap_or_default();

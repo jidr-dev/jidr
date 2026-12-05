@@ -29,7 +29,7 @@ Estimated input-to-photon with `-gpu host`: 13.5 ms (measured) + up to one 60 Hz
 ## Decision
 
 1. **Inline RGBA8888 over gRPC + Slint `SharedPixelBuffer`.** It passes with a wide margin. MMAP transport and wgpu texture import are **not needed**, and egui stays a fallback only.
-2. **Launch emulators with `-gpu host`** on macOS. Under `-no-window`, `auto` falls back to software rendering: 2× the emulator CPU, ~40 fps, 2–3× the latency. The backend (Phase 3b) owns this default. A device setting may override it later (e.g. `swiftshader_indirect` for CI or broken GPU drivers).
+2. **Launch emulators with `-gpu host`** on macOS. Under `-no-window`, `auto` falls back to software rendering: 2× the emulator CPU, ~40 fps, 2–3× the latency. The backend (Phase 3b) owns this default. A device setting may override it later (e.g. `swiftshader` for CI or broken GPU drivers).
 3. **Always request both `width` and `height`** in `ImageFormat`. The emulator ignores a width-only request and sends full-resolution frames (finding, emulator 35.6.11). It keeps the aspect ratio and may round down by 1 px (400 → 399×888).
 4. **Request frames at the window's physical pixel size** (logical width × scale factor, capped at the device size). Re-subscribe on resize or rotation.
 5. **Keep only the newest frame**: one `invoke_from_event_loop` in flight, and frames arriving meanwhile overwrite the slot. The UI never builds a backlog.
@@ -40,7 +40,8 @@ Estimated input-to-photon with `-gpu host`: 13.5 ms (measured) + up to one 60 Hz
 - The player window (Phase 7c) is built on this path and uses `device.connect_info` for the gRPC endpoint + token.
 - The backend (Phase 3b) launches with `-gpu host` by default and exposes the GPU mode in `LaunchOptions`.
 - Streaming at 2× Retina costs ~330 MB/s on loopback and ~40% of one core in the player. Acceptable. Re-check if multiple players are open at once.
-- CI (Linux KVM, no GPU) needs `-gpu swiftshader_indirect`. CI only runs functional tests, not the fps budget.
+- CI (Linux KVM, no GPU) needs software rendering: `-gpu swiftshader`, the default on hosts without a display. It replaced `swiftshader_indirect`, deprecated since emulator 36.4.9. CI only runs functional tests, not the fps budget.
+- Linux desktops (D55) start with `-gpu host` and retry once with `swiftshader` when the emulator exits on a GL or Vulkan error. Their fps and latency under `-no-window` haven't been measured like the Mac's above.
 
 ## Not verified by the spike
 

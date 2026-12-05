@@ -45,15 +45,15 @@ With the Jidr MCP tools (when connected):
 | Keys | `press_key {device, key}`: `GoBack`, `GoHome`, `Enter`… |
 | Logs | `logcat_tail {device, lines?, filter?}` |
 
-With the CLI and adb (device pixels; the screenshot is full size, so its coordinates match):
+With the CLI (screen pixels; the screenshot is full size, so its coordinates match):
 
 ```bash
 jidr --json call media.screenshot '{"device":"Phone"}'    # read result.path to see it
-adb -s emulator-5556 exec-out uiautomator dump /dev/tty     # UI tree
-adb -s emulator-5556 shell input tap 540 1200
-adb -s emulator-5556 shell input swipe 540 1600 540 600 300
-adb -s emulator-5556 shell input text 'hello%sworld'        # %s is a space
-jidr call key.press '{"device":"Phone","key":"back"}'
+jidr input tree Phone                                       # UI tree
+jidr input tap Phone 540 1200
+jidr input swipe Phone 540 1600 540 600 --ms 300
+jidr input text Phone 'hello world'
+jidr input key Phone back
 jidr logcat Phone -n 200 --filter flutter:V
 ```
 
