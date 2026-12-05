@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use jidr_core::{ErrorCode, JidrError, JidrPaths, JidrResult, ResultExt};
+use jidr_sdk::host::process::{self, Kill};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -162,11 +163,8 @@ async fn alive(pid: u32) -> bool {
     jidr_backend::aosp::process_alive(pid).await
 }
 
-async fn kill(pid: u32, signal: &str) {
-    let _ = tokio::process::Command::new("kill")
-        .args([signal, &pid.to_string()])
-        .status()
-        .await;
+async fn kill(pid: u32, how: Kill) {
+    let _ = tokio::task::spawn_blocking(move || process::terminate(pid, how)).await;
 }
 
 pub async fn run(paths: &JidrPaths, home: &Path, purge: bool) -> JidrResult<Report> {
@@ -208,7 +206,7 @@ pub async fn run(paths: &JidrPaths, home: &Path, purge: bool) -> JidrResult<Repo
         if !alive(info.pid).await {
             continue;
         }
-        kill(info.pid, "-TERM").await;
+        kill(info.pid, Kill::Soft).await;
         for _ in 0..50 {
             if !alive(info.pid).await {
                 break;
@@ -216,7 +214,7 @@ pub async fn run(paths: &JidrPaths, home: &Path, purge: bool) -> JidrResult<Repo
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         if alive(info.pid).await {
-            kill(info.pid, "-KILL").await;
+            kill(info.pid, Kill::Hard).await;
         }
         report.killed_emulators.push(info.pid);
     }

@@ -11,6 +11,7 @@ use chrono::Utc;
 use jidr_adb::Adb;
 use jidr_core::{Cancel, ErrorCode, JidrError, JidrResult, ResultExt};
 use jidr_proto::control::{VmRunState, vm_run_state::RunState};
+use jidr_sdk::host::process::{self, Kill};
 use tokio::process::Command;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout};
@@ -516,7 +517,7 @@ impl Backend for AospBackend {
 
     async fn has_clients(&self, instance: &InstanceInfo) -> bool {
         let port = instance.grpc_port;
-        let own = jidr_sdk::host::process_tree(instance.pid);
+        let own = process::tree(instance.pid);
         let out = Command::new("lsof")
             .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:ESTABLISHED", "-Fp"])
             .output()
@@ -533,7 +534,7 @@ impl Backend for AospBackend {
 
     async fn footprint_mb(&self, instance: &InstanceInfo) -> Option<u64> {
         let pid = instance.pid;
-        tokio::task::spawn_blocking(move || jidr_sdk::host::process_footprint_mb(pid))
+        tokio::task::spawn_blocking(move || process::footprint_mb(pid))
             .await
             .ok()
             .flatten()
@@ -551,29 +552,20 @@ fn mentions_kvm(tail: &[String]) -> bool {
     })
 }
 
+/// True while `pid` runs; the check runs off the async runtime.
 pub async fn process_alive(pid: u32) -> bool {
-    Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stderr(Stdio::null())
-        .status()
+    tokio::task::spawn_blocking(move || process::alive(pid))
         .await
-        .map(|s| s.success())
         .unwrap_or(false)
 }
 
-/// SIGKILL to `pid`'s children, then `pid`.
+/// Kills `pid`'s children, then `pid`.
 async fn kill_tree(pid: u32) {
-    for p in jidr_sdk::host::process_tree(pid).into_iter().rev() {
-        kill(p).await;
-    }
+    let _ = tokio::task::spawn_blocking(move || process::terminate_tree(pid, Kill::Hard)).await;
 }
 
 async fn kill(pid: u32) {
-    let _ = Command::new("kill")
-        .args(["-9", &pid.to_string()])
-        .stderr(Stdio::null())
-        .status()
-        .await;
+    let _ = tokio::task::spawn_blocking(move || process::terminate(pid, Kill::Hard)).await;
 }
 
 /// The last `n` lines of a log file, for error reports.
