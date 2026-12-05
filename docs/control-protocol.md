@@ -694,6 +694,46 @@ List the game controllers connected to this computer
 
 No params.
 
+#### `input.screen`
+
+The screen size in pixels with the current rotation applied: the space input.tap and input.swipe use
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `device` | string | yes | Device name or id. |
+
+#### `input.swipe`
+
+Swipe on the screen (screen pixels)
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `device` | string | yes |  |
+| `x1` | integer | yes |  |
+| `y1` | integer | yes |  |
+| `x2` | integer | yes |  |
+| `y2` | integer | yes |  |
+| `duration_ms` | integer |  | How long the swipe takes (default 300 ms). |
+
+#### `input.tap`
+
+Tap the screen (screen pixels)
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `device` | string | yes |  |
+| `x` | integer | yes | Screen pixels from the left. |
+| `y` | integer | yes | Screen pixels from the top. |
+
+#### `input.text`
+
+Type text into the focused field
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `device` | string | yes |  |
+| `text` | string | yes | Printable ASCII (`adb shell input text`); set other text with `clipboard.set` and paste it. |
+
 ### `jobs.*`
 
 #### `jobs.cancel`
@@ -784,12 +824,14 @@ Stop the screen recording and save it
 
 #### `media.screenshot`
 
-Save a PNG of the screen
+Save a PNG of the screen, or return it inline
 
 | Param | Type | Required | Description |
 |---|---|---|---|
 | `device` | string | yes |  |
 | `path` | string |  | Where to save the PNG (default `~/Pictures/Jidr/<device> <time>.png`). |
+| `inline` | boolean |  | Return the PNG in the answer (`png`, base64) instead of saving a file. |
+| `max_size` | integer |  | Fit the image in a square of this many pixels, keeping its aspect ratio. |
 
 ### `network.*`
 
@@ -991,14 +1033,24 @@ Stop a phone's screen recording and save it
 |---|---|---|---|
 | `device` | string | yes | The phone's adb serial (`physical.list`), or its model when only one connected phone has it. |
 
+#### `physical.screen`
+
+A phone's screen size in pixels with the current rotation applied: the space physical.tap and physical.swipe use
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `device` | string | yes | The phone's adb serial (`physical.list`), or its model when only one connected phone has it. |
+
 #### `physical.screenshot`
 
-Save a PNG of a phone's screen (adb screencap)
+Save a PNG of a phone's screen (adb screencap), or return it inline
 
 | Param | Type | Required | Description |
 |---|---|---|---|
 | `device` | string | yes |  |
 | `path` | string |  | Where to save the PNG (default `~/Pictures/Jidr/<model> <time>.png`). |
+| `inline` | boolean |  | Return the PNG in the answer (`png`, base64) instead of saving a file. |
+| `max_size` | integer |  | Fit the image in a square of this many pixels, keeping its aspect ratio. |
 
 #### `physical.shell`
 
@@ -1040,6 +1092,14 @@ Type text into a phone's focused field
 |---|---|---|---|
 | `device` | string | yes |  |
 | `text` | string | yes | Printable ASCII to type into the focused field. |
+
+#### `physical.ui_dump`
+
+A phone's UI hierarchy as uiautomator XML
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `device` | string | yes | The phone's adb serial (`physical.list`), or its model when only one connected phone has it. |
 
 ### `pool.*`
 
@@ -1601,12 +1661,14 @@ No params.
 
 #### `simulator.screenshot`
 
-Save a PNG of a simulator's screen
+Save a PNG of a simulator's screen, or return it inline
 
 | Param | Type | Required | Description |
 |---|---|---|---|
 | `device` | string | yes |  |
 | `path` | string |  | Where to save the PNG (default `~/Pictures/Jidr/<name> <time>.png`). |
+| `inline` | boolean |  | Return the PNG in the answer (`png`, base64) instead of saving a file. |
+| `max_size` | integer |  | Fit the image in a square of this many pixels, keeping its aspect ratio. |
 
 #### `simulator.shutdown`
 
@@ -1754,6 +1816,16 @@ Save a snapshot of a running device · long-running (job) · locks the device
 |---|---|---|---|
 | `device` | string | yes |  |
 | `name` | string | yes | Snapshot name. |
+
+### `ui.*`
+
+#### `ui.dump`
+
+The UI hierarchy as uiautomator XML
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `device` | string | yes | Device name or id. |
 <!-- commands:end -->
 
 ## Changelog
@@ -1789,4 +1861,5 @@ Save a snapshot of a running device · long-running (job) · locks the device
 | 0.1 (additive) | #123 (D23): `ImageRef` (each `image.list` entry, `Device.image`) gains optional `minor` (`android-36.1` → 1, `android-37.0` → 0) and `suffix` (`android-37.2-beta3` → `beta3`), both absent when the package has none, so existing JSON reads and writes the same and `api` stays the API level. `image.list` now includes API 37 and minor versions; previews and `-extN` builds stay out. The `image` selector of `device.create` and `image.install` accepts `36.1`, `37.0:google_apis`, `37.2-beta3:…`, and a bare `37` finds `android-37.0`. `image.install` also installs the latest `emulator` (and `platform-tools` when Jidr's SDK has none) into Jidr's SDK when the image's listed minimum emulator is newer than the one in use (Android 17 images need 37.2); they appear in its `installed` list. No existing field changed meaning. |
 | 0.1 (additive) | #128 (D51): slim iOS simulators. New `simulator.slim {device, force?}` and `simulator.unslim {device, force?}` (long-running) → `{udid, slim, changed, services, simulator}` (`services`: how many `launchctl` changes were made; with `changed: false` there was no reboot). A runtime older than iOS 18.5, or another platform, is `usage` with `details.reason: "slim_unsupported"`; read-back changes lost at the reboot are `sdk` with `details.lost`. `simulator.create` and `simulator.lease` gain `slim`; `simulator.clone` gains `slim` and `force` and **becomes long-running** (it answers with a job, which `jidr-client`, the CLI and MCP follow). `Simulator` gains `slim` (bool). `simulator.erase` clears it. The `simulator.changed` event gains `slim` when slimming changed it. `host.budget` counts a booted simulator at max(1024 MB slim or 4096 MB stock, its measured footprint) and fills its `measured_mb`, which used to be absent. Admission of a slim boot or lease needs 1024 MB. No other field changed meaning. |
 | 0.1 (additive) | #22 (D52): `fingerprint.scenario {device, scenario, finger?}` → `{scenario, finger?, delivered}` (widgets provider). `scenario` is `recognized` or `unrecognized` (a console touch and lift, every API; `finger` defaults to 1 and 10) or `dirty`, `partial`, `insufficient`, `too_fast`, `too_slow` (Android's biometric test session, API 31 and later, an enrolled finger needed; older APIs, a device without a sensor or without an enrolled finger are `usage`; an injector that isn't built is `not_found`). `delivered` says whether an authentication or detection was running (from `dumpsys fingerprint`), `null` when Android doesn't show it. No existing command changed. |
+| 0.1 (additive) | D53, remote hosts phase 1 (MCP and the CLI drive devices only through the daemon): new `input.tap {device, x, y}` → `{tapped: [x, y]}`, `input.swipe {device, x1, y1, x2, y2, duration_ms?}` → `{swiped, duration_ms}`, `input.text {device, text}` → `{typed}` (printable ASCII, `usage` otherwise), `input.screen {device}` → `{width, height}` (screen pixels, rotation applied) and `ui.dump {device}` → `{xml}` for emulators (widgets provider), and `physical.screen {device}` and `physical.ui_dump {device}` for phones, with the same results. `media.screenshot`, `physical.screenshot` and `simulator.screenshot` gain `inline` and `max_size`: `max_size` (16 or more) fits the image in a square of that many pixels (keeping its aspect ratio; smaller images stay as they are), and with `inline: true` nothing is saved and the result is `{png, width, height, screen?}` instead of `{path, width, height}`: `png` is the PNG in base64, `screen` the screen's own size when `max_size` scaled the image. An inline PNG over 3 MB is `usage` (pass `max_size`), and `inline` with `path` is `usage`. Without `inline` and `max_size` nothing changed. |
 | 0.1 (transport) | D54: on Windows the daemon listens on the named pipe `\\.\pipe\jidr-<16 hex digits of the SHA-256 of the lowercased data directory>`, readable and writable only by the current user, remote clients refused, instead of a Unix socket. Framing, methods, results and errors are unchanged. `daemon.status.socket` holds the pipe name there. |

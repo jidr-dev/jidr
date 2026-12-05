@@ -247,6 +247,9 @@ async fn five_agent_tasks() {
         },
         Arc::new(jidr_backend::AospBackend::new()),
     )
+    // As `jidr daemon` has it: MCP's device tools call `media.screenshot`,
+    // `input.*`, `key.press` and `ui.dump` from the widgets provider (D53).
+    .provider(jidr_widgets::provider())
     .build()
     .unwrap();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();

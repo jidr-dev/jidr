@@ -90,6 +90,7 @@ rustyline = { version = "19.0", default-features = false, features = ["with-file
 rmcp = "3.5"
 slint = "1.18"
 png = "0.18"
+base64 = "0.22"
 # The GUI's translations (issue #29): macOS preferred languages, and the
 # catalogs build.rs compiles in (the same parser Slint uses).
 sys-locale = "0.3.2"

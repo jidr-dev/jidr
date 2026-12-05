@@ -1,7 +1,7 @@
 //! `physical.*` (#92) against a fake `adb` that knows two phones, an
 //! emulator and a phone without USB permissions: listing, readiness,
-//! screenshots, input, files, logcat, recording and the track-devices
-//! events.
+//! screenshots (inline too), input, the screen size and UI tree, files,
+//! logcat, recording and the track-devices events.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
@@ -59,6 +59,13 @@ fn answer(dir: &Path, call: &Call, reply: &mut Reply) -> i32 {
             "dumpsys battery" => reply.out("  USB powered: true\n  status: 2\n  level: 87\n  scale: 100\n"),
             "wm size" => reply.out("Physical size: 1080x2400\n"),
             "wm density" => reply.out("Physical density: 420\n"),
+            "dumpsys input | grep -m1 SurfaceOrientation" => {
+                reply.out("      SurfaceOrientation: 1\n")
+            }
+            cmd if cmd.starts_with("uiautomator") => reply.out(
+                "UI hierchary dumped to: /data/local/tmp/jidr_ui.xml\n\
+                 <?xml version='1.0'?><hierarchy rotation=\"1\"/>\n",
+            ),
             "screenrecord" => {
                 let (pid, stop) = (dir.join("rec.pid"), dir.join("rec.stop"));
                 std::fs::write(&pid, std::process::id().to_string()).unwrap();
@@ -298,6 +305,57 @@ async fn screenshots_input_files_logcat_shell_and_reboot_go_through_adb() {
 }
 
 #[tokio::test]
+async fn inline_screenshots_the_screen_size_and_the_ui_tree() {
+    let h = Harness::start().await;
+    let dir = fake_adb(&h);
+    let mut c = h.client().await;
+    let d = "R5CT1234ABC";
+    let shot = c
+        .ok(
+            "physical.screenshot",
+            json!({ "device": d, "inline": true }),
+        )
+        .await;
+    assert_eq!(
+        (shot["width"].clone(), shot["height"].clone()),
+        (json!(1080), json!(2400))
+    );
+    // base64 of the PNG signature.
+    assert!(
+        shot["png"].as_str().unwrap().starts_with("iVBORw0KGgo"),
+        "{shot}"
+    );
+    assert!(shot.get("path").is_none(), "nothing is saved: {shot}");
+    assert!(shot.get("screen").is_none(), "not scaled: {shot}");
+    let e = c
+        .err(
+            "physical.screenshot",
+            json!({ "device": d, "inline": true, "path": h.tmp.path().join("x.png") }),
+        )
+        .await;
+    assert_eq!(e["data"]["code"], "usage");
+    let e = c
+        .err("physical.screenshot", json!({ "device": d, "max_size": 4 }))
+        .await;
+    assert_eq!(e["data"]["code"], "usage");
+
+    // The fake reports a quarter turn, so width and height swap.
+    let size = c.ok("physical.screen", json!({ "device": d })).await;
+    assert_eq!(size, json!({ "width": 2400, "height": 1080 }));
+
+    let ui = c.ok("physical.ui_dump", json!({ "device": d })).await;
+    assert_eq!(
+        ui["xml"],
+        "<?xml version='1.0'?><hierarchy rotation=\"1\"/>"
+    );
+    assert!(
+        calls(&dir).contains("uiautomator dump '/data/local/tmp/jidr_ui.xml'"),
+        "the dump stays out of shared storage"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn a_recording_runs_until_stopped_then_lands_on_this_mac() {
     let h = Harness::start().await;
     let dir = fake_adb(&h);
@@ -419,7 +477,11 @@ async fn only_the_phone_shell_is_destructive() {
         .iter()
         .filter(|s| s["id"].as_str().unwrap().starts_with("physical."))
         .collect();
-    assert_eq!(physical.len(), 16);
+    assert_eq!(physical.len(), 18);
+    // D53: MCP's phone tools need the screen size and UI tree from the daemon.
+    for id in ["physical.screen", "physical.ui_dump"] {
+        assert!(physical.iter().any(|s| s["id"] == id), "{id} not listed");
+    }
     for s in physical {
         let destructive = s["destructive"] == true;
         assert_eq!(destructive, s["id"] == "physical.shell", "{s}");

@@ -8,6 +8,7 @@ pub mod paths;
 pub mod physical;
 pub mod provider;
 pub mod rpc;
+pub mod shot;
 pub mod simulator;
 pub mod track;
 
