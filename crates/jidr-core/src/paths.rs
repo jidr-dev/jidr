@@ -10,12 +10,28 @@ pub const JIDR_HOME_ENV: &str = "JIDR_HOME";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JidrPaths {
-    /// `~/Library/Application Support/Jidr`
+    /// `~/Library/Application Support/Jidr`; `%LOCALAPPDATA%\Jidr\data` on Windows.
     pub data: PathBuf,
-    /// `~/Library/Caches/Jidr`
+    /// `~/Library/Caches/Jidr`; `%LOCALAPPDATA%\Jidr\cache` on Windows.
     pub cache: PathBuf,
-    /// `~/Library/Logs/Jidr`
+    /// `~/Library/Logs/Jidr`; `%LOCALAPPDATA%\Jidr\logs` on Windows.
     pub logs: PathBuf,
+}
+
+/// Where the daemon listens (D54): a Unix socket, or a named pipe on Windows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Endpoint {
+    Unix(PathBuf),
+    Pipe(String),
+}
+
+impl std::fmt::Display for Endpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unix(p) => write!(f, "{}", p.display()),
+            Self::Pipe(name) => f.write_str(name),
+        }
+    }
 }
 
 impl JidrPaths {
@@ -23,6 +39,14 @@ impl JidrPaths {
     pub fn discover() -> JidrResult<Self> {
         if let Some(home) = std::env::var_os(JIDR_HOME_ENV).filter(|h| !h.is_empty()) {
             return Ok(Self::under(PathBuf::from(home)));
+        }
+        if cfg!(windows) {
+            // `data_dir()` is the roaming profile (tens of GB of SDK would
+            // roam), and `data_local_dir()` and `cache_dir()` are the same
+            // folder there, so keep three folders under one local root.
+            let local = dirs::data_local_dir()
+                .ok_or_else(|| JidrError::unexpected("no local data directory for this user"))?;
+            return Ok(Self::under(local.join("Jidr")));
         }
         let data = dirs::data_dir()
             .ok_or_else(|| JidrError::unexpected("no data directory for this user"))?
@@ -75,9 +99,20 @@ impl JidrPaths {
         self.data.join("consent.json")
     }
 
-    /// The daemon's Unix socket.
+    /// The daemon's Unix socket path (`Endpoint::Unix`'s path).
     pub fn socket(&self) -> PathBuf {
         self.data.join("daemon.sock")
+    }
+
+    /// Where the daemon listens: `<data>/daemon.sock`, or on Windows the
+    /// named pipe [`pipe_name`] derives from the data directory, so
+    /// `JIDR_HOME` keeps daemons apart there too.
+    pub fn endpoint(&self) -> Endpoint {
+        if cfg!(windows) {
+            Endpoint::Pipe(pipe_name(&self.data))
+        } else {
+            Endpoint::Unix(self.data.join("daemon.sock"))
+        }
     }
 
     /// Download cache (SDK archives, Magisk APKs by SHA-256).
@@ -99,20 +134,12 @@ impl JidrPaths {
 }
 
 /// `<dir>/<name> 2026-10-13 at 14.02.07.<ext>`, made unique: where
-/// screenshots and recordings go by default. `name` loses `/ : \\ "` and
-/// control characters (file names reach the GUI's pasteboard script).
+/// screenshots and recordings go by default. `name` loses the characters
+/// Windows forbids in file names, `/ : \\ " < > | ? *`, and control
+/// characters (file names reach the GUI's pasteboard script).
 pub fn capture_path(dir: &Path, name: &str, ext: &str) -> PathBuf {
     let stamp = chrono::Local::now().format("%Y-%m-%d at %H.%M.%S");
-    let safe: String = name
-        .chars()
-        .map(|c| {
-            if matches!(c, '/' | ':' | '\\' | '"') || c.is_control() {
-                '-'
-            } else {
-                c
-            }
-        })
-        .collect();
+    let safe = safe_file_name(name);
     let mut p = dir.join(format!("{safe} {stamp}.{ext}"));
     let mut n = 2;
     while p.exists() {
@@ -120,6 +147,28 @@ pub fn capture_path(dir: &Path, name: &str, ext: &str) -> PathBuf {
         n += 1;
     }
     p
+}
+
+fn safe_file_name(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if matches!(c, '/' | ':' | '\\' | '"' | '<' | '>' | '|' | '?' | '*') || c.is_control() {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// The daemon's named pipe for a data directory:
+/// `\\.\pipe\jidr-<first 16 hex digits of the SHA-256 of its lowercased path>`.
+/// Lowercased because Windows paths are case-insensitive.
+pub fn pipe_name(data: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let key = data.to_string_lossy().to_lowercase();
+    let digest = Sha256::digest(key.as_bytes());
+    format!(r"\\.\pipe\jidr-{}", &hex::encode(digest)[..16])
 }
 
 /// `~/<sub>/Jidr`, e.g. `~/Pictures/Jidr` for screenshots.
@@ -139,8 +188,45 @@ mod tests {
         let p = JidrPaths::under("/tmp/j");
         assert_eq!(p.sdk(), PathBuf::from("/tmp/j/data/sdk"));
         assert_eq!(p.avd_home(), PathBuf::from("/tmp/j/data/avd"));
-        assert_eq!(p.socket(), PathBuf::from("/tmp/j/data/daemon.sock"));
+        #[cfg(unix)]
+        assert_eq!(
+            p.endpoint(),
+            Endpoint::Unix(PathBuf::from("/tmp/j/data/daemon.sock"))
+        );
         assert!(p.owns(Path::new("/tmp/j/cache/downloads/x")));
         assert!(!p.owns(Path::new("/Users/me/Library/Android/sdk")));
+    }
+
+    /// Regression (D54): on Windows `data_local_dir()` and `cache_dir()` are
+    /// one folder, so cleaning caches would have deleted the SDK.
+    #[test]
+    fn data_cache_and_logs_are_distinct() {
+        let p = JidrPaths::discover().unwrap();
+        assert_ne!(p.data, p.cache);
+        assert_ne!(p.data, p.logs);
+        assert_ne!(p.cache, p.logs);
+        assert!(!p.data.starts_with(&p.cache) && !p.cache.starts_with(&p.data));
+    }
+
+    #[test]
+    fn pipe_names_follow_the_data_dir() {
+        let a = pipe_name(Path::new(r"C:\Users\Me\AppData\Local\Jidr\data"));
+        assert!(a.starts_with(r"\\.\pipe\jidr-"), "{a}");
+        assert_eq!(a.len(), r"\\.\pipe\jidr-".len() + 16);
+        assert_eq!(
+            a,
+            pipe_name(Path::new(r"c:\users\me\appdata\local\jidr\data")),
+            "case doesn't matter on Windows"
+        );
+        assert_ne!(a, pipe_name(Path::new(r"C:\Temp\jidr-test\data")));
+    }
+
+    #[test]
+    fn capture_names_are_safe_on_windows() {
+        assert_eq!(
+            safe_file_name(r#"a/b:c\d"e<f>g|h?i*j"#),
+            "a-b-c-d-e-f-g-h-i-j"
+        );
+        assert_eq!(safe_file_name("Pixel 9 (API 35)"), "Pixel 9 (API 35)");
     }
 }
