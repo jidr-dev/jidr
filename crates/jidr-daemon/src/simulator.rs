@@ -190,6 +190,12 @@ pub struct ScreenshotParams {
     /// Where to save the PNG (default `~/Pictures/Jidr/<name> <time>.png`).
     #[serde(default)]
     pub path: Option<PathBuf>,
+    /// Return the PNG in the answer (`png`, base64) instead of saving a file.
+    #[serde(default)]
+    pub inline: bool,
+    /// Fit the image in a square of this many pixels, keeping its aspect ratio.
+    #[serde(default)]
+    pub max_size: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -793,7 +799,7 @@ pub fn specs() -> Vec<CommandSpec> {
         .destructive(),
         CommandSpec::new::<ScreenshotParams>(
             "simulator.screenshot",
-            "Save a PNG of a simulator's screen",
+            "Save a PNG of a simulator's screen, or return it inline",
         ),
         CommandSpec::new::<RecordParams>(
             "simulator.record",
@@ -1068,8 +1074,18 @@ impl CommandProvider for SimulatorProvider {
             }
             "simulator.screenshot" => {
                 let p: ScreenshotParams = parse_params(params)?;
+                jidr_core::shot::check_params(p.inline, p.path.is_some(), p.max_size)?;
                 let s = self.booted(&simctl, &p.device).await?;
-                let png = simctl.screenshot_png(&s.udid).await?;
+                let full = simctl.screenshot_png(&s.udid).await?;
+                let screen = jidr_core::shot::png_size(&full);
+                let png = match p.max_size {
+                    Some(m) => jidr_core::shot::fit_png(&full, m)?.0,
+                    None => full,
+                };
+                if p.inline {
+                    let scaled = p.max_size.is_some();
+                    return jidr_core::shot::inline_answer(&png, screen.filter(|_| scaled));
+                }
                 let path = p.path.unwrap_or_else(|| {
                     jidr_core::paths::capture_path(
                         &jidr_core::paths::capture_dir("Pictures"),
@@ -1078,7 +1094,7 @@ impl CommandProvider for SimulatorProvider {
                     )
                 });
                 write_file(&path, &png)?;
-                let (w, h) = crate::physical::png_size(&png).unwrap_or((0, 0));
+                let (w, h) = jidr_core::shot::png_size(&png).unwrap_or((0, 0));
                 Ok(json!({ "path": path, "width": w, "height": h }))
             }
             "simulator.record" => {

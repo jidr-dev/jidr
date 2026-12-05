@@ -32,6 +32,12 @@ pub struct ShotParams {
     /// Where to save the PNG (default `~/Pictures/Jidr/<device> <time>.png`).
     #[serde(default)]
     pub path: Option<PathBuf>,
+    /// Return the PNG in the answer (`png`, base64) instead of saving a file.
+    #[serde(default)]
+    pub inline: bool,
+    /// Fit the image in a square of this many pixels, keeping its aspect ratio.
+    #[serde(default)]
+    pub max_size: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -58,7 +64,10 @@ pub struct Recordings(Mutex<HashMap<Uuid, Arc<AtomicBool>>>);
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        CommandSpec::new::<ShotParams>("media.screenshot", "Save a PNG of the screen"),
+        CommandSpec::new::<ShotParams>(
+            "media.screenshot",
+            "Save a PNG of the screen, or return it inline",
+        ),
         CommandSpec::new::<RecordParams>(
             "media.record",
             "Record the screen and the device's audio to MP4 (H.264, AAC) until media.record_stop or max_seconds",
@@ -118,17 +127,35 @@ pub async fn call(
     match method {
         "media.screenshot" => {
             let p: ShotParams = parse_params(params)?;
+            jidr_core::shot::check_params(p.inline, p.path.is_some(), p.max_size)?;
             let t = target(ctx, &p.device).await?;
+            // ADR-0001: ask for width *and* height, or the emulator ignores
+            // the size. It keeps the aspect ratio.
+            let (width, height) = p.max_size.map(|m| (m, m)).unwrap_or_default();
             let img = t
                 .grpc()
                 .await?
                 .get_screenshot(pb::ImageFormat {
                     format: pb::image_format::ImgFormat::Png as i32,
+                    width,
+                    height,
                     ..Default::default()
                 })
                 .await
                 .map_err(grpc_err("getScreenshot"))?
                 .into_inner();
+            if p.inline {
+                if img.image.is_empty() {
+                    return Err(JidrError::unexpected(
+                        "the display is off (empty screenshot); press the power key to wake it",
+                    ));
+                }
+                let screen = match p.max_size {
+                    Some(_) => t.adb().screen_size().await.ok(),
+                    None => None,
+                };
+                return jidr_core::shot::inline_answer(&img.image, screen);
+            }
             let path = p
                 .path
                 .unwrap_or_else(|| default_path(&home_dir("Pictures"), &t.device.name, "png"));

@@ -299,6 +299,35 @@ async fn widgets_core_commands() {
             .any(|l| l.contains("mCurrentFocus") && l.to_lowercase().contains("launcher"))
     })
     .await;
+    // D53: touch input and the UI tree go through the daemon.
+    let screen = env.call("input.screen", json!({})).await;
+    let (w, h) = (screen["width"].as_u64(), screen["height"].as_u64());
+    assert!(
+        matches!((w, h), (Some(720), Some(1280)) | (Some(1280), Some(720))),
+        "{screen}"
+    );
+    let tree = env.call("ui.dump", json!({})).await;
+    assert!(
+        tree["xml"].as_str().unwrap().contains("<hierarchy"),
+        "{tree}"
+    );
+    let tap = env.call("input.tap", json!({ "x": 10, "y": 10 })).await;
+    assert_eq!(tap["tapped"], json!([10, 10]));
+    env.call(
+        "input.swipe",
+        json!({ "x1": 360, "y1": 900, "x2": 360, "y2": 600, "duration_ms": 200 }),
+    )
+    .await;
+    let typed = env.call("input.text", json!({ "text": "jidr test" })).await;
+    assert_eq!(typed["typed"], 9);
+    let e = env
+        .client
+        .call("input.text", json!({ "device": env.device, "text": "جذر" }))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, jidr_core::ErrorCode::Usage);
+    env.call("key.press", json!({ "key": "home" })).await;
+
     // The volume panel shows for a few seconds after a press and then hides,
     // and one `dumpsys window` can take that long on a CI runner. So press,
     // watch for up to 4 s, and press again if it was missed. The window is
