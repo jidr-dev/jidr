@@ -280,10 +280,25 @@ fn state_of(d: &Value) -> &str {
 }
 
 fn dirs_home() -> JidrResult<std::path::PathBuf> {
-    std::env::var_os("HOME")
+    home_from(
+        std::env::var_os("HOME"),
+        cfg!(windows)
+            .then(|| std::env::var_os("USERPROFILE"))
+            .flatten(),
+    )
+    .ok_or_else(|| JidrError::unexpected("HOME is not set"))
+}
+
+/// `HOME`, else (on Windows, which doesn't set `HOME`) `USERPROFILE`.
+fn home_from(
+    home: Option<std::ffi::OsString>,
+    profile: Option<std::ffi::OsString>,
+) -> Option<std::path::PathBuf> {
+    [home, profile]
+        .into_iter()
+        .flatten()
         .map(std::path::PathBuf::from)
-        .filter(|h| h.is_absolute())
-        .ok_or_else(|| JidrError::unexpected("HOME is not set"))
+        .find(|h| h.is_absolute())
 }
 
 fn parse_job(s: &str) -> JidrResult<Uuid> {
@@ -1589,6 +1604,22 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression (W6): Windows doesn't set `HOME`, so `jidr uninstall`
+    /// failed with "HOME is not set" there.
+    #[test]
+    fn home_falls_back_to_the_profile_folder() {
+        let abs = std::env::temp_dir();
+        let os = |p: &std::path::Path| Some(p.as_os_str().to_owned());
+        assert_eq!(home_from(os(&abs), None), Some(abs.clone()));
+        assert_eq!(home_from(None, os(&abs)), Some(abs.clone()), "USERPROFILE");
+        assert_eq!(
+            home_from(Some("relative".into()), os(&abs)),
+            Some(abs.clone()),
+            "Git Bash's /c/Users/me isn't absolute on Windows"
+        );
+        assert_eq!(home_from(None, None), None);
+    }
 
     #[test]
     fn finger_says_when_nothing_was_listening() {
