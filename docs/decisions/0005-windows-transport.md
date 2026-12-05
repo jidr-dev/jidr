@@ -1,6 +1,6 @@
 # ADR-0005: The daemon transport on Windows
 
-- **Status:** Accepted (2026-12-05, D54). The spike results below are still pending.
+- **Status:** Accepted (2026-12-05, D54). Spike results are below; spike 2 (the discovery folder) is still open.
 - **Issue:** #50. Plan: [`docs/research/windows-plan.md`](../research/windows-plan.md), decisions Q1 and Q2, phases W2 and W3. Research: [`docs/research/linux-windows.md`](../research/linux-windows.md) §4.
 - **Built in:** W2 (the `Endpoint` type and the pipe name, in `jidr-core`) and W3 (the client and daemon transport, the pipe's DACL).
 
@@ -104,16 +104,16 @@ Every instance sets `reject_remote_clients(true)` (`PIPE_REJECT_REMOTE_CLIENTS`)
 
 ## Spike results (W0)
 
-The spike is a throwaway `workflow_dispatch` workflow on `windows-2025` (branch `spike/windows-emulator`, never merged). Results go here when it has run.
+The spike was a throwaway `workflow_dispatch` workflow on `windows-2025` (branch `spike/windows-emulator`, never merged), run 47464236822 on 2026-12-05. The host was Windows Server 2025 Datacenter 10.0.26100 with 4 vCPUs (AMD EPYC 7763) and 16 GB RAM, with the Windows Hypervisor Platform turned on. The packages were `emulator` and `platform-tools` from sdkmanager, plus `system-images;android-35;google_apis;x86_64` (kernel 6.6.50-android15).
 
 | # | Question | Result |
 |---|---|---|
-| 1 | Does an x86_64 API 35 image boot on `windows-2025` (`-accel-check`, `-no-window -gpu swiftshader -no-snapshot`), how long does it take, and is it stable over 3 runs? Decides W10. | pending |
-| 2 | Where does the emulator's `pid_<pid>.ini` discovery file land (`%TEMP%\avd\running`?), including with a non-default `TEMP`? | pending |
-| 3 | What mode does a file pushed with `adb push` from Windows get (`stat -c %a`)? | pending |
-| 4 | Does `adb emu kill` stop `emulator.exe` and its `qemu-system-x86_64.exe` child? Does killing `emulator.exe` alone leave the child running? Where is `.emulator_console_auth_token`? | pending |
-| 5 | Does the emulator boot with `ANDROID_AVD_HOME` under a folder with a space and a non-ASCII character? | pending |
-| 6 | Does `cargo build -p jidr-root -p jidr-daemon` build its C dependencies (`aws-lc-sys`, `libz-sys`, `lz4-sys`, `liblzma-sys`) with MSVC, and does `aws-lc-sys` need NASM or CMake on the runner? | pending |
+| 1 | Does an x86_64 API 35 image boot on `windows-2025`, how long does it take, and is it stable? Decides W10. | **Yes.** `emulator -accel-check` gives `WHPX(10.0.26100) is installed and usable.` With `-no-window -gpu swiftshader -no-snapshot`, three runs on three runners reached `sys.boot_completed` in 203, 192 and 192 s, plus 205 s from the awkward path (5). None failed. So W10 is a non-required `windows-2025` CI job, not a manual gate. |
+| 2 | Where does the emulator's `pid_<pid>.ini` discovery file land, including with a non-default `TEMP`? | **Not found yet.** While the emulator ran, nothing named `pid_*.ini` was found under `%TEMP%`, `%LOCALAPPDATA%` (recursively, which covers `%LOCALAPPDATA%\Temp\avd\running`), `%USERPROFILE%\.android` or the workspace temp folder, with either the default or a non-default `TEMP`. A wider search is needed before W5's discovery branch. |
+| 3 | What mode does a file pushed with `adb push` from Windows get? | Files arrive as **666**, folders as **775**, owned by `shell:shell` in `/data/local/tmp`. Windows has no executable bit, so nothing pushed is executable. Jidr already runs `chmod` after every push it executes (the Magisk environment, `jidr-helper`, `cacerts`), so nothing breaks. Pushing to `/sdcard/Download` straight after `sys.boot_completed` failed in every run, because storage wasn't mounted yet. That isn't specific to Windows. |
+| 4 | Does `adb emu kill` stop the emulator and its child? Does killing `emulator.exe` alone leave the child running? Where is the console token? | `adb emu kill` ended `emulator.exe` and every child in 20 s in all three runs, and the discovery folder was left clean. Killing `emulator.exe` alone with `TerminateProcess` **leaves its child running** (it was still there 10 s later), so W5 must end the whole tree. The child is `qemu-system-x86_64-headless.exe` under `-no-window`, not `qemu-system-x86_64.exe`; it has its own `crashpad_handler.exe` and `netsimd.exe` children. The token is `%USERPROFILE%\.emulator_console_auth_token` (16 bytes). For W4's RAM budget, the qemu process's working set was 2.86–2.93 GB and its private bytes 3.60–3.65 GB. |
+| 5 | Does the emulator boot with `ANDROID_AVD_HOME` under a folder with a space and a non-ASCII character? | **Yes.** `avdmanager` created the AVD under `D:\a\_temp\Zoë Ali\avd`, and the emulator booted from it in 205 s. No `JIDR_HOME` workaround is needed for this case. |
+| 6 | Do the C dependencies build with MSVC, and does `aws-lc-sys` need NASM or CMake? | **Yes, without either.** `aws-lc-sys` 0.46 uses its `cc` builder (no CMake), and its `prebuilt-nasm` feature is on in Jidr's dependency graph, so the runner needs no NASM (none is installed). `aws-lc-sys`, `libz-sys` (bundled zlib, no vcpkg), `lz4-sys` and `liblzma-sys` built in 88 s from cold. `cargo build -p jidr-root -p jidr-daemon` then compiled every Jidr crate it needs (`jidr-core`, `-proto`, `-sdk`, `-adb`, `-backend`, `-root`, `-helper`, `-cpio`, `-simctl`) and stopped only at `jidr-daemon/src/server.rs`: `tokio::net::UnixListener`/`UnixStream` and `std::os::unix` (2 errors). That is the code W3 replaces. Contributors need Visual Studio's C++ build tools and nothing more. |
 
 ## Sources
 
