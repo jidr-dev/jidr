@@ -1,5 +1,6 @@
 //! `cargo xtask release`: the macOS release artifacts (Phases 12a and 12b),
-//! or, on x86_64 Linux, the headless tarball (#50, see [`run_linux`]).
+//! or, on x86_64 Linux, the tarball, the AppImage and the `.deb` (#50, D52,
+//! see [`run_linux`]).
 //!
 //! Builds `jidr` and `jidr-gui` in release mode and the arm64 on-device
 //! helper (`cargo xtask helper`, ADR-0003), assembles `Jidr.app`, packs
@@ -73,7 +74,7 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     if !cfg!(target_os = "macos") {
         bail!(
-            "release builds the macOS app and DMG on macOS, or the headless tarball on x86_64 Linux (D15, D49)"
+            "release builds the macOS app and DMG on macOS, or the Linux packages on x86_64 Linux (D15, D52)"
         );
     }
     let root = workspace_root();
@@ -196,15 +197,34 @@ pub fn run(args: &[String]) -> Result<()> {
 /// The Rust target the Linux tarball is built for and named after.
 const LINUX_TRIPLE: &str = "x86_64-unknown-linux-gnu";
 
-/// The on-device helper the Linux tarball ships: x86_64 hosts run x86_64
+/// The on-device helper the Linux packages ship: x86_64 hosts run x86_64
 /// guests (ADR-0003).
 const LINUX_HELPER: &str = "x86_64";
 
-/// The headless Linux release (#50, D49): `jidr` (CLI, daemon and MCP) with
-/// the x86_64 on-device helper and the licences, packed as
-/// `jidr-<version>-x86_64-unknown-linux-gnu.tar.gz` with a `.sha256` next to
-/// it. No GUI and no MCP bundle. `--dry-run` changes nothing here: nothing is
-/// signed on Linux.
+/// The app's ID: the `.desktop` file's and the icons' name, and the
+/// window's Wayland app ID and X11 class (like `CFBundleIdentifier`).
+const LINUX_APP_ID: &str = "ly.jidr.Jidr";
+
+/// Icon sizes in `apps/jidr-gui/assets/linux/<size>.png`.
+const LINUX_ICON_SIZES: [u32; 7] = [16, 32, 48, 64, 128, 256, 512];
+
+/// Where the `.deb` and the AppImage keep Jidr's binaries: `jidr-gui` finds
+/// `jidr` next to it and the daemon finds `helper/` next to itself.
+const LINUX_LIB: &str = "usr/lib/jidr";
+
+/// The Linux release (#50, D49, D52): `jidr` (CLI, daemon and MCP),
+/// `jidr-gui` (the desktop app), the x86_64 on-device helper, a `.desktop`
+/// file, icons and the licences, packed three ways:
+///
+/// - `jidr-<version>-x86_64-unknown-linux-gnu.tar.gz`;
+/// - `jidr_<version>_amd64.deb` (`dpkg-deb`; binaries in `/usr/lib/jidr`,
+///   linked from `/usr/bin`);
+/// - `Jidr-<version>-x86_64.AppImage`, when `APPIMAGETOOL` (and
+///   `APPIMAGE_RUNTIME`) name the pinned tools from
+///   `packaging/linux/appimage-tools.sh`; skipped with a note otherwise.
+///
+/// Each gets a `.sha256`, and `SHA256SUMS.txt` lists them all. No MCP bundle.
+/// `--dry-run` changes nothing here: nothing is signed on Linux.
 fn run_linux(opts: &Options) -> Result<()> {
     let root = workspace_root();
     let version = workspace_version()?;
@@ -216,7 +236,19 @@ fn run_linux(opts: &Options) -> Result<()> {
         .unwrap_or_else(|| target.join("release-artifacts"));
     println!("xtask: release {version} (Linux) → {}", out.display());
 
-    crate::run(&cargo(), &["build", "--release", "--locked", "-p", "jidr"])?;
+    crate::run(
+        &cargo(),
+        &[
+            "build",
+            "--release",
+            "--locked",
+            "-p",
+            "jidr",
+            "-p",
+            "jidr-gui",
+        ],
+    )?;
+    let bin = target.join("release");
     let helper = crate::helper::build(&[LINUX_HELPER])?
         .into_iter()
         .next()
@@ -226,16 +258,17 @@ fn run_linux(opts: &Options) -> Result<()> {
     if out.exists() {
         std::fs::remove_dir_all(&out).with_context(|| format!("clearing {}", out.display()))?;
     }
-    let name = format!("jidr-{version}-{LINUX_TRIPLE}");
     let staging = out.join("staging");
-    let dir = staging.join(&name);
-    assemble_linux(&root, &target.join("release/jidr"), &helper, &dir)?;
-    let findings = if opts.scan {
-        scan_linux(&dir)?
-    } else {
-        Vec::new()
-    };
+    let mut findings = Vec::new();
+    let mut artifacts = Vec::new();
 
+    // Tarball.
+    let name = format!("jidr-{version}-{LINUX_TRIPLE}");
+    let dir = staging.join(&name);
+    assemble_linux(&root, &bin, &helper, &dir)?;
+    if opts.scan {
+        findings.extend(scan_linux(&dir, &["jidr", "jidr-gui"])?);
+    }
     let tarball = format!("{name}.tar.gz");
     tool_output(
         "tar",
@@ -251,47 +284,282 @@ fn run_linux(opts: &Options) -> Result<()> {
         ],
         &out,
     )?;
+    artifacts.push(tarball);
+
+    // .deb.
+    let deb_root = staging.join("deb");
+    assemble_deb(&root, &bin, &helper, &deb_root, &version)?;
+    if opts.scan {
+        findings.extend(scan_linux(&deb_root, &LINUX_OWN_ELVES)?);
+    }
+    let deb = format!("jidr_{version}_amd64.deb");
+    tool_output(
+        "dpkg-deb",
+        &[
+            "--root-owner-group",
+            "-Zxz",
+            "--build",
+            &path_str(&deb_root)?,
+            &deb,
+        ],
+        &out,
+    )?;
+    artifacts.push(deb);
+
+    // AppImage.
+    match std::env::var_os("APPIMAGETOOL") {
+        Some(appimagetool) => {
+            let appdir = staging.join("Jidr.AppDir");
+            assemble_appdir(&root, &bin, &helper, &appdir, &version)?;
+            if opts.scan {
+                findings.extend(scan_linux(&appdir, &LINUX_OWN_ELVES)?);
+            }
+            let image = format!("Jidr-{version}-x86_64.AppImage");
+            let mut cmd = Command::new(&appimagetool);
+            // appimagetool is an AppImage itself; runners have no FUSE.
+            cmd.env("APPIMAGE_EXTRACT_AND_RUN", "1")
+                .env("ARCH", "x86_64")
+                .current_dir(&out);
+            if let Some(runtime) = std::env::var_os("APPIMAGE_RUNTIME") {
+                cmd.arg("--runtime-file").arg(runtime);
+            }
+            let status = cmd
+                .arg("--no-appstream")
+                .arg(&appdir)
+                .arg(&image)
+                .status()
+                .context("running appimagetool")?;
+            if !status.success() {
+                bail!("appimagetool failed ({status})");
+            }
+            artifacts.push(image);
+        }
+        None => println!(
+            "xtask: no APPIMAGETOOL: skipping the AppImage (packaging/linux/appimage-tools.sh fetches it)"
+        ),
+    }
     std::fs::remove_dir_all(&staging).ok();
-    let sum = tool_output("sha256sum", &[&tarball], &out)?;
-    std::fs::write(out.join(format!("{tarball}.sha256")), &sum)?;
+
+    let mut sums = String::new();
+    for a in &artifacts {
+        let sum = tool_output("sha256sum", &[a], &out)?;
+        std::fs::write(out.join(format!("{a}.sha256")), &sum)?;
+        sums.push_str(&sum);
+    }
+    std::fs::write(out.join("SHA256SUMS.txt"), &sums)?;
     std::fs::write(out.join("VERSION"), format!("{version}\n"))?;
-    print!("{sum}");
+    print!("{sums}");
 
     if !findings.is_empty() {
         for f in &findings {
             println!("xtask: scan: {}: {}", f.path.display(), f.reason);
         }
         bail!(
-            "{} forbidden file(s) in the Linux tarball (Google SDK, system images or Magisk)",
+            "{} forbidden file(s) in the Linux packages (Google SDK, system images or Magisk)",
             findings.len()
         );
     }
     if opts.scan {
         println!("xtask: scan ok: no Google SDK binaries, system images or Magisk");
     }
-    println!("xtask: release ok: {}", out.join(&tarball).display());
+    println!("xtask: release ok: {}", artifacts.join(", "));
     Ok(())
 }
 
-/// The tarball's folder: `jidr`, `helper/x86_64/jidr-helper` next to it
-/// (where the daemon looks, `jidr_helper::host::search_dirs`) and the
-/// licences.
-fn assemble_linux(root: &Path, jidr: &Path, helper: &Path, dir: &Path) -> Result<()> {
-    copy(jidr, &dir.join("jidr"))?;
-    copy(helper, &dir.join(helper_path(LINUX_HELPER)))?;
-    for name in ["LICENSE-APACHE", "NOTICE"] {
-        copy(&root.join(name), &dir.join(name))?;
+/// Jidr's own ELFs in the `.deb` and the AppDir.
+const LINUX_OWN_ELVES: [&str; 2] = ["usr/lib/jidr/jidr", "usr/lib/jidr/jidr-gui"];
+
+/// The `.desktop` file and hicolor icons under `share` (`share/applications`,
+/// `share/icons/hicolor/<n>x<n>/apps`).
+fn linux_desktop_files(root: &Path, share: &Path) -> Result<()> {
+    copy(
+        &root.join(format!("packaging/linux/{LINUX_APP_ID}.desktop")),
+        &share.join(format!("applications/{LINUX_APP_ID}.desktop")),
+    )?;
+    for n in LINUX_ICON_SIZES {
+        copy(
+            &root.join(format!("apps/jidr-gui/assets/linux/{n}.png")),
+            &share.join(format!("icons/hicolor/{n}x{n}/apps/{LINUX_APP_ID}.png")),
+        )?;
     }
     Ok(())
 }
 
-/// [`scan_tree`] for the Linux tarball, where `jidr` itself is an ELF: it's
-/// ours, so only that exact file is let through.
-fn scan_linux(dir: &Path) -> Result<Vec<Finding>> {
-    let own = dir.join("jidr");
+/// `jidr`, `jidr-gui`, `helper/x86_64/jidr-helper` next to them (where the
+/// daemon looks, `jidr_helper::host::search_dirs`) in `dir`.
+fn linux_binaries(bin: &Path, helper: &Path, dir: &Path) -> Result<()> {
+    copy(&bin.join("jidr"), &dir.join("jidr"))?;
+    copy(&bin.join("jidr-gui"), &dir.join("jidr-gui"))?;
+    copy(helper, &dir.join(helper_path(LINUX_HELPER)))
+}
+
+fn linux_licences(root: &Path, dir: &Path) -> Result<()> {
+    for (from, name) in [
+        ("LICENSE-APACHE", "LICENSE-APACHE"),
+        ("apps/jidr-gui/LICENSE-GPL", "LICENSE-GPL"),
+        ("NOTICE", "NOTICE"),
+    ] {
+        copy(&root.join(from), &dir.join(name))?;
+    }
+    Ok(())
+}
+
+/// The tarball's folder: the binaries and the licences at the top, the
+/// `.desktop` file and icons in `share/` (ready for `~/.local/share`).
+fn assemble_linux(root: &Path, bin: &Path, helper: &Path, dir: &Path) -> Result<()> {
+    linux_binaries(bin, helper, dir)?;
+    linux_licences(root, dir)?;
+    linux_desktop_files(root, &dir.join("share"))
+}
+
+/// The `.deb`'s tree: the binaries in `/usr/lib/jidr`, linked from
+/// `/usr/bin`, the desktop files in `/usr/share`, the licences in
+/// `/usr/share/doc/jidr` and `DEBIAN/control`.
+fn assemble_deb(root: &Path, bin: &Path, helper: &Path, dir: &Path, version: &str) -> Result<()> {
+    let lib = dir.join(LINUX_LIB);
+    linux_binaries(bin, helper, &lib)?;
+    std::fs::create_dir_all(dir.join("usr/bin"))?;
+    for name in ["jidr", "jidr-gui"] {
+        std::os::unix::fs::symlink(
+            format!("../lib/jidr/{name}"),
+            dir.join("usr/bin").join(name),
+        )
+        .with_context(|| format!("linking /usr/bin/{name}"))?;
+    }
+    let share = dir.join("usr/share");
+    linux_desktop_files(root, &share)?;
+    let doc = share.join("doc/jidr");
+    linux_licences(root, &doc)?;
+    std::fs::write(
+        doc.join("copyright"),
+        "Jidr: Apache-2.0 (the CLI, daemon and MCP server, /usr/lib/jidr/jidr) and \
+         GPL-3.0-only (the desktop app, /usr/lib/jidr/jidr-gui). The licence texts \
+         and third-party notices are LICENSE-APACHE, LICENSE-GPL and NOTICE in this folder.\n",
+    )?;
+    let depends = deb_depends(&[&lib.join("jidr"), &lib.join("jidr-gui")]);
+    let size_kb = tree_size(dir)? / 1024 + 1;
+    std::fs::create_dir_all(dir.join("DEBIAN"))?;
+    std::fs::write(
+        dir.join("DEBIAN/control"),
+        deb_control(version, &depends, size_kb)?,
+    )?;
+    Ok(())
+}
+
+/// `DEBIAN/control` for the `.deb`.
+fn deb_control(version: &str, depends: &str, size_kb: u64) -> Result<String> {
+    let version = render_version("@VERSION@", version, "control")?;
+    Ok(format!(
+        "Package: jidr\n\
+         Version: {version}\n\
+         Architecture: amd64\n\
+         Maintainer: Jidr contributors <https://github.com/jidr-dev/jidr>\n\
+         Installed-Size: {size_kb}\n\
+         Depends: {depends}\n\
+         Recommends: xdg-desktop-portal, xdg-utils, zenity | kdialog\n\
+         Section: devel\n\
+         Priority: optional\n\
+         Homepage: https://jidr.ly\n\
+         Description: Android emulators with one-click root\n \
+         Jidr runs Google's Android Emulator with rooted devices, a desktop app,\n \
+         a CLI and an MCP server for agents. It downloads the emulator and system\n \
+         images from Google on first use, after you accept Google's licence.\n"
+    ))
+}
+
+/// The libraries the binaries need, from `dpkg-shlibdeps` when it's there
+/// (Debian and Ubuntu), else the ones Jidr is known to link.
+fn deb_depends(binaries: &[&Path]) -> String {
+    const KNOWN: &str =
+        "libc6 (>= 2.35), libgcc-s1, libfontconfig1, libfreetype6, libudev1, libxkbcommon0";
+    let Ok(tmp) = tempdir_in_target() else {
+        return KNOWN.into();
+    };
+    let _ = std::fs::create_dir_all(tmp.join("debian"));
+    let _ = std::fs::write(
+        tmp.join("debian/control"),
+        "Source: jidr\n\nPackage: jidr\n",
+    );
+    let mut cmd = Command::new("dpkg-shlibdeps");
+    cmd.arg("-O").current_dir(&tmp);
+    for b in binaries {
+        cmd.arg(format!("-e{}", b.display()));
+    }
+    let found = cmd
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .find_map(|l| l.strip_prefix("shlibs:Depends=").map(str::to_owned))
+        });
+    let _ = std::fs::remove_dir_all(&tmp);
+    found.unwrap_or_else(|| KNOWN.into())
+}
+
+fn tempdir_in_target() -> Result<PathBuf> {
+    let dir = target_dir(&workspace_root()).join(format!("deb-depends-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// Bytes in the regular files under `dir` (symlinks not followed).
+fn tree_size(dir: &Path) -> Result<u64> {
+    let mut total = 0;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d)? {
+            let e = e?;
+            let meta = std::fs::symlink_metadata(e.path())?;
+            if meta.is_dir() {
+                stack.push(e.path());
+            } else if meta.is_file() {
+                total += meta.len();
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// The AppImage's folder: `AppRun`, the `.desktop` file and icon at the top
+/// (as appimagetool wants), the rest laid out like the `.deb`.
+fn assemble_appdir(
+    root: &Path,
+    bin: &Path,
+    helper: &Path,
+    dir: &Path,
+    version: &str,
+) -> Result<()> {
+    linux_binaries(bin, helper, &dir.join(LINUX_LIB))?;
+    let share = dir.join("usr/share");
+    linux_desktop_files(root, &share)?;
+    linux_licences(root, &share.join("doc/jidr"))?;
+    let template = std::fs::read_to_string(root.join("packaging/linux/AppRun"))
+        .context("reading packaging/linux/AppRun")?;
+    let apprun = dir.join("AppRun");
+    std::fs::write(&apprun, render_version(&template, version, "AppRun")?)?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&apprun, std::fs::Permissions::from_mode(0o755))?;
+    }
+    copy(
+        &root.join(format!("packaging/linux/{LINUX_APP_ID}.desktop")),
+        &dir.join(format!("{LINUX_APP_ID}.desktop")),
+    )?;
+    copy(
+        &root.join("apps/jidr-gui/assets/linux/256.png"),
+        &dir.join(format!("{LINUX_APP_ID}.png")),
+    )
+}
+
+/// [`scan_tree`] for the Linux packages, where Jidr's own binaries are
+/// ELFs: only those exact files (`own`, relative to `dir`) are let through.
+fn scan_linux(dir: &Path, own: &[&str]) -> Result<Vec<Finding>> {
+    let own: Vec<PathBuf> = own.iter().map(|p| dir.join(p)).collect();
     Ok(scan_tree(dir)?
         .into_iter()
-        .filter(|f| f.path != own)
+        .filter(|f| !own.contains(&f.path))
         .collect())
 }
 
@@ -865,8 +1133,8 @@ mod tests {
         assert_eq!(names, ["jidr-helper", "payload.bin", "adb"]);
     }
 
-    /// The Linux tarball (#50): `jidr` is the one extra ELF let through,
-    /// and only at the top of the folder.
+    /// The Linux packages (#50, D52): `jidr` and `jidr-gui` are the only
+    /// extra ELFs let through, and only where the package puts them.
     #[test]
     fn linux_scan_allows_only_our_binaries() {
         let tmp = std::env::temp_dir().join(format!("jidr-scan-linux-{}", std::process::id()));
@@ -874,13 +1142,15 @@ mod tests {
         std::fs::create_dir_all(dir.join("helper/x86_64")).unwrap();
         std::fs::create_dir_all(dir.join("bin")).unwrap();
         std::fs::write(dir.join("jidr"), b"\x7fELF\x02").unwrap();
+        std::fs::write(dir.join("jidr-gui"), b"\x7fELF\x02").unwrap();
         std::fs::write(dir.join("helper/x86_64/jidr-helper"), b"\x7fELF\x02").unwrap();
         std::fs::write(dir.join("NOTICE"), b"notice").unwrap();
-        assert!(scan_linux(&dir).unwrap().is_empty());
+        assert!(scan_linux(&dir, &["jidr", "jidr-gui"]).unwrap().is_empty());
 
         std::fs::write(dir.join("bin/jidr"), b"\x7fELF\x02").unwrap();
         std::fs::write(dir.join("emulator"), b"x").unwrap();
-        let found = scan_linux(&dir).unwrap();
+        let found = scan_linux(&dir, &["jidr", "jidr-gui"]).unwrap();
+        let deb = scan_linux(&dir, &LINUX_OWN_ELVES).unwrap();
         std::fs::remove_dir_all(&tmp).unwrap();
         let paths: Vec<_> = found
             .iter()
@@ -890,6 +1160,54 @@ mod tests {
             paths,
             [PathBuf::from("bin/jidr"), PathBuf::from("emulator")]
         );
+        assert_eq!(deb.len(), 4, "the .deb's own binaries live in usr/lib/jidr");
+    }
+
+    #[test]
+    fn the_deb_control_names_the_version_and_depends() {
+        let c = deb_control("0.11.0", "libc6 (>= 2.35), libudev1", 4096).unwrap();
+        assert!(
+            c.starts_with("Package: jidr\nVersion: 0.11.0\nArchitecture: amd64\n"),
+            "{c}"
+        );
+        assert!(c.contains("\nDepends: libc6 (>= 2.35), libudev1\n"), "{c}");
+        assert!(c.contains("\nInstalled-Size: 4096\n"), "{c}");
+        // Continuation lines of the description start with a space.
+        assert!(
+            c.lines()
+                .skip_while(|l| !l.starts_with("Description:"))
+                .skip(1)
+                .all(|l| l.starts_with(' ')),
+            "{c}"
+        );
+        assert!(c.ends_with('\n'));
+        assert!(deb_control("0.11.0<x>", "", 1).is_err());
+    }
+
+    /// The packaging files the Linux release reads exist and agree.
+    #[test]
+    fn linux_packaging_files_are_in_place() {
+        let root = workspace_root();
+        let desktop =
+            std::fs::read_to_string(root.join(format!("packaging/linux/{LINUX_APP_ID}.desktop")))
+                .unwrap();
+        assert!(desktop.contains("\nExec=jidr-gui\n"), "{desktop}");
+        assert!(
+            desktop.contains(&format!("\nIcon={LINUX_APP_ID}\n")),
+            "{desktop}"
+        );
+        assert!(desktop.contains(&format!("\nStartupWMClass={LINUX_APP_ID}\n")));
+        for n in LINUX_ICON_SIZES {
+            assert!(
+                root.join(format!("apps/jidr-gui/assets/linux/{n}.png"))
+                    .is_file(),
+                "{n}"
+            );
+        }
+        let apprun = std::fs::read_to_string(root.join("packaging/linux/AppRun")).unwrap();
+        assert!(apprun.contains("@VERSION@"));
+        assert!(apprun.contains("JIDR_DAEMON_BIN"));
+        assert!(apprun.contains(LINUX_LIB));
     }
 
     #[test]

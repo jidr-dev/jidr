@@ -355,7 +355,11 @@ fn gamepad_action(ctx: &Rc<Ctx>, id: Uuid, action: &str, value: &str) -> bool {
         match r {
             Ok(v) if v["ended"] == "unplugged" => toast(
                 &c.app.as_weak(),
-                tr!("The game controller was disconnected from this Mac."),
+                if cfg!(target_os = "macos") {
+                    tr!("The game controller was disconnected from this Mac.")
+                } else {
+                    tr!("The game controller was disconnected from this computer.")
+                },
             ),
             Err(e) if !jidr_core::cancel::is_cancelled(&e) => toast(&c.app.as_weak(), e.message),
             _ => {}

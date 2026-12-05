@@ -1,5 +1,6 @@
 // Create / edit device sheet (the Workbench create design).
 
+import { Platform } from "platform.slint";
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { T, Role, Tone, Button, ButtonKind, TextField, Checkbox, Hint, FieldLabel, Pill } from "components/base.slint";
@@ -123,7 +124,7 @@ export component DeviceSheet inherits Sheet {
         y: hw-y;
         width: third;
         label: @tr("RAM");
-        hint: @tr("Your Mac has {}.", root.host-ram);
+        hint: Platform.mac ? @tr("Your Mac has {}.", root.host-ram) : @tr("This computer has {}.", root.host-ram);
         TextField {
             text: root.form.ram-gb;
             unit: "GB";
@@ -238,7 +239,7 @@ export component DeviceSheet inherits Sheet {
                     visible: i == 1;
                     kind: ButtonKind.primary;
                     text: root.form.edit ? @tr("Save") : @tr("Create");
-                    kbd: "⌘↵";
+                    kbd: Platform.cmd("↵");
                     clicked => { root.submit(root.form); }
                 }
             }

@@ -49,7 +49,7 @@ See [docs/clean-room.md](docs/clean-room.md). In short: use only Genymotion's pu
 - `unsafe` is denied by default. A crate that truly needs it allows it locally with a comment explaining why.
 - Every bug fix gets a regression test.
 - Every string the app shows is translatable (issue #29): `@tr("…")` in `.slint`, `tr!` / `trn!` from `crate::i18n` in the GUI's Rust code, never a bare literal. Run `cargo xtask i18n` after changing strings, then add the translations (`crates/jidr-ui/i18n/README.md` has the rules and glossary). Arabic placeholders sit inside U+2068 … U+2069. The CLI, the daemon and MCP stay English.
-- Emulators launch with `-gpu host` on macOS (ADR-0001: `auto` falls back to software rendering under `-no-window`); CI on Linux KVM uses `swiftshader_indirect`.
+- Emulators launch with `-gpu host` on macOS (ADR-0001: `auto` falls back to software rendering under `-no-window`); Linux desktops use `host` and retry once with `swiftshader` when the GPU fails; headless hosts and CI on Linux KVM use `swiftshader` (`swiftshader_indirect` is deprecated, D52).
 - Android Studio's SDK and AVDs are read-only (D3). Jidr's own SDK lives in `~/Library/Application Support/Jidr/sdk`. Tests create AVDs in temp dirs, never in `~/.android/avd`.
 - Never accept a Google SDK license on a user's behalf outside a test context.
 

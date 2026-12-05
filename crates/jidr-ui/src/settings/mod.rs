@@ -280,23 +280,9 @@ pub fn add_to_claude(path: &Path, jidr_bin: &str) -> Result<(), String> {
     std::fs::write(path, merged).map_err(|e| e.to_string())
 }
 
-/// Copies text to the macOS pasteboard.
+/// Copies text to the clipboard.
 pub fn copy_text(text: &str) {
-    use std::io::Write as _;
-    if let Ok(mut child) = std::process::Command::new("pbcopy")
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-    {
-        if let Some(stdin) = child.stdin.as_mut() {
-            let _ = stdin.write_all(text.as_bytes());
-        }
-        let _ = child.wait();
-    }
-}
-
-/// Opens a URL or reveals a path with macOS `open`.
-pub fn open_external(args: &[&str]) {
-    let _ = std::process::Command::new("open").args(args).spawn();
+    crate::desktop::copy_text(text);
 }
 
 fn models<T: Clone + 'static>(v: Vec<T>) -> slint::ModelRc<T> {
@@ -456,7 +442,7 @@ pub fn open(ctx: &std::rc::Rc<crate::app::Ctx>, tab: i32) {
     let data = ctx.paths.data.clone();
     win.on_show_sdk(move || {
         let sdk = data.join("sdk");
-        open_external(&["-R", &sdk.to_string_lossy()]);
+        crate::desktop::reveal(&sdk);
     });
     win.on_change_sdk(|| {});
     let c = ctx.clone();
@@ -491,8 +477,8 @@ pub fn open(ctx: &std::rc::Rc<crate::app::Ctx>, tab: i32) {
         crate::app::toast(&c.app.as_weak(), tr!("Copied"));
     });
     let repo = env!("CARGO_PKG_REPOSITORY");
-    win.on_open_source(move || open_external(&[repo]));
-    win.on_sponsor(move || open_external(&[repo]));
+    win.on_open_source(move || crate::desktop::open_url(repo));
+    win.on_sponsor(move || crate::desktop::open_url(repo));
     let c = ctx.clone();
     let w = win.as_weak();
     win.on_check_updates(move || check_updates(&c, w.clone()));
@@ -505,10 +491,10 @@ pub fn open(ctx: &std::rc::Rc<crate::app::Ctx>, tab: i32) {
             copy_text(update::BREW_UPGRADE);
             crate::app::toast(&c.app.as_weak(), tr!("Copied"));
         } else {
-            open_external(&[&url]);
+            crate::desktop::open_url(&url);
         }
     });
-    win.on_show_licences(move || open_external(&[&format!("{repo}/blob/main/NOTICE")]));
+    win.on_show_licences(move || crate::desktop::open_url(&format!("{repo}/blob/main/NOTICE")));
 
     let _ = win.show();
     ctx.windows.borrow_mut().push(Box::new(win));

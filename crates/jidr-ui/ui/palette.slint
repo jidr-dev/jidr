@@ -1,5 +1,6 @@
 // Command palette (⌘K): every action and device, filtered as you type.
 
+import { Platform } from "platform.slint";
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { T, Role, Icon, Kbd } from "components/base.slint";
@@ -128,7 +129,7 @@ export component Palette inherits Rectangle {
             kb := Kbd {
                 visible: item.kbd != "";
                 x: Theme.rtl ? 12px : parent.width - 12px - self.width;
-                text: item.kbd;
+                text: Platform.cmd(item.kbd);
             }
             ita := TouchArea {
                 mouse-cursor: pointer;

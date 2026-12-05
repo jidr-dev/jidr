@@ -155,14 +155,15 @@ pub enum Cmd {
         #[arg(long)]
         android_id: Option<String>,
     },
-    /// Record a running device's screen and audio to MP4 (H.264 + AAC)
-    /// until Ctrl-C (default ~/Movies/Jidr).
+    /// Record a running device's screen and audio until Ctrl-C: MP4 with
+    /// H.264 and AAC on macOS (default ~/Movies/Jidr), WebM with VP9 and
+    /// Vorbis on Linux (default ~/Videos/Jidr, at most 180 s).
     Record {
         device: String,
-        /// Where to save it.
+        /// Where to save it (`.webm` on Linux).
         #[arg(long, short)]
         output: Option<PathBuf>,
-        /// Stop after this many seconds (default 3600).
+        /// Stop after this many seconds (default 3600; Linux stops at 180).
         #[arg(long)]
         seconds: Option<u64>,
         /// Frames per second (1–60, default 30).

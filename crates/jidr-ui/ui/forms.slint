@@ -1,6 +1,7 @@
 // Form building blocks: Select, root-mode cards, image list, sheet.
 
 import { Theme } from "theme.slint";
+import { Platform } from "platform.slint";
 import { Icons } from "icons.slint";
 import { T, Role, Tone, Tones, Icon, Button, ButtonKind, Tag, Hint, FieldLabel, Pill } from "components/base.slint";
 import { ImageRowVm, OptionVm, ExhaustedRow } from "types.slint";
@@ -354,7 +355,8 @@ export component ExhaustedDialog inherits Sheet {
         y: list-h + 8px;
         width: cw;
         height: 30px;
-        text: @tr("Hibernating saves a device's whole state; Resume brings it back in seconds. Starting anyway can make the Mac swap and slow down.");
+        text: Platform.mac ? @tr("Hibernating saves a device's whole state; Resume brings it back in seconds. Starting anyway can make the Mac swap and slow down.")
+            : @tr("Hibernating saves a device's whole state; Resume brings it back in seconds. Starting anyway can make the computer swap and slow down.");
     }
     SheetFooter {
         y: root.body-height;
@@ -463,7 +465,8 @@ export component LicenseDialog inherits Sheet {
         y: 0px;
         width: cw;
         height: 48px;
-        text: @tr("Jidr downloads Google's Android Emulator and a system image to your Mac. Google's license applies to those files. Jidr shows it in full, unchanged.");
+        text: Platform.mac ? @tr("Jidr downloads Google's Android Emulator and a system image to your Mac. Google's license applies to those files. Jidr shows it in full, unchanged.")
+            : @tr("Jidr downloads Google's Android Emulator and a system image to this computer. Google's license applies to those files. Jidr shows it in full, unchanged.");
         color: Theme.text-secondary;
         wrap: word-wrap;
         vertical-alignment: top;

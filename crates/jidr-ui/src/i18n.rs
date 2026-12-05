@@ -132,11 +132,14 @@ static CURRENT: AtomicU8 = AtomicU8::new(0);
 pub fn theme<C: slint::ComponentHandle>(c: &C)
 where
     for<'a> crate::Theme<'a>: slint::Global<'a, C>,
+    for<'a> crate::Platform<'a>: slint::Global<'a, C>,
 {
     let lang = current();
     let t = c.global::<crate::Theme>();
     t.set_rtl(lang.rtl());
     t.set_arabic(lang == Lang::Ar);
+    c.global::<crate::Platform>()
+        .set_mac(cfg!(target_os = "macos"));
 }
 
 /// The language [`tr!`] translates into.
