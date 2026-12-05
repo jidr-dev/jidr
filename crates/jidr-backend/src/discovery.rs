@@ -83,7 +83,10 @@ pub fn discovery_dirs() -> Vec<PathBuf> {
             dirs.push(h.join("Library/Caches/TemporaryItems/avd/running"));
         }
     } else if cfg!(windows) {
-        dirs.extend(windows_dirs(&std::env::temp_dir()));
+        dirs.extend(windows_dirs(
+            &std::env::temp_dir(),
+            dirs::data_local_dir().as_deref(),
+        ));
     } else {
         if let Some(r) = std::env::var_os("XDG_RUNTIME_DIR") {
             dirs.push(PathBuf::from(r).join("avd/running"));
@@ -96,25 +99,43 @@ pub fn discovery_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// Where the emulator writes discovery files on Windows: `%TEMP%\avd\running`.
-/// Pending the W0 spike (D54, spike 2), which confirms the folder, also
-/// with a non-default `TEMP`.
-fn windows_dirs(temp: &Path) -> Vec<PathBuf> {
-    vec![temp.join("avd").join("running")]
+/// Where the emulator writes discovery files on Windows. The W0 spike
+/// (ADR-0005, spike 2) saw `%LOCALAPPDATA%\Temp\avd\running`; whether a
+/// non-default `TEMP` moves it is untested, so both `%TEMP%` and
+/// `%LOCALAPPDATA%\Temp` are read.
+fn windows_dirs(temp: &Path, local_data: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = vec![temp.join("avd").join("running")];
+    if let Some(l) = local_data {
+        dirs.push(l.join("Temp").join("avd").join("running"));
+    }
+    dirs
+}
+
+/// `dirs` without the ones `canonical` maps to a folder already listed:
+/// `%TEMP%` can be the 8.3 short form (`C:\Users\RUNNER~1\…`) of
+/// `%LOCALAPPDATA%\Temp`, and reading it twice would list every emulator
+/// twice.
+fn distinct(dirs: Vec<PathBuf>, canonical: impl Fn(&Path) -> PathBuf) -> Vec<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    dirs.into_iter()
+        .filter(|d| seen.insert(canonical(d)))
+        .collect()
 }
 
 /// All readable discovery files.
 pub fn scan() -> Vec<Discovery> {
-    discovery_dirs()
-        .iter()
-        .filter_map(|d| std::fs::read_dir(d).ok())
-        .flat_map(|rd| rd.flatten())
-        .filter_map(|e| {
-            let p = e.path();
-            let text = std::fs::read_to_string(&p).ok()?;
-            parse(&p, &text)
-        })
-        .collect()
+    distinct(discovery_dirs(), |d| {
+        std::fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf())
+    })
+    .iter()
+    .filter_map(|d| std::fs::read_dir(d).ok())
+    .flat_map(|rd| rd.flatten())
+    .filter_map(|e| {
+        let p = e.path();
+        let text = std::fs::read_to_string(&p).ok()?;
+        parse(&p, &text)
+    })
+    .collect()
 }
 
 /// The discovery file of the emulator we launched: same pid, or (if the
@@ -197,12 +218,36 @@ mod tests {
     }
 
     #[test]
-    fn windows_looks_in_temp() {
+    fn windows_looks_in_temp_and_local_app_data() {
         let temp = Path::new("C:/Users/me/AppData/Local/Temp");
         assert_eq!(
-            windows_dirs(temp),
-            vec![PathBuf::from("C:/Users/me/AppData/Local/Temp/avd/running")],
+            windows_dirs(temp, Some(Path::new("C:/Users/me/AppData/Local"))),
+            vec![
+                PathBuf::from("C:/Users/me/AppData/Local/Temp/avd/running"),
+                PathBuf::from("C:/Users/me/AppData/Local/Temp/avd/running"),
+            ],
             "not /tmp/android-$USER or XDG_RUNTIME_DIR"
+        );
+        assert_eq!(
+            windows_dirs(Path::new("D:/tmp"), None),
+            vec![PathBuf::from("D:/tmp/avd/running")]
+        );
+    }
+
+    /// W0 spike 2: `%TEMP%` held the 8.3 short form of `%LOCALAPPDATA%\Temp`.
+    #[test]
+    fn the_same_folder_is_read_once() {
+        let long = PathBuf::from("C:/Users/runneradmin/AppData/Local/Temp/avd/running");
+        let short = PathBuf::from("C:/Users/RUNNER~1/AppData/Local/Temp/avd/running");
+        let other = PathBuf::from("D:/tmp/avd/running");
+        let canonical =
+            |d: &Path| PathBuf::from(d.to_string_lossy().replace("RUNNER~1", "runneradmin"));
+        assert_eq!(
+            distinct(
+                vec![short.clone(), long, other.clone(), short.clone()],
+                canonical
+            ),
+            vec![short, other]
         );
     }
 }
