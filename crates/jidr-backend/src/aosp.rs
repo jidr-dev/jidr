@@ -832,24 +832,44 @@ mod tests {
     }
 
     /// A fake `emulator` that dies on the host GPU and fails differently in
-    /// software, echoing its arguments so the test sees which one ran.
+    /// software. Every launch's arguments go to `args.log`, one line each.
     fn gpu_fake(dir: &Path) -> LaunchSpec {
-        let emu = dir.join("emulator");
-        std::fs::write(
-            &emu,
-            "#!/bin/sh\necho \"args: $*\" >&2\ncase \"$*\" in\n  *'-gpu host'*) echo 'emulator: ERROR: Could not initialize OpenglES emulation' >&2 ;;\n  *) echo 'FATAL: no such AVD' >&2 ;;\nesac\nexit 1\n",
+        let log = dir.join("args.log");
+        // `args` builds the command line in a fixed order: `-gpu` comes
+        // after `-avd`, `-sysdir`, the window flags and the two ports.
+        let emu = install_fake(
+            dir,
+            "emulator",
+            &json!([
+                {
+                    "args": ["-avd", "*", "-sysdir", "*", "-no-window", "-no-boot-anim",
+                             "-grpc-use-token", "-grpc", "*", "-port", "*", "-gpu", "host"],
+                    "log_args_to": log,
+                    "stderr": "emulator: ERROR: Could not initialize OpenglES emulation\n",
+                    "exit": 1
+                },
+                { "log_args_to": log, "stderr": "FATAL: no such AVD\n", "exit": 1 }
+            ]),
         )
         .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&emu, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
         LaunchSpec {
             emulator: emu,
             log_dir: dir.join("logs"),
             ..spec()
         }
+    }
+
+    /// The `-gpu` value of each launch the fake saw, in order.
+    fn gpus(dir: &Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("args.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| {
+                let mut it = l.split_whitespace();
+                it.by_ref().find(|a| *a == "-gpu")?;
+                it.next().map(str::to_string)
+            })
+            .collect()
     }
 
     /// D55: a defaulted `host` that fails on the GPU is retried once with
@@ -870,8 +890,8 @@ mod tests {
             .await
             .unwrap_err();
         let tail = err.data.unwrap()["tail"].to_string();
-        assert!(tail.contains("-gpu swiftshader"), "{tail}");
         assert!(tail.contains("no such AVD"), "{tail}");
+        assert_eq!(gpus(dir.path()), ["host", "swiftshader"]);
 
         let chosen = LaunchOptions {
             gpu: Some("host".into()),
@@ -886,6 +906,7 @@ mod tests {
             tail.contains("OpenglES"),
             "no retry for a chosen GPU: {tail}"
         );
+        assert_eq!(gpus(dir.path()), ["host", "swiftshader", "host"]);
 
         let headless = backend
             .start_with_gpu(
@@ -898,6 +919,10 @@ mod tests {
             .await
             .unwrap_err();
         assert!(!headless.message.contains("OpenglES"));
+        assert_eq!(
+            gpus(dir.path()),
+            ["host", "swiftshader", "host", "swiftshader"]
+        );
     }
 
     #[test]
