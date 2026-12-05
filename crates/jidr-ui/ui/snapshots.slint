@@ -1,6 +1,7 @@
 // Snapshot manager (the Workbench snapshots design): root-mode tags,
 // thumbnails, save dialog and the cross-mode refusal (D29).
 
+import { Platform } from "platform.slint";
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { T, Role, Tone, Tones, Icon, Button, ButtonKind, Tag, TextField, Hint, FieldLabel, Scroll, KV } from "components/base.slint";
@@ -152,7 +153,7 @@ export component SnapshotsPage inherits Rectangle {
             kind: ButtonKind.primary;
             enabled: root.can-save;
             text: @tr("Save snapshot…");
-            kbd: "⌘S";
+            kbd: Platform.cmd("S");
             clicked => { root.save(); }
         }
         // Banner (`.banner`).
@@ -254,7 +255,7 @@ export component SaveSnapshotDialog inherits Sheet {
             height: 30px;
             spacing: 8px;
             Button { text: @tr("Cancel"); clicked => { root.cancel(); } }
-            Button { kind: ButtonKind.primary; text: @tr("Save"); kbd: "⌘↵"; clicked => { root.save(root.name); } }
+            Button { kind: ButtonKind.primary; text: @tr("Save"); kbd: Platform.cmd("↵"); clicked => { root.save(root.name); } }
         }
     }
 }

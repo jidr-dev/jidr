@@ -328,7 +328,9 @@ pub fn apply_data(app: &AppWindow, data: Data) {
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     select_backend()?;
     let app = AppWindow::new()?;
-    app.set_draw_lights(!cfg!(target_os = "macos"));
+    // macOS draws its own traffic lights; elsewhere the window manager
+    // draws the title bar (D52).
+    app.set_draw_lights(false);
     app.global::<Theme>()
         .set_reduce_motion(system_reduce_motion());
 

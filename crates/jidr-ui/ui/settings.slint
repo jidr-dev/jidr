@@ -1,6 +1,7 @@
 // Settings window (the Workbench settings design).
 
 import { Theme } from "theme.slint";
+import { Platform } from "platform.slint";
 import { Icons } from "icons.slint";
 import { T, Role, Tone, Icon, Button, ButtonKind, Pill, Tag, TextField, Toggle, Segmented, TrafficLights, Hint, Panel } from "components/base.slint";
 import { Select } from "forms.slint";
@@ -350,7 +351,7 @@ export component SettingsWindow inherits Window {
             Hint {
                 y: 36px;
                 height: 15px;
-                text: @tr("System follows the order of your Mac's preferred languages.");
+                text: Platform.mac ? @tr("System follows the order of your Mac's preferred languages.") : @tr("System follows your desktop's language.");
             }
         }
         Row {
@@ -463,7 +464,7 @@ export component SettingsWindow inherits Window {
                 y: 40px;
                 small: true;
                 kind: ButtonKind.tertiary;
-                text: @tr("Show in Finder");
+                text: Platform.mac ? @tr("Show in Finder") : @tr("Open folder");
                 clicked => { root.show-sdk(); }
             }
         }
@@ -607,7 +608,7 @@ export component SettingsWindow inherits Window {
                 y: 38px;
                 width: self.preferred-width;
                 height: 16px;
-                text: @tr("Version {} · macOS 14+ · Apple Silicon", root.version);
+                text: Platform.mac ? @tr("Version {} · macOS 14+ · Apple Silicon", root.version) : @tr("Version {} · Linux x86_64", root.version);
                 role: Role.code;
                 color: Theme.text-secondary;
             }
@@ -643,8 +644,8 @@ export component SettingsWindow inherits Window {
                 { a: @tr("Jidr app (this window)"), b: "GPL-3.0" },
                 { a: @tr("jidr CLI and daemon"), b: "Apache-2.0" },
                 { a: @tr("Slint UI toolkit"), b: "GPL-3.0" },
-                { a: @tr("Magisk, downloaded on your Mac"), b: "GPL-3.0" },
-                { a: @tr("Android Emulator and system images, downloaded on your Mac"), b: @tr("Android SDK License") },
+                { a: Platform.mac ? @tr("Magisk, downloaded on your Mac") : @tr("Magisk, downloaded on this computer"), b: "GPL-3.0" },
+                { a: Platform.mac ? @tr("Android Emulator and system images, downloaded on your Mac") : @tr("Android Emulator and system images, downloaded on this computer"), b: @tr("Android SDK License") },
                 { a: @tr("Lucide icons"), b: "ISC" },
                 { a: @tr("Geist, Geist Mono, Noto Kufi Arabic"), b: "OFL-1.1" },
                 { a: @tr("Map data © OpenStreetMap contributors"), b: "ODbL" },

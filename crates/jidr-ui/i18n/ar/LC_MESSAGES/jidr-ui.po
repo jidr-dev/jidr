@@ -29,6 +29,10 @@ msgstr "جارٍ الاتصال بالخدمة الخلفية…"
 msgid "Reconnecting to the daemon…"
 msgstr "جارٍ إعادة الاتصال بالخدمة الخلفية…"
 
+#: src/desktop.rs
+msgid "Install zenity or kdialog to type a path here"
+msgstr "ثبّت zenity أو kdialog لتكتب مسارًا هنا"
+
 #: src/device_form/mod.rs src/wizard/mod.rs
 msgid "Installed · {}"
 msgstr "مثبَّت · ⁨{}⁩"
@@ -607,6 +611,10 @@ msgstr "التبديل بين الفاتح والداكن"
 #: src/palette/mod.rs ui/settings.slint
 msgid "Appearance"
 msgstr "المظهر"
+
+#: src/phones.rs
+msgid "Couldn't open a terminal; run: {}"
+msgstr "تعذّر فتح نافذة طرفية؛ شغّل: ⁨{}⁩"
 
 #: src/player/drop.rs
 msgid "Release to install {}"
@@ -1501,6 +1509,10 @@ msgstr "يجب أن يكون خطا العرض والطول رقمين"
 msgid "Choose a GPX or KML route"
 msgstr "اختر مسار GPX أو KML"
 
+#: src/widgets/gps.rs
+msgid "GPX or KML route"
+msgstr "مسار GPX أو KML"
+
 #: src/widgets/identity.rs
 msgid "An Android ID is 16 hexadecimal digits (0–9 and a–f)."
 msgstr "يتكوّن Android ID من 16 رقمًا ستّ عشريًا: من 0 إلى 9 ومن a إلى f."
@@ -1508,6 +1520,10 @@ msgstr "يتكوّن Android ID من 16 رقمًا ستّ عشريًا: من 0 �
 #: src/widgets/mod.rs
 msgid "The game controller was disconnected from this Mac."
 msgstr "فُصلت وحدة تحكم الألعاب عن جهاز ماك هذا."
+
+#: src/widgets/mod.rs
+msgid "The game controller was disconnected from this computer."
+msgstr "فُصلت وحدة تحكم الألعاب عن هذا الحاسوب."
 
 #: src/widgets/sync.rs
 msgid "Copying changes…"
@@ -1655,6 +1671,10 @@ msgid "Your Mac has {}."
 msgstr "يحتوي جهاز ماك لديك على ⁨{}⁩."
 
 #: ui/device_form.slint
+msgid "This computer has {}."
+msgstr "يحتوي هذا الحاسوب على ⁨{}⁩."
+
+#: ui/device_form.slint
 msgid "CPU cores"
 msgstr "نوى المعالج"
 
@@ -1729,6 +1749,10 @@ msgid "Hibernating saves a device's whole state; Resume brings it back in second
 msgstr "الإسبات يحفظ حالة الجهاز كاملةً، و«استئناف» يعيده في ثوانٍ. التشغيل على أي حال قد يجعل جهاز ماك يلجأ إلى ذاكرة التبديل فيتباطأ."
 
 #: ui/forms.slint
+msgid "Hibernating saves a device's whole state; Resume brings it back in seconds. Starting anyway can make the computer swap and slow down."
+msgstr "الإسبات يحفظ حالة الجهاز كاملةً، و«استئناف» يعيده في ثوانٍ. التشغيل على أي حال قد يجعل الحاسوب يلجأ إلى ذاكرة التبديل فيتباطأ."
+
+#: ui/forms.slint
 msgid "Start anyway"
 msgstr "التشغيل على أي حال"
 
@@ -1753,6 +1777,10 @@ msgstr "قبول رخصة SDK من Google"
 #: ui/forms.slint ui/wizard.slint
 msgid "Jidr downloads Google's Android Emulator and a system image to your Mac. Google's license applies to those files. Jidr shows it in full, unchanged."
 msgstr "ينزّل جذر محاكي Android من Google وصورة نظام إلى جهاز ماك. تسري رخصة Google على هذه الملفات، ويعرضها جذر كاملةً دون تعديل."
+
+#: ui/forms.slint ui/wizard.slint
+msgid "Jidr downloads Google's Android Emulator and a system image to this computer. Google's license applies to those files. Jidr shows it in full, unchanged."
+msgstr "ينزّل جذر محاكي Android من Google وصورة نظام إلى هذا الحاسوب. تسري رخصة Google على هذه الملفات، ويعرضها جذر كاملةً دون تعديل."
 
 #: ui/forms.slint ui/wizard.slint
 msgid "You reached the end. Accept to continue, or decline to leave the SDK uninstalled."
@@ -1868,8 +1896,8 @@ msgid "Manage snapshots"
 msgstr "إدارة اللقطات"
 
 #: ui/launcher.slint
-msgid "No snapshots yet. Save one from the device window with ⌘S."
-msgstr "لا لقطات بعد. احفظ واحدة من نافذة الجهاز بالاختصار ⌘S."
+msgid "No snapshots yet. Save one from the device window with {}."
+msgstr "لا لقطات بعد. احفظ واحدة من نافذة الجهاز بالاختصار ⁨{}⁩."
 
 #: ui/launcher.slint
 msgid "Session"
@@ -1914,6 +1942,10 @@ msgstr "يحتاج جذر إلى محاكي Android من Google وصورة نظ�
 #: ui/launcher.slint
 msgid "Find an Android SDK on this Mac, or install one"
 msgstr "العثور على Android SDK في جهاز ماك هذا، أو تثبيته"
+
+#: ui/launcher.slint
+msgid "Find an Android SDK on this computer, or install one"
+msgstr "العثور على Android SDK في هذا الحاسوب، أو تثبيته"
 
 #: ui/launcher.slint
 msgid "Read and accept Google's SDK license"
@@ -2145,6 +2177,10 @@ msgid "System follows the order of your Mac's preferred languages."
 msgstr "يتبع «النظام» ترتيب اللغات المفضلة في جهاز ماك."
 
 #: ui/settings.slint
+msgid "System follows your desktop's language."
+msgstr "يتبع «النظام» لغة سطح المكتب لديك."
+
+#: ui/settings.slint
 msgid "Save a quick-boot snapshot when a device stops"
 msgstr "حفظ لقطة إقلاع سريع عند إيقاف الجهاز"
 
@@ -2179,6 +2215,10 @@ msgstr "تغيير…"
 #: ui/settings.slint
 msgid "Show in Finder"
 msgstr "إظهار في Finder"
+
+#: ui/settings.slint
+msgid "Open folder"
+msgstr "فتح المجلد"
 
 #: ui/settings.slint ui/shell.slint
 msgid "Devices"
@@ -2237,6 +2277,10 @@ msgid "Version {} · macOS 14+ · Apple Silicon"
 msgstr "الإصدار ⁨{}⁩ · ⁨macOS 14+⁩ · Apple Silicon"
 
 #: ui/settings.slint
+msgid "Version {} · Linux x86_64"
+msgstr "الإصدار ⁨{}⁩ · Linux x86_64"
+
+#: ui/settings.slint
 msgid "Check for updates"
 msgstr "التحقق من وجود تحديثات"
 
@@ -2261,8 +2305,16 @@ msgid "Magisk, downloaded on your Mac"
 msgstr "تطبيق Magisk، يُنزَّل على جهاز ماك"
 
 #: ui/settings.slint
+msgid "Magisk, downloaded on this computer"
+msgstr "تطبيق Magisk، يُنزَّل على هذا الحاسوب"
+
+#: ui/settings.slint
 msgid "Android Emulator and system images, downloaded on your Mac"
 msgstr "محاكي Android وصور النظام، تُنزَّل على جهاز ماك"
+
+#: ui/settings.slint
+msgid "Android Emulator and system images, downloaded on this computer"
+msgstr "محاكي Android وصور النظام، تُنزَّل على هذا الحاسوب"
 
 #: ui/settings.slint
 msgid "Android SDK License"
@@ -2328,8 +2380,8 @@ msgid "Commands and devices"
 msgstr "الأوامر والأجهزة"
 
 #: ui/shell.slint
-msgid "No devices yet. Create one with ⌘N."
-msgstr "لا أجهزة بعد. أنشئ واحدًا بالاختصار ⌘N."
+msgid "No devices yet. Create one with {}."
+msgstr "لا أجهزة بعد. أنشئ واحدًا بالاختصار ⁨{}⁩."
 
 #: ui/shell.slint
 msgid "No devices yet. They appear here once the SDK is ready."
@@ -2529,6 +2581,10 @@ msgstr "تمر حركة ⁨HTTP(S)⁩ عبر ⁨{}⁩. ولـ HTTPS، ثِق ب�
 #: ui/widgets/panels.slint
 msgid "Off. 10.0.2.2 is this Mac; Burp and mitmproxy listen on 8080."
 msgstr "متوقف. العنوان 10.0.2.2 هو جهاز ماك هذا؛ ويستمع Burp وmitmproxy على المنفذ 8080."
+
+#: ui/widgets/panels.slint
+msgid "Off. 10.0.2.2 is this computer; Burp and mitmproxy listen on 8080."
+msgstr "متوقف. العنوان 10.0.2.2 هو هذا الحاسوب؛ ويستمع Burp وmitmproxy على المنفذ 8080."
 
 #: ui/widgets/panels.slint
 msgid "Rotation"
@@ -2745,12 +2801,20 @@ msgid "Copies a folder on this Mac to the device and keeps it up to date, deleti
 msgstr "ينسخ مجلدًا من جهاز ماك هذا إلى الجهاز ويبقيه محدَّثًا، بما في ذلك الحذف. يتخطى ⁨.git⁩ و⁨node_modules⁩."
 
 #: ui/widgets/panels.slint
+msgid "Copies a folder on this computer to the device and keeps it up to date, deletions included. Skips .git and node_modules."
+msgstr "ينسخ مجلدًا من هذا الحاسوب إلى الجهاز ويبقيه محدَّثًا، بما في ذلك الحذف. يتخطى ⁨.git⁩ و⁨node_modules⁩."
+
+#: ui/widgets/panels.slint
 msgid "Game controller"
 msgstr "وحدة تحكم الألعاب"
 
 #: ui/widgets/panels.slint
 msgid "Use this Mac's controller"
 msgstr "استخدام وحدة التحكم المتصلة بجهاز ماك هذا"
+
+#: ui/widgets/panels.slint
+msgid "Use this computer's controller"
+msgstr "استخدام وحدة التحكم المتصلة بهذا الحاسوب"
 
 #: ui/widgets/panels.slint
 msgid "Android sees an Xbox 360 controller."
@@ -2812,6 +2876,10 @@ msgstr "عُثر على Android SDK"
 #: ui/wizard.slint
 msgid "No Android SDK on this Mac"
 msgstr "لا يوجد Android SDK على جهاز ماك هذا"
+
+#: ui/wizard.slint
+msgid "No Android SDK on this computer"
+msgstr "لا يوجد Android SDK على هذا الحاسوب"
 
 #: ui/wizard.slint
 msgid "Downloaded"

@@ -1,6 +1,7 @@
 // The Workbench window shell: title bar with tabs, sidebar, content area.
 // Regions swap sides in RTL (system README › RTL).
 
+import { Platform } from "platform.slint";
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { T, Role, Tone, Tones, Icon, IconButton, Button, ButtonKind, Kbd, Bar, SectionHeader, TrafficLights, Pill } from "components/base.slint";
@@ -110,8 +111,10 @@ export component TitleBar inherits Rectangle {
     }
     // Tabs sit on the bottom edge.
     tabrow := HorizontalLayout {
-        x: Theme.rtl ? tools.x + tools.width + 10px : lights.x + lights.width + 20px;
-        width: parent.width - lights.width - 34px - 20px - tools.width;
+        // Room for the traffic lights on macOS, a margin elsewhere.
+        property <length> lead: Platform.mac ? lights.width + 34px : 14px;
+        x: Theme.rtl ? tools.x + tools.width + 10px : self.lead;
+        width: parent.width - self.lead - 20px - tools.width;
         y: parent.height - 33px;
         height: 33px;
         spacing: 4px;
@@ -123,7 +126,7 @@ export component TitleBar inherits Rectangle {
             text: i == 0 ? @tr("Library") : root.tabs[i - 1].name;
             state: i == 0 ? DevState.stopped : root.tabs[i - 1].state;
             active: root.active-tab == i - 1;
-            kbd: i > 0 && i < 10 && root.active-tab != i - 1 ? "⌘" + i : "";
+            kbd: i > 0 && i < 10 && root.active-tab != i - 1 ? Platform.cmd(i) : "";
             closable: i > 0 && root.active-tab == i - 1;
             clicked => { root.select-tab(i - 1); }
             close => { root.close-tab(i - 1); }
@@ -401,7 +404,7 @@ export component Sidebar inherits Rectangle {
         }
         Kbd {
             x: Theme.rtl ? 8px : parent.width - 8px - self.width;
-            text: "⌘K";
+            text: Platform.cmd("K");
         }
         TouchArea {
             mouse-cursor: pointer;
@@ -432,7 +435,7 @@ export component Sidebar inherits Rectangle {
             height: 40px;
             x: 8px;
             width: parent.width - 16px;
-            text: root.sdk-ready ? @tr("No devices yet. Create one with ⌘N.") : @tr("No devices yet. They appear here once the SDK is ready.");
+            text: root.sdk-ready ? @tr("No devices yet. Create one with {}.", Platform.cmd("N")) : @tr("No devices yet. They appear here once the SDK is ready.");
             font-size: 12px;
             color: Theme.text-secondary;
             wrap: word-wrap;
@@ -507,7 +510,7 @@ export component Sidebar inherits Rectangle {
         }
         Kbd {
             x: Theme.rtl ? 8px : parent.width - 8px - self.width;
-            text: "⌘,";
+            text: Platform.cmd(",");
         }
         fta := TouchArea {
             mouse-cursor: pointer;

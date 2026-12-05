@@ -3,6 +3,7 @@
 
 import { Theme, Easing } from "../theme.slint";
 import { Icons } from "../icons.slint";
+import { Platform } from "../platform.slint";
 
 /// Type roles from the design tokens (`type-*`).
 export enum Role { hero, display, headline, title, body, label, caption, code, metric, metric-lg }
@@ -526,11 +527,12 @@ export component Scroll inherits Rectangle {
 }
 
 /// macOS traffic lights, drawn in snapshots; the live app leaves room for the native ones.
+/// Off macOS the window manager draws the title bar, so this takes no room (D52).
 export component TrafficLights inherits Rectangle {
     in property <bool> drawn: true;
-    width: 52px;
+    width: Platform.mac ? 52px : 0px;
     height: 12px;
-    if drawn: HorizontalLayout {
+    if drawn && Platform.mac: HorizontalLayout {
         spacing: 8px;
         Rectangle { width: 12px; height: 12px; border-radius: 6px; background: #ff5f57; }
         Rectangle { width: 12px; height: 12px; border-radius: 6px; background: #febc2e; }
