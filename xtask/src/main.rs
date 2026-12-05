@@ -1,5 +1,6 @@
 //! `cargo xtask <task>`: build automation for the Jidr workspace.
 
+mod fingerprint_dex;
 mod helper;
 mod i18n;
 mod license_check;
@@ -21,6 +22,7 @@ tasks:
   skills-check    check skills/*/SKILL.md frontmatter and their `jidr` commands (D43)
   i18n            extract the app's strings and update its translation catalogs (--check: verify only)
   helper          build the rooted on-device helper for the guest (ADR-0003)
+  fingerprint-dex build the fingerprint scenario injector for the guest (D52)
   sim-runner      build the XCTest input runner for iOS Simulators and print its .xctestrun
   e2e-mac         full arm64 end-to-end gate on Apple Silicon (release gate, D28)
   release         build the release artifacts: the macOS DMG, or the Linux x86_64 tarball (#50)";
@@ -33,6 +35,7 @@ fn main() -> ExitCode {
         Some("skills-check") => skills::run(),
         Some("i18n") => i18n::run(&args[1..]),
         Some("helper") => helper::run(&args[1..]),
+        Some("fingerprint-dex") => fingerprint_dex::run(&args[1..]),
         Some("sim-runner") => sim_runner::run(&args[1..]),
         Some("e2e-mac") => e2e_mac(),
         Some("release") => release::run(&args[1..]),
@@ -121,6 +124,8 @@ fn e2e_mac() -> Result<()> {
     }
     // The helper's emulator tests push this build (ADR-0003).
     helper::build(&["aarch64"])?;
+    // The fingerprint scenario tests push this dex (D52).
+    fingerprint_dex::build()?;
     let cargo = cargo();
     run(
         &cargo,
