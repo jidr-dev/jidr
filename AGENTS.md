@@ -27,6 +27,7 @@ Jidr is an open-source Genymotion Desktop alternative in Rust with one-click roo
 | `apps/jidr-gui` | the GUI binary | **GPL-3.0-only** |
 | `xtask` | `ci`, `license-check`, `e2e-mac`, `release`, `sim-runner` | Apache-2.0 |
 | `helpers/jidr-sim-runner` | XCTest runner for iOS simulator input (Swift), shipped as source and built on the user's Mac (D50) | Apache-2.0 |
+| `helpers/jidr-fingerprint` | the fingerprint scenario injector (Java, run with `app_process` as the shell user), built into a dex by `cargo xtask fingerprint-dex` and shipped next to the on-device helper (D52) | Apache-2.0 |
 | `skills/` | agent skills (`skills/<name>/SKILL.md`, D43), checked by `cargo xtask skills-check` | Apache-2.0 |
 | `site/` | the jidr.ly site (Astro, not in the Cargo workspace) | Apache-2.0 |
 | `docs/design/` | design tokens (`tokens.json`, the single source for app and site), CSS and component specs | — |
@@ -82,6 +83,7 @@ cargo xtask ci                                   # fmt, clippy, tests, license-c
 cargo xtask license-check                        # D18 split-licensing guard
 cargo xtask skills-check                         # skills' frontmatter and jidr commands (D43)
 cargo xtask sim-runner                           # build the iOS simulator input runner (needs Xcode)
+cargo xtask fingerprint-dex                       # build the fingerprint scenario injector (needs a JDK)
 cargo xtask i18n                                 # extract the app's strings into crates/jidr-ui/i18n (--check: verify)
 cargo nextest run -p <crate>                     # unit + integration tests
 cargo nextest run -p <crate> --features emulator # needs an emulator image
