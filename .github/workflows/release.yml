@@ -157,6 +157,9 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+      - name: Build deps
+        # libudev for game controllers (gilrs, #23).
+        run: sudo apt-get update && sudo apt-get install -y libudev-dev
       - name: Build, package and scan
         run: cargo xtask release --scan --out dist
       - name: Check the version matches the tag
