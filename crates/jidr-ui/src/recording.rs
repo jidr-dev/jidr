@@ -78,29 +78,9 @@ fn path_of(v: &Value) -> String {
         .to_string()
 }
 
-/// `osascript` arguments that put the PNG at `path` on the pasteboard. The
-/// path goes in as `argv`, never into the script text, so no file name can
-/// change what the script does.
-pub fn copy_image_args(path: &str) -> [&str; 7] {
-    [
-        "-e",
-        "on run argv",
-        "-e",
-        "set the clipboard to (read (POSIX file (item 1 of argv)) as «class PNGf»)",
-        "-e",
-        "end run",
-        path,
-    ]
-}
-
-/// Puts a PNG on the macOS pasteboard.
+/// Puts a PNG on the clipboard.
 pub fn copy_image(path: &str) {
-    if path.is_empty() {
-        return;
-    }
-    let _ = std::process::Command::new("osascript")
-        .args(copy_image_args(path))
-        .spawn();
+    crate::desktop::copy_png(path);
 }
 
 /// `media.screenshot`: saved to ~/Pictures/Jidr and copied.
@@ -189,38 +169,5 @@ mod tests {
         assert!(st.is_recording(a));
         st.set(a, None);
         assert_eq!(st.view(Some(a)), (false, String::new()));
-    }
-
-    /// Regression (review of PR #3): the path was spliced into the
-    /// AppleScript with only `"` escaped, so a device name with `\` could
-    /// close the string and run `do shell script` on the host.
-    #[test]
-    fn the_image_path_is_an_argument_not_script() {
-        let evil = r#"/tmp/a\"&(do shell script "touch /tmp/pwned")--.png"#;
-        let args = copy_image_args(evil);
-        assert_eq!(args.last(), Some(&evil));
-        assert!(args[..args.len() - 1].iter().all(|a| !a.contains("pwned")));
-    }
-
-    /// The script really reads its path from argv (macOS only).
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn osascript_takes_the_path_from_argv() {
-        let tmp = tempfile::tempdir().unwrap();
-        let marker = tmp.path().join("pwned");
-        let evil = format!(
-            r#"{}/a\"&(do shell script "touch {}")--.png"#,
-            tmp.path().display(),
-            marker.display()
-        );
-        let mut args = copy_image_args(&evil);
-        // Same script, but echo the path back instead of touching the pasteboard.
-        args[3] = "return item 1 of argv";
-        let out = std::process::Command::new("osascript")
-            .args(args)
-            .output()
-            .unwrap();
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), evil);
-        assert!(!marker.exists());
     }
 }
