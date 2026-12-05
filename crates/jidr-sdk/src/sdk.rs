@@ -1,6 +1,7 @@
 //! Android SDK locations. Jidr installs into its private SDK; Android Studio's
 //! SDK is only ever read (D3).
 
+use std::env::consts::EXE_SUFFIX;
 use std::path::{Path, PathBuf};
 
 use jidr_core::{ImageRef, JidrError, JidrPaths, JidrResult};
@@ -30,19 +31,17 @@ impl Sdk {
     }
 
     /// Android Studio's SDK, if present: `ANDROID_HOME`, `ANDROID_SDK_ROOT`,
-    /// then the platform default.
+    /// then the platform default ([`studio_default`]).
     pub fn studio() -> Option<Self> {
         let candidates = ["ANDROID_HOME", "ANDROID_SDK_ROOT"]
             .iter()
             .filter_map(std::env::var_os)
             .map(PathBuf::from)
-            .chain(dirs::home_dir().map(|h| {
-                if cfg!(target_os = "macos") {
-                    h.join("Library/Android/sdk")
-                } else {
-                    h.join("Android/Sdk")
-                }
-            }));
+            .chain(studio_default(
+                crate::host::host_os(),
+                dirs::home_dir(),
+                dirs::data_local_dir(),
+            ));
         candidates
             .into_iter()
             .find(|p| p.is_dir())
@@ -57,12 +56,18 @@ impl Sdk {
         }
     }
 
+    /// `emulator/emulator`, `emulator.exe` on Windows.
     pub fn emulator(&self) -> PathBuf {
-        self.root.join("emulator/emulator")
+        self.root
+            .join("emulator")
+            .join(format!("emulator{EXE_SUFFIX}"))
     }
 
+    /// `platform-tools/adb`, `adb.exe` on Windows.
     pub fn adb(&self) -> PathBuf {
-        self.root.join("platform-tools/adb")
+        self.root
+            .join("platform-tools")
+            .join(format!("adb{EXE_SUFFIX}"))
     }
 
     pub fn has_emulator(&self) -> bool {
@@ -163,6 +168,21 @@ impl SdkSet {
     }
 }
 
+/// Where Android Studio puts its SDK on `os` (`host::host_os()`):
+/// `~/Library/Android/sdk` on macOS, `%LOCALAPPDATA%\Android\Sdk` on
+/// Windows, `~/Android/Sdk` on Linux.
+pub fn studio_default(
+    os: &str,
+    home: Option<PathBuf>,
+    local_data: Option<PathBuf>,
+) -> Option<PathBuf> {
+    match os {
+        "macosx" => home.map(|h| h.join("Library").join("Android").join("sdk")),
+        "windows" => local_data.map(|d| d.join("Android").join("Sdk")),
+        _ => home.map(|h| h.join("Android").join("Sdk")),
+    }
+}
+
 fn is_complete_image(dir: &Path) -> bool {
     ["source.properties", "system.img", "ramdisk.img"]
         .iter()
@@ -254,6 +274,42 @@ mod tests {
         );
         assert!(sdk.has_image(&v("37.0", "google_apis")));
         assert!(!sdk.has_image(&img(37, "google_apis")));
+    }
+
+    #[test]
+    fn tools_carry_the_exe_suffix() {
+        let sdk = Sdk::read_only("/sdk");
+        assert_eq!(
+            sdk.emulator(),
+            Path::new("/sdk/emulator").join(format!("emulator{EXE_SUFFIX}"))
+        );
+        assert_eq!(
+            sdk.adb(),
+            Path::new("/sdk/platform-tools").join(format!("adb{EXE_SUFFIX}"))
+        );
+        if cfg!(windows) {
+            assert!(sdk.adb().ends_with("adb.exe"));
+        }
+    }
+
+    #[test]
+    fn studio_default_per_os() {
+        let home = || Some(PathBuf::from("/home/me"));
+        let local = || Some(PathBuf::from("/local"));
+        assert_eq!(
+            studio_default("macosx", home(), local()),
+            Some(PathBuf::from("/home/me/Library/Android/sdk"))
+        );
+        assert_eq!(
+            studio_default("linux", home(), local()),
+            Some(PathBuf::from("/home/me/Android/Sdk"))
+        );
+        assert_eq!(
+            studio_default("windows", home(), local()),
+            Some(PathBuf::from("/local/Android/Sdk")),
+            "%LOCALAPPDATA%\\Android\\Sdk, not under the home folder"
+        );
+        assert_eq!(studio_default("windows", home(), None), None);
     }
 
     #[test]
