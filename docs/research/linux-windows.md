@@ -1,6 +1,6 @@
 # Research: Linux and Windows support
 
-- **Status:** research for [#50](https://github.com/jidr-dev/jidr/issues/50), not decided. Section 9 proposes the decision row (D52).
+- **Status:** research for [#50](https://github.com/jidr-dev/jidr/issues/50). Phase 1 (the Linux desktop) is decided as D52 in [the decisions log](../decisions/log.md); Windows (phases 2 and 3) is still open.
 - **Date:** 2026-12-04
 - **Question:** what would it take for Jidr to run on Linux as a full desktop app (not only the headless x86_64 tarball of D49) and on Windows, on x86_64 and arm64? In which order should it happen?
 
