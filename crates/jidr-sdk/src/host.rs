@@ -4,6 +4,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::OnceLock;
 
+use jidr_core::process::NoConsole;
 use jidr_core::{ErrorCode, JidrError, JidrResult, ResultExt};
 
 pub mod process;
@@ -43,6 +44,7 @@ pub fn host_arch() -> &'static str {
 pub fn hypervisor_available(emulator: Option<&Path>) -> bool {
     if cfg!(target_os = "macos") {
         Command::new("sysctl")
+            .no_console()
             .args(["-n", "kern.hv_support"])
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "1")
@@ -139,7 +141,11 @@ pub fn accel_check(emulator: &Path) -> Option<AccelCheck> {
     if let Some(c) = CHECKED.get() {
         return Some(c.clone());
     }
-    let out = Command::new(emulator).arg("-accel-check").output().ok()?;
+    let out = Command::new(emulator)
+        .no_console()
+        .arg("-accel-check")
+        .output()
+        .ok()?;
     let text = format!(
         "{}\n{}",
         String::from_utf8_lossy(&out.stdout),
@@ -271,6 +277,7 @@ pub fn memory() -> JidrResult<HostMemory> {
 #[cfg(any(target_os = "macos", windows))]
 fn command_out(program: &str, args: &[&str]) -> JidrResult<String> {
     let out = Command::new(program)
+        .no_console()
         .args(args)
         .output()
         .ctx(ErrorCode::Unexpected, format!("running {program}"))?;
