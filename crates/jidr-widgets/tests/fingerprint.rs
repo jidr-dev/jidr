@@ -88,7 +88,12 @@ async fn setup(dumpsys: &str, dex: bool) -> Setup {
     c.run("device.start", json!({ "device": "P" }), |_| {})
         .await
         .unwrap();
-    Setup { _tmp: tmp, d, c, fp }
+    Setup {
+        _tmp: tmp,
+        d,
+        c,
+        fp,
+    }
 }
 
 impl Setup {
@@ -109,12 +114,20 @@ impl Setup {
         self.log()
             .lines()
             .filter_map(|l| l.split("dev.jidr.fingerprint.Main acquired ").nth(1))
-            .map(|rest| rest.split_whitespace().next().unwrap_or_default().to_string())
+            .map(|rest| {
+                rest.split_whitespace()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string()
+            })
             .collect()
     }
 
     fn pushes(&self) -> usize {
-        self.log().lines().filter(|l| l.starts_with("push ")).count()
+        self.log()
+            .lines()
+            .filter(|l| l.starts_with("push "))
+            .count()
     }
 }
 
@@ -131,9 +144,7 @@ async fn aidl_devices_get_aidl_codes_and_the_dex_is_pushed_once() {
     // Pushed to /data/local/tmp once; later calls find the same build there.
     assert_eq!(s.pushes(), 1, "{}", s.log());
     assert!(
-        s.log()
-            .contains("push ")
-            && s.log().contains("/data/local/tmp/jidr-fingerprint.dex"),
+        s.log().contains("push ") && s.log().contains("/data/local/tmp/jidr-fingerprint.dex"),
         "{}",
         s.log()
     );
@@ -157,12 +168,18 @@ async fn hidl_devices_get_framework_codes_and_say_when_nothing_listens() {
 async fn refuses_without_a_sensor_an_enrolled_finger_or_a_built_dex() {
     // No enrolled finger: refused before anything is pushed.
     let s = setup(&HIDL_IDLE.replace("\"count\":1", "\"count\":0"), true).await;
-    let e = s.scenario(json!({ "scenario": "dirty" })).await.unwrap_err();
+    let e = s
+        .scenario(json!({ "scenario": "dirty" }))
+        .await
+        .unwrap_err();
     assert_eq!(e.code, ErrorCode::Usage);
     assert!(e.message.contains("enrolled"), "{}", e.message);
     // No fingerprint provider at all (`hw.fingerprint=no`).
     std::fs::write(s.fp.join("dumpsys"), "").unwrap();
-    let e = s.scenario(json!({ "scenario": "dirty" })).await.unwrap_err();
+    let e = s
+        .scenario(json!({ "scenario": "dirty" }))
+        .await
+        .unwrap_err();
     assert_eq!(e.code, ErrorCode::Usage);
     assert!(e.message.contains("no fingerprint sensor"), "{}", e.message);
     assert_eq!(s.pushes(), 0);
@@ -171,7 +188,10 @@ async fn refuses_without_a_sensor_an_enrolled_finger_or_a_built_dex() {
 
     // The injector isn't built: says how to build it.
     let s = setup(AIDL_LISTENING, false).await;
-    let e = s.scenario(json!({ "scenario": "dirty" })).await.unwrap_err();
+    let e = s
+        .scenario(json!({ "scenario": "dirty" }))
+        .await
+        .unwrap_err();
     assert_eq!(e.code, ErrorCode::NotFound);
     assert!(
         e.message.contains("cargo xtask fingerprint-dex"),
@@ -194,10 +214,16 @@ async fn checks_params_and_reports_injector_failures() {
     }
     // The injector found no sensor (exit 3), or failed some other way.
     std::fs::write(s.fp.join("exit"), "3").unwrap();
-    let e = s.scenario(json!({ "scenario": "dirty" })).await.unwrap_err();
+    let e = s
+        .scenario(json!({ "scenario": "dirty" }))
+        .await
+        .unwrap_err();
     assert_eq!(e.code, ErrorCode::Usage);
     std::fs::write(s.fp.join("exit"), "1").unwrap();
-    let e = s.scenario(json!({ "scenario": "dirty" })).await.unwrap_err();
+    let e = s
+        .scenario(json!({ "scenario": "dirty" }))
+        .await
+        .unwrap_err();
     assert_eq!(e.code, ErrorCode::Unexpected);
     assert!(e.message.contains("exit 1"), "{}", e.message);
     s.d.stop().await;
