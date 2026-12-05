@@ -1451,6 +1451,10 @@ msgstr "Android ID 由 16 位十六进制数字组成（0–9 和 a–f）。"
 msgid "The game controller was disconnected from this Mac."
 msgstr "游戏控制器已与这台 Mac 断开连接。"
 
+#: src/widgets/mod.rs
+msgid "Nothing was asking for a fingerprint. Open the lock screen or the app's fingerprint prompt first."
+msgstr "当前没有任何内容在请求指纹。请先打开锁屏或应用的指纹提示。"
+
 #: src/widgets/sync.rs
 msgid "Copying changes…"
 msgstr "正在复制更改…"
@@ -2611,6 +2615,30 @@ msgstr "抬起"
 #: ui/widgets/panels.slint
 msgid "Recognised uses finger 1; enrol it once in Android's Security settings."
 msgstr "“识别成功”使用手指 1；请先在 Android 的“安全”设置中录入一次。"
+
+#: ui/widgets/panels.slint
+msgid "Dirty"
+msgstr "脏污"
+
+#: ui/widgets/panels.slint
+msgid "Partial"
+msgstr "不完整"
+
+#: ui/widgets/panels.slint
+msgid "Insufficient"
+msgstr "不清晰"
+
+#: ui/widgets/panels.slint
+msgid "Too fast"
+msgstr "太快"
+
+#: ui/widgets/panels.slint
+msgid "Too slow"
+msgstr "太慢"
+
+#: ui/widgets/panels.slint
+msgid "These reach the app that is asking for a fingerprint. Android 12 or later."
+msgstr "这些会发给正在请求指纹的应用。需要 Android 12 或更高版本。"
 
 #: ui/widgets/panels.slint
 msgid "Back camera"

@@ -2,7 +2,8 @@
 //! or, on x86_64 Linux, the headless tarball (#50, see [`run_linux`]).
 //!
 //! Builds `jidr` and `jidr-gui` in release mode and the arm64 on-device
-//! helper (`cargo xtask helper`, ADR-0003), assembles `Jidr.app`, packs
+//! helper (`cargo xtask helper`, ADR-0003) and the fingerprint scenario
+//! injector (`cargo xtask fingerprint-dex`, D52), assembles `Jidr.app`, packs
 //! `Jidr-<version>-arm64.dmg`, mounts it to prove it opens, packs the MCP
 //! bundle `jidr-mcp-<version>-darwin-arm64.mcpb` (the signed `jidr` plus
 //! `packaging/mcp/manifest.json`) and writes `SHA256SUMS.txt`. With `--scan` it fails if the bundle or the DMG contains
@@ -105,13 +106,14 @@ pub fn run(args: &[String]) -> Result<()> {
         .next()
         .map(|(_, path)| path)
         .context("the helper build returned nothing")?;
+    let dex = crate::fingerprint_dex::build()?;
 
     if out.exists() {
         std::fs::remove_dir_all(&out).with_context(|| format!("clearing {}", out.display()))?;
     }
     let staging = out.join("staging");
     let app = staging.join("Jidr.app");
-    assemble_app(&root, &bin, &helper, &app, &version)?;
+    assemble_app(&root, &bin, &helper, &dex, &app, &version)?;
     let identity = std::env::var(SIGNING_IDENTITY_ENV).ok();
     let signing = signing_mode(identity.as_deref(), opts.dry_run);
     let sign_script = root.join("packaging/macos/sign.sh");
@@ -123,6 +125,7 @@ pub fn run(args: &[String]) -> Result<()> {
         &root,
         &app.join("Contents/Helpers/jidr"),
         &helper,
+        &dex,
         &mcpb_dir,
         &out.join(&mcpb_name),
         &version,
@@ -201,7 +204,8 @@ const LINUX_TRIPLE: &str = "x86_64-unknown-linux-gnu";
 const LINUX_HELPER: &str = "x86_64";
 
 /// The headless Linux release (#50, D49): `jidr` (CLI, daemon and MCP) with
-/// the x86_64 on-device helper and the licences, packed as
+/// the x86_64 on-device helper, the fingerprint scenario injector and the
+/// licences, packed as
 /// `jidr-<version>-x86_64-unknown-linux-gnu.tar.gz` with a `.sha256` next to
 /// it. No GUI and no MCP bundle. `--dry-run` changes nothing here: nothing is
 /// signed on Linux.
@@ -222,6 +226,7 @@ fn run_linux(opts: &Options) -> Result<()> {
         .next()
         .map(|(_, path)| path)
         .context("the helper build returned nothing")?;
+    let dex = crate::fingerprint_dex::build()?;
 
     if out.exists() {
         std::fs::remove_dir_all(&out).with_context(|| format!("clearing {}", out.display()))?;
@@ -229,7 +234,7 @@ fn run_linux(opts: &Options) -> Result<()> {
     let name = format!("jidr-{version}-{LINUX_TRIPLE}");
     let staging = out.join("staging");
     let dir = staging.join(&name);
-    assemble_linux(&root, &target.join("release/jidr"), &helper, &dir)?;
+    assemble_linux(&root, &target.join("release/jidr"), &helper, &dex, &dir)?;
     let findings = if opts.scan {
         scan_linux(&dir)?
     } else {
@@ -273,12 +278,13 @@ fn run_linux(opts: &Options) -> Result<()> {
     Ok(())
 }
 
-/// The tarball's folder: `jidr`, `helper/x86_64/jidr-helper` next to it
-/// (where the daemon looks, `jidr_helper::host::search_dirs`) and the
-/// licences.
-fn assemble_linux(root: &Path, jidr: &Path, helper: &Path, dir: &Path) -> Result<()> {
+/// The tarball's folder: `jidr`, `helper/x86_64/jidr-helper` and
+/// `helper/jidr-fingerprint.dex` next to it (where the daemon looks,
+/// `jidr_helper::host::search_dirs`) and the licences.
+fn assemble_linux(root: &Path, jidr: &Path, helper: &Path, dex: &Path, dir: &Path) -> Result<()> {
     copy(jidr, &dir.join("jidr"))?;
     copy(helper, &dir.join(helper_path(LINUX_HELPER)))?;
+    copy(dex, &dir.join(dex_path()))?;
     for name in ["LICENSE-APACHE", "NOTICE"] {
         copy(&root.join(name), &dir.join(name))?;
     }
@@ -415,11 +421,26 @@ fn helper_path(arch: &str) -> PathBuf {
     Path::new("helper").join(arch).join("jidr-helper")
 }
 
+/// Where a bundle keeps the fingerprint scenario injector (D52): next to the
+/// helper builds, in the same folder the daemon searches. One dex serves
+/// every guest CPU.
+fn dex_path() -> PathBuf {
+    Path::new("helper").join(crate::fingerprint_dex::FILE)
+}
+
 /// `Jidr.app` layout. The CLI lives in `Helpers/`: `MacOS/jidr` would collide
 /// with `MacOS/Jidr` on case-insensitive APFS. The on-device helper is a
-/// resource: an ELF for the Android guest, never run on the Mac. The
-/// simulator input runner is source in `Resources/sim-runner` (D50).
-fn assemble_app(root: &Path, bin: &Path, helper: &Path, app: &Path, version: &str) -> Result<()> {
+/// resource: an ELF for the Android guest, never run on the Mac, and so is
+/// the fingerprint scenario injector (a dex, D52). The simulator input
+/// runner is source in `Resources/sim-runner` (D50).
+fn assemble_app(
+    root: &Path,
+    bin: &Path,
+    helper: &Path,
+    dex: &Path,
+    app: &Path,
+    version: &str,
+) -> Result<()> {
     let contents = app.join("Contents");
     copy(&bin.join("jidr-gui"), &contents.join("MacOS/Jidr"))?;
     copy(&bin.join("jidr"), &contents.join("Helpers/jidr"))?;
@@ -427,6 +448,7 @@ fn assemble_app(root: &Path, bin: &Path, helper: &Path, app: &Path, version: &st
         helper,
         &contents.join("Resources").join(helper_path(SHIPPED_HELPER)),
     )?;
+    copy(dex, &contents.join("Resources").join(dex_path()))?;
     copy(
         &root.join("apps/jidr-gui/assets/macos/Jidr.icns"),
         &contents.join("Resources/Jidr.icns"),
@@ -454,12 +476,14 @@ fn assemble_app(root: &Path, bin: &Path, helper: &Path, app: &Path, version: &st
 }
 
 /// An MCPB bundle (a zip: `manifest.json`, `server/jidr`, the on-device
-/// helper in `server/helper/`, icon, licences) for Claude Desktop and the
+/// helper and the fingerprint injector in `server/helper/`, icon, licences)
+/// for Claude Desktop and the
 /// MCP registries.
 fn pack_mcpb(
     root: &Path,
     jidr: &Path,
     helper: &Path,
+    dex: &Path,
     dir: &Path,
     mcpb: &Path,
     version: &str,
@@ -469,6 +493,7 @@ fn pack_mcpb(
         helper,
         &dir.join("server").join(helper_path(SHIPPED_HELPER)),
     )?;
+    copy(dex, &dir.join("server").join(dex_path()))?;
     copy_dir(
         &root.join(SIM_RUNNER_SOURCE),
         &dir.join("server/sim-runner"),
@@ -628,12 +653,14 @@ fn scan_tree(root: &Path) -> Result<Vec<Finding>> {
     Ok(findings)
 }
 
-/// Jidr's own on-device helper (ADR-0003): the one ELF a bundle may hold,
-/// only at `helper/<arch>/jidr-helper`.
+/// Jidr's own on-device code: the helper (ADR-0003), the one ELF a bundle
+/// may hold, only at `helper/<arch>/jidr-helper`, and the fingerprint
+/// scenario injector (D52), the one dex, only at `helper/jidr-fingerprint.dex`.
 fn is_own_helper(path: &Path) -> bool {
-    crate::helper::TARGETS
-        .iter()
-        .any(|(arch, _)| path.ends_with(helper_path(arch)))
+    path.ends_with(dex_path())
+        || crate::helper::TARGETS
+            .iter()
+            .any(|(arch, _)| path.ends_with(helper_path(arch)))
 }
 
 /// Enough of a file to see its magic numbers and an APK's first entries.
@@ -854,6 +881,13 @@ mod tests {
         )
         .unwrap();
         std::fs::write(app.join("Resources/helper/jidr-helper"), b"\x7fELF\x02").unwrap();
+        // So is our own dex (D52), and only at its own path.
+        std::fs::write(
+            app.join("Resources/helper/jidr-fingerprint.dex"),
+            b"dex\n035",
+        )
+        .unwrap();
+        std::fs::write(app.join("Resources/classes.dex"), b"dex\n035").unwrap();
         std::os::unix::fs::symlink("/Applications", tmp.join("Applications")).unwrap();
         let found = scan_tree(&tmp).unwrap();
         std::fs::remove_dir_all(&tmp).unwrap();
@@ -862,7 +896,7 @@ mod tests {
             .map(|f| f.path.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
         // Sorted by path; the /Applications symlink is not followed or flagged.
-        assert_eq!(names, ["jidr-helper", "payload.bin", "adb"]);
+        assert_eq!(names, ["classes.dex", "jidr-helper", "payload.bin", "adb"]);
     }
 
     /// The Linux tarball (#50): `jidr` is the one extra ELF let through,
@@ -875,6 +909,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("bin")).unwrap();
         std::fs::write(dir.join("jidr"), b"\x7fELF\x02").unwrap();
         std::fs::write(dir.join("helper/x86_64/jidr-helper"), b"\x7fELF\x02").unwrap();
+        std::fs::write(dir.join("helper/jidr-fingerprint.dex"), b"dex\n035").unwrap();
         std::fs::write(dir.join("NOTICE"), b"notice").unwrap();
         assert!(scan_linux(&dir).unwrap().is_empty());
 
