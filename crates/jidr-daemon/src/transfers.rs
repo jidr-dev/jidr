@@ -1,0 +1,649 @@
+//! The transfers folder and `transfer.*` (D53, decision 12).
+//!
+//! A remote client can't hand the daemon a path on its own disk, so it
+//! uploads the file into `<data>/transfers/` and names the result. Layout:
+//!
+//! - `<hash>.part`: an unfinished upload, grown by `transfer.write`;
+//! - `<hash>/<name>`: a finished upload, the `path` the commands take.
+//!
+//! The hash names the content, so a second upload of a known hash is
+//! answered with `offset == size`, and an upload that was cut resumes from
+//! the length of its `.part` file, even after a daemon restart.
+//!
+//! `transfer.*` is safe on local connections too: nothing here touches a
+//! path outside the folder, and `read`/`delete` refuse one after resolving
+//! `..` and symlinks.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use async_trait::async_trait;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use jidr_core::provider::{CallCtx, CommandProvider, CommandSpec, NoParams, parse_params};
+use jidr_core::{JidrError, JidrResult};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::state::{State, lock};
+
+/// The size of a `transfer.write` and `transfer.read` chunk (decoded).
+pub const CHUNK_SIZE: usize = 1024 * 1024;
+/// Open uploads one connection may hold.
+pub const MAX_OPEN_UPLOADS: usize = 4;
+/// Files older than this are removed by the expiry pass.
+pub const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+/// How often the daemon runs the expiry pass.
+pub const EXPIRE_EVERY: Duration = Duration::from_secs(60 * 60);
+
+// ---- params -------------------------------------------------------------
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UploadParams {
+    /// The file's name: one path component, no separators.
+    pub name: String,
+    /// The file's size in bytes.
+    pub size: u64,
+    /// The file's SHA-256, 64 hex characters.
+    pub sha256: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WriteParams {
+    /// The upload id from `transfer.upload`.
+    pub id: Uuid,
+    /// Where this chunk starts; it must equal the bytes stored so far.
+    pub offset: u64,
+    /// The chunk, base64, at most 1 MiB decoded.
+    pub data: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FinishParams {
+    /// The upload id from `transfer.upload`.
+    pub id: Uuid,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReadParams {
+    /// A file in the transfers folder (an absolute path).
+    pub path: PathBuf,
+    /// Where to start; default 0.
+    #[serde(default)]
+    pub offset: u64,
+    /// How many bytes; default and most 1 MiB.
+    #[serde(default)]
+    pub len: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteParams {
+    /// A file or folder in the transfers folder (an absolute path).
+    pub path: PathBuf,
+}
+
+// ---- the folder ---------------------------------------------------------
+
+/// An upload the daemon knows about, kept in memory only: after a restart
+/// `transfer.upload` finds the `.part` file again.
+#[derive(Debug, Clone)]
+struct Upload {
+    id: Uuid,
+    /// The connection that holds it (`0` for the daemon's own calls).
+    conn: u64,
+    hash: String,
+    size: u64,
+    /// Where the finished file goes.
+    path: PathBuf,
+    part: PathBuf,
+    /// The content was already in the folder: nothing to write.
+    done: bool,
+}
+
+impl Upload {
+    /// The file it stands for is still on disk.
+    fn alive(&self) -> bool {
+        if self.done {
+            self.path.is_file()
+        } else {
+            self.part.is_file()
+        }
+    }
+}
+
+struct Folder {
+    dir: PathBuf,
+    uploads: Mutex<HashMap<Uuid, Upload>>,
+}
+
+fn io(what: &str, e: std::io::Error) -> JidrError {
+    JidrError::unexpected(format!("{what}: {e}"))
+}
+
+fn text(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+/// A `usage` error whose `details.reason` tells clients which rule it was.
+fn reason(code: &str, message: String, extra: Value) -> JidrError {
+    let mut data = json!({ "reason": code });
+    if let (Some(d), Some(e)) = (data.as_object_mut(), extra.as_object()) {
+        d.extend(e.clone());
+    }
+    JidrError::usage(message).with_data(data)
+}
+
+fn full(used: u64, max: u64) -> JidrError {
+    reason(
+        "transfers_full",
+        format!(
+            "the transfers folder is full ({} of {} MB used); delete files with transfer.delete or raise transfers_max_mb on the server",
+            used / (1024 * 1024),
+            max / (1024 * 1024)
+        ),
+        json!({ "max_mb": max / (1024 * 1024), "used_bytes": used }),
+    )
+}
+
+fn gone(id: Uuid) -> JidrError {
+    JidrError::not_found(format!(
+        "no open upload {id}; call transfer.upload again to resume"
+    ))
+}
+
+fn check_name(name: &str) -> JidrResult<()> {
+    let bad = name.is_empty()
+        || name.len() > 255
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\'])
+        || name.chars().any(char::is_control);
+    if bad {
+        return Err(JidrError::usage(format!(
+            "name must be one file name without separators, not {name:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn check_hash(hash: &str) -> JidrResult<String> {
+    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(JidrError::usage("sha256 must be 64 hex characters"));
+    }
+    Ok(hash.to_ascii_lowercase())
+}
+
+/// Bytes of every regular file under `dir` (symlinks aren't followed).
+fn dir_size(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => dir_size(&e.path()),
+            Ok(t) if t.is_file() => e.metadata().map(|m| m.len()).unwrap_or(0),
+            _ => 0,
+        })
+        .sum()
+}
+
+fn sha256_of(path: &Path) -> JidrResult<String> {
+    let mut f = fs::File::open(path).map_err(|e| io("opening the upload", e))?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| io("reading the upload", e))?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(hex::encode(h.finalize()))
+}
+
+/// Marks a file as just used, so the expiry pass leaves it be.
+fn touch(path: &Path) {
+    if let Ok(f) = fs::OpenOptions::new().write(true).open(path) {
+        let _ = f.set_modified(SystemTime::now());
+    }
+}
+
+/// `path` resolved, if it is inside `dir`: an absolute path with no `..`
+/// whose real location (symlinks followed) is under the real `dir`. A path
+/// outside is `usage` and is never looked up; one that isn't there is
+/// `not_found`.
+pub fn resolve_inside(dir: &Path, path: &Path) -> JidrResult<PathBuf> {
+    let outside = || {
+        JidrError::usage(format!(
+            "{} is outside the transfers folder",
+            path.display()
+        ))
+    };
+    if !path.is_absolute() {
+        return Err(JidrError::usage(format!(
+            "path must be absolute, not {}",
+            path.display()
+        )));
+    }
+    if path.components().any(|c| c == Component::ParentDir) {
+        return Err(outside());
+    }
+    let missing = || JidrError::not_found(format!("no {} in the transfers folder", path.display()));
+    let root = fs::canonicalize(dir).map_err(|_| missing())?;
+    if !path.starts_with(dir) && !path.starts_with(&root) {
+        return Err(outside());
+    }
+    let real = fs::canonicalize(path).map_err(|_| missing())?;
+    if !real.starts_with(&root) {
+        return Err(outside());
+    }
+    Ok(real)
+}
+
+/// Removes every file under `dir` last changed before `now - 24 h`, and the
+/// folders that end up empty. Returns how many files went. An unfinished
+/// upload counts as changed at its last write.
+pub fn expire(dir: &Path, now: SystemTime) -> usize {
+    fn walk(dir: &Path, now: SystemTime, root: bool) -> usize {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return 0;
+        };
+        let mut removed = 0;
+        for e in entries.flatten() {
+            let path = e.path();
+            match e.file_type() {
+                Ok(t) if t.is_dir() => removed += walk(&path, now, false),
+                Ok(t) if t.is_file() => {
+                    let old = e
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|m| now.duration_since(m).ok())
+                        .is_some_and(|age| age > MAX_AGE);
+                    if old && fs::remove_file(&path).is_ok() {
+                        removed += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !root {
+            // Fails (and the folder stays) when it still holds something.
+            let _ = fs::remove_dir(dir);
+        }
+        removed
+    }
+    walk(dir, now, true)
+}
+
+impl Folder {
+    fn upload(&self, conn: u64, max: u64, p: UploadParams) -> JidrResult<Value> {
+        check_name(&p.name)?;
+        let hash = check_hash(&p.sha256)?;
+        fs::create_dir_all(&self.dir).map_err(|e| io("creating the transfers folder", e))?;
+        let path = self.dir.join(&hash).join(&p.name);
+        let part = self.dir.join(format!("{hash}.part"));
+        let mut ups = lock(&self.uploads);
+        ups.retain(|_, u| u.alive());
+        let same = ups
+            .values()
+            .find(|u| u.hash == hash && u.size == p.size)
+            .map(|u| u.id);
+        let owned = ups
+            .values()
+            .filter(|u| u.conn == conn && Some(u.id) != same)
+            .count();
+        if owned >= MAX_OPEN_UPLOADS {
+            return Err(reason(
+                "too_many_uploads",
+                format!("at most {MAX_OPEN_UPLOADS} uploads can be open on one connection"),
+                json!({ "max": MAX_OPEN_UPLOADS }),
+            ));
+        }
+        let known = self.known(&hash, &path, p.size);
+        let offset = if known {
+            touch(&path);
+            p.size
+        } else {
+            // A part longer than the declared size isn't this content: start again.
+            let have = match fs::metadata(&part) {
+                Ok(m) if m.is_file() && m.len() <= p.size => m.len(),
+                _ => 0,
+            };
+            let used = dir_size(&self.dir);
+            if used.saturating_add(p.size - have) > max {
+                return Err(full(used, max));
+            }
+            fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(have == 0)
+                .open(&part)
+                .map_err(|e| io("creating the upload", e))?;
+            have
+        };
+        let id = same.unwrap_or_else(Uuid::new_v4);
+        ups.insert(
+            id,
+            Upload {
+                id,
+                conn,
+                hash,
+                size: p.size,
+                path: path.clone(),
+                part,
+                done: known,
+            },
+        );
+        Ok(json!({
+            "id": id,
+            "path": text(&path),
+            "chunk_size": CHUNK_SIZE,
+            "offset": offset,
+        }))
+    }
+
+    /// The content is already in the folder: as `path`, or under another
+    /// name (then it is linked, or copied, to `path`).
+    fn known(&self, hash: &str, path: &Path, size: u64) -> bool {
+        let len = |p: &Path| {
+            fs::metadata(p)
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| m.len())
+        };
+        if len(path) == Some(size) {
+            return true;
+        }
+        let Ok(entries) = fs::read_dir(self.dir.join(hash)) else {
+            return false;
+        };
+        let other = entries
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| len(p) == Some(size));
+        match other {
+            Some(src) => fs::hard_link(&src, path)
+                .or_else(|_| fs::copy(&src, path).map(|_| ()))
+                .is_ok(),
+            None => false,
+        }
+    }
+
+    fn write(&self, max: u64, p: WriteParams) -> JidrResult<Value> {
+        if p.data.len() > CHUNK_SIZE.div_ceil(3) * 4 {
+            return Err(JidrError::usage("a chunk is at most 1 MiB"));
+        }
+        let bytes = STANDARD
+            .decode(p.data.as_bytes())
+            .map_err(|e| JidrError::usage(format!("data isn't valid base64: {e}")))?;
+        if bytes.len() > CHUNK_SIZE {
+            return Err(JidrError::usage("a chunk is at most 1 MiB"));
+        }
+        let mut ups = lock(&self.uploads);
+        let up = ups.get(&p.id).cloned().ok_or_else(|| gone(p.id))?;
+        if up.done {
+            return Err(JidrError::usage("this upload is already complete"));
+        }
+        let Ok(have) = fs::metadata(&up.part).map(|m| m.len()) else {
+            ups.remove(&p.id);
+            return Err(gone(p.id));
+        };
+        if p.offset != have {
+            return Err(reason(
+                "offset_mismatch",
+                format!("the upload holds {have} bytes, not {}", p.offset),
+                json!({ "offset": have }),
+            ));
+        }
+        let end = have + bytes.len() as u64;
+        if end > up.size {
+            return Err(reason(
+                "past_size",
+                format!(
+                    "the chunk ends at {end}, past the declared size {}",
+                    up.size
+                ),
+                json!({ "size": up.size }),
+            ));
+        }
+        let used = dir_size(&self.dir);
+        if used.saturating_add(bytes.len() as u64) > max {
+            return Err(full(used, max));
+        }
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(&up.part)
+            .map_err(|e| io("opening the upload", e))?;
+        f.write_all(&bytes)
+            .map_err(|e| io("writing the upload", e))?;
+        Ok(json!({ "offset": end }))
+    }
+
+    fn finish(&self, p: FinishParams) -> JidrResult<Value> {
+        let up = lock(&self.uploads)
+            .get(&p.id)
+            .cloned()
+            .ok_or_else(|| gone(p.id))?;
+        if up.done {
+            lock(&self.uploads).remove(&p.id);
+            return Ok(json!({ "path": text(&up.path), "size": up.size }));
+        }
+        let have = fs::metadata(&up.part)
+            .map(|m| m.len())
+            .map_err(|_| gone(p.id))?;
+        if have != up.size {
+            return Err(reason(
+                "incomplete",
+                format!("the upload holds {have} of {} bytes", up.size),
+                json!({ "offset": have }),
+            ));
+        }
+        // Hashed with the table unlocked: it can take a while.
+        if sha256_of(&up.part)? != up.hash {
+            let _ = fs::remove_file(&up.part);
+            lock(&self.uploads).remove(&p.id);
+            return Err(reason(
+                "hash_mismatch",
+                "the uploaded bytes don't match the sha256; upload the file again".into(),
+                json!({}),
+            ));
+        }
+        if let Some(parent) = up.path.parent() {
+            fs::create_dir_all(parent).map_err(|e| io("creating the file's folder", e))?;
+        }
+        // A rename over an existing file fails on Windows.
+        let _ = fs::remove_file(&up.path);
+        fs::rename(&up.part, &up.path).map_err(|e| io("finishing the upload", e))?;
+        lock(&self.uploads).remove(&p.id);
+        Ok(json!({ "path": text(&up.path), "size": up.size }))
+    }
+
+    fn read(&self, p: ReadParams) -> JidrResult<Value> {
+        let path = resolve_inside(&self.dir, &p.path)?;
+        let mut f = fs::File::open(&path).map_err(|e| io("opening the file", e))?;
+        let meta = f.metadata().map_err(|e| io("reading the file", e))?;
+        if !meta.is_file() {
+            return Err(JidrError::usage(format!(
+                "{} is not a file",
+                p.path.display()
+            )));
+        }
+        let len = p.len.unwrap_or(CHUNK_SIZE as u64).min(CHUNK_SIZE as u64);
+        f.seek(SeekFrom::Start(p.offset))
+            .map_err(|e| io("reading the file", e))?;
+        let mut buf = Vec::new();
+        f.take(len)
+            .read_to_end(&mut buf)
+            .map_err(|e| io("reading the file", e))?;
+        let eof = p.offset.saturating_add(buf.len() as u64) >= meta.len();
+        Ok(json!({ "data": STANDARD.encode(&buf), "eof": eof }))
+    }
+
+    fn list(&self) -> Value {
+        let mut files = Vec::new();
+        for dir in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            if !dir.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let hash = dir.file_name().to_string_lossy().into_owned();
+            for e in fs::read_dir(dir.path()).into_iter().flatten().flatten() {
+                let Ok(m) = e.metadata() else { continue };
+                if !m.is_file() {
+                    continue;
+                }
+                let modified = m.modified().ok().map(chrono::DateTime::<chrono::Utc>::from);
+                files.push(json!({
+                    "path": text(&e.path()),
+                    "name": e.file_name().to_string_lossy(),
+                    "size": m.len(),
+                    "sha256": hash,
+                    "modified": modified,
+                }));
+            }
+        }
+        files.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+        let uploads: Vec<Value> = lock(&self.uploads)
+            .values()
+            .filter(|u| !u.done && u.alive())
+            .map(|u| {
+                let offset = fs::metadata(&u.part).map(|m| m.len()).unwrap_or(0);
+                json!({ "id": u.id, "path": text(&u.path), "size": u.size, "offset": offset })
+            })
+            .collect();
+        json!({ "files": files, "uploads": uploads })
+    }
+
+    fn delete(&self, p: DeleteParams) -> JidrResult<Value> {
+        let path = resolve_inside(&self.dir, &p.path)?;
+        let root = fs::canonicalize(&self.dir).map_err(|e| io("reading the folder", e))?;
+        if path == root {
+            return Err(JidrError::usage(
+                "the transfers folder itself can't be deleted",
+            ));
+        }
+        if path.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        }
+        .map_err(|e| io("deleting", e))?;
+        if let Some(parent) = path.parent().filter(|p| *p != root) {
+            // Only if it is now empty.
+            let _ = fs::remove_dir(parent);
+        }
+        Ok(json!({ "deleted": true }))
+    }
+}
+
+// ---- provider -----------------------------------------------------------
+
+pub struct TransfersProvider {
+    state: Arc<State>,
+    folder: Arc<Folder>,
+}
+
+impl TransfersProvider {
+    pub fn new(state: Arc<State>) -> Self {
+        let folder = Arc::new(Folder {
+            dir: state.paths.transfers_dir(),
+            uploads: Mutex::new(HashMap::new()),
+        });
+        Self { state, folder }
+    }
+}
+
+/// Runs blocking file work off the async runtime.
+async fn blocking<F>(f: F) -> JidrResult<Value>
+where
+    F: FnOnce() -> JidrResult<Value> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| JidrError::unexpected(format!("transfer task: {e}")))?
+}
+
+#[async_trait]
+impl CommandProvider for TransfersProvider {
+    fn name(&self) -> &str {
+        "transfers"
+    }
+
+    fn commands(&self) -> Vec<CommandSpec> {
+        vec![
+            CommandSpec::new::<UploadParams>(
+                "transfer.upload",
+                "Start (or resume) uploading a file into the transfers folder; a known sha256 answers offset == size",
+            ),
+            CommandSpec::new::<WriteParams>(
+                "transfer.write",
+                "Append one base64 chunk (at most 1 MiB) to an upload, at the offset it holds",
+            ),
+            CommandSpec::new::<FinishParams>(
+                "transfer.finish",
+                "Check an upload's sha256 and move it into place; returns its path",
+            ),
+            CommandSpec::new::<ReadParams>(
+                "transfer.read",
+                "Read a chunk (at most 1 MiB, base64) of a file in the transfers folder",
+            ),
+            CommandSpec::new::<NoParams>(
+                "transfer.list",
+                "Files in the transfers folder and the open uploads",
+            ),
+            CommandSpec::new::<DeleteParams>(
+                "transfer.delete",
+                "Delete a file or folder in the transfers folder",
+            )
+            .destructive(),
+        ]
+    }
+
+    async fn call(&self, ctx: &CallCtx, method: &str, params: Value) -> JidrResult<Value> {
+        let conn = ctx.connection.unwrap_or(0);
+        let max = u64::from(self.state.settings().transfers_max_mb) * 1024 * 1024;
+        let folder = self.folder.clone();
+        match method {
+            "transfer.upload" => {
+                let p = parse_params(params)?;
+                blocking(move || folder.upload(conn, max, p)).await
+            }
+            "transfer.write" => {
+                let p = parse_params(params)?;
+                blocking(move || folder.write(max, p)).await
+            }
+            "transfer.finish" => {
+                let p = parse_params(params)?;
+                blocking(move || folder.finish(p)).await
+            }
+            "transfer.read" => {
+                let p = parse_params(params)?;
+                blocking(move || folder.read(p)).await
+            }
+            "transfer.list" => {
+                parse_params::<NoParams>(params)?;
+                blocking(move || Ok(folder.list())).await
+            }
+            "transfer.delete" => {
+                let p = parse_params(params)?;
+                blocking(move || folder.delete(p)).await
+            }
+            other => Err(JidrError::usage(format!(
+                "transfers provider has no command {other}"
+            ))),
+        }
+    }
+}

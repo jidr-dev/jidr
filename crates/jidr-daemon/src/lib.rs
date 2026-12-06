@@ -25,6 +25,7 @@ pub mod store;
 pub mod sync;
 #[cfg(feature = "testing")]
 pub mod testing;
+pub mod transfers;
 pub mod transport;
 pub mod validate;
 
@@ -135,6 +136,7 @@ impl DaemonBuilder {
         registry.register(Arc::new(physical::PhysicalProvider::new()))?;
         registry.register(Arc::new(simulator::SimulatorProvider::new(state.clone())))?;
         registry.register(Arc::new(sync::SyncProvider::new(state.clone())))?;
+        registry.register(Arc::new(transfers::TransfersProvider::new(state.clone())))?;
         for p in self.providers {
             registry.register(p)?;
         }
@@ -275,6 +277,20 @@ impl Daemon {
                 }
             })
         };
+        let expirer = {
+            let dir = self.state.paths.transfers_dir();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(transfers::EXPIRE_EVERY);
+                loop {
+                    tick.tick().await;
+                    let dir = dir.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        transfers::expire(&dir, std::time::SystemTime::now())
+                    })
+                    .await;
+                }
+            })
+        };
         tokio::pin!(shutdown);
         tokio::pin!(idle);
         loop {
@@ -299,6 +315,7 @@ impl Daemon {
         sampler.abort();
         hibernator.abort();
         reaper.abort();
+        expirer.abort();
         // Closes the pipe's listening instance on Windows.
         drop(listener);
         if let jidr_core::Endpoint::Unix(path) = &endpoint {

@@ -1777,6 +1777,9 @@ mod tests {
         const NOT_A_PATH: &[(&str, &str)] = &[
             // The hash or store file name of an installed certificate.
             ("root.cacert.remove", "cert"),
+            // A file inside the transfers folder, read or deleted there.
+            ("transfer.read", "path"),
+            ("transfer.delete", "path"),
         ];
         let tmp = tempfile::tempdir().unwrap();
         let daemon = build_daemon(JidrPaths::under(tmp.path()), false).unwrap();

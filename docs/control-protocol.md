@@ -76,6 +76,21 @@ Commands take a device as `"device": "<name or id>"`; names are unique, case-ins
 
 `file.sync.start` keeps a host folder copied to a running device, one way (#27). It refuses a folder with more than `max_files` files (10000) after skips, with `usage` and `details.max_files`, and answers at once with the sync (`{id, device, name, local, remote, state: mirroring|syncing|watching, files, bytes, ignore, pushed, removed, started_at, last_synced_at?, last_error?}`) while the first copy runs. Then it watches the folder and sends each batch of changes once the folder has been quiet for 300 ms (at most every 2 s while it keeps changing): files written are pushed, paths deleted or renamed away are deleted on the device. Files that are only on the device are left alone. `.git`, `node_modules` and `.DS_Store` are skipped at any depth unless `no_default_ignore`; symlinks aren't followed. One sync per device folder: a second one into the same folder, or a folder inside it, is `usage`. A sync ends with its device: when the device stops, hibernates, crashes or is deleted, `file.sync.stopped` says why, and it doesn't come back at the next start or after a daemon restart; start it again.
 
+## Transfers
+
+`transfer.*` moves files between a client and the daemon's machine without sharing a disk (#136, D53). A file goes into the transfers folder, `<data>/transfers/`, and the commands that take a path are then given the path the upload returned. Every connection can use it, local ones included, and nothing in it touches a path outside the folder.
+
+- `transfer.upload {name, size, sha256}` starts an upload and answers `{id, path, chunk_size, offset}`. `name` is one file name (no separators, `.` or `..`), `sha256` is 64 hex characters. `path` is where the file will be (`<transfers>/<sha256>/<name>`), `chunk_size` is 1048576. `offset` is how many bytes the daemon already holds: 0 for a new upload, the bytes stored so far for one that was cut (a dropped connection or a daemon restart), and `size` when the content with this hash is already in the folder (then no byte is sent, and `finish` answers at once; a copy under another name is linked to `name`).
+- `transfer.write {id, offset, data}` appends one chunk (base64, at most 1 MiB decoded) and answers `{offset}`, the bytes now stored. `offset` must equal the bytes stored; otherwise it is `usage` with `details: {reason: "offset_mismatch", offset}`, so a client that lost an answer resumes from the right place. A chunk past `size` is `usage` with `details.reason: "past_size"`. An unknown or expired `id` is `not_found`: call `transfer.upload` again.
+- `transfer.finish {id}` checks the size and the SHA-256 and moves the file into place: `{path, size}`. A short upload is `usage` with `details: {reason: "incomplete", offset}`; a wrong hash deletes the upload and is `usage` with `details.reason: "hash_mismatch"`.
+- `transfer.read {path, offset?, len?}` answers `{data, eof}`: base64 of `len` bytes from `offset` (default 0), `len` clamped to `chunk_size`. `eof` is true when the chunk reaches the end of the file.
+- `transfer.list` answers `{files: [{path, name, size, sha256, modified}], uploads: [{id, path, size, offset}]}`: the finished files and the open uploads.
+- `transfer.delete {path}` deletes a file or a folder of the transfers folder (not the folder itself) and the folder that is left empty. It is marked destructive.
+
+`transfer.read` and `transfer.delete` take an absolute `path` inside the folder. A relative path, one with `..`, one outside the folder and one that resolves outside it through a symlink are `usage`, and nothing outside the folder is looked at; a path inside that doesn't exist is `not_found`.
+
+Limits, all `usage` with `details.reason`: `transfers_full` when the folder (finished files and unfinished uploads) would go past the `transfers_max_mb` setting (`details: {max_mb, used_bytes}`), `too_many_uploads` when a connection already holds 4 open uploads (resuming one of them isn't a fifth), `hash_mismatch` as above. They aren't `resource_exhausted`, which is the RAM budget. The daemon removes every file in the folder (finished or not) that was last written more than 24 hours ago, once an hour and at start; a file that `transfer.upload` finds again as known is touched, so it lives another day.
+
 ## Jobs
 
 Commands marked *long-running* don't block. After validation and locking they answer:
@@ -1886,6 +1901,60 @@ Save a snapshot of a running device · long-running (job) · locks the device
 | `device` | string | yes |  |
 | `name` | string | yes | Snapshot name. |
 
+### `transfer.*`
+
+#### `transfer.delete`
+
+Delete a file or folder in the transfers folder · **destructive**
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `path` | string | yes | A file or folder in the transfers folder (an absolute path). |
+
+#### `transfer.finish`
+
+Check an upload's sha256 and move it into place; returns its path
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `id` | uuid | yes | The upload id from `transfer.upload`. |
+
+#### `transfer.list`
+
+Files in the transfers folder and the open uploads
+
+No params.
+
+#### `transfer.read`
+
+Read a chunk (at most 1 MiB, base64) of a file in the transfers folder
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `path` | string | yes | A file in the transfers folder (an absolute path). |
+| `offset` | integer |  | Where to start; default 0. |
+| `len` | integer |  | How many bytes; default and most 1 MiB. |
+
+#### `transfer.upload`
+
+Start (or resume) uploading a file into the transfers folder; a known sha256 answers offset == size
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes | The file's name: one path component, no separators. |
+| `size` | integer | yes | The file's size in bytes. |
+| `sha256` | string | yes | The file's SHA-256, 64 hex characters. |
+
+#### `transfer.write`
+
+Append one base64 chunk (at most 1 MiB) to an upload, at the offset it holds
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `id` | uuid | yes | The upload id from `transfer.upload`. |
+| `offset` | integer | yes | Where this chunk starts; it must equal the bytes stored so far. |
+| `data` | string | yes | The chunk, base64, at most 1 MiB decoded. |
+
 ### `ui.*`
 
 #### `ui.dump`
@@ -1939,3 +2008,4 @@ The UI hierarchy as uiautomator XML
 | 0.1 (additive) | #136 (D53), remote hosts R2b: `jidr daemon dial` (CLI only, no new command or method): writes the `dial` line, then copies bytes between stdin/stdout and the local endpoint, starting the daemon when none answers. `jidr daemon --server` (and `daemon run --server`) never exits when idle; it is a process flag, not a protocol change. |
 | 0.1 (additive) | #136 (D53), remote hosts R3a: `commands.list` rows gain optional `paths` (`{<param>: "in" \| "out"}`, omitted when empty) and `pathNote` (`local_folder` or `may_be_folder`, omitted when absent) on the 28 commands that take a file path. No behaviour changes; old clients ignore the fields, and a row without them reads as before. |
 | 0.1 (additive) | #136 (D53), remote hosts R3b: `settings.get` / `settings.set` gain `remote_paths` (`"confined"` default, or `"trusted"`) and `transfers_max_mb` (integer, default 8192, at least 1). An unknown `remote_paths` value or `transfers_max_mb: 0` is `usage`. Both are stored in `settings.json`; nothing reads them yet. Existing fields and local connections are unchanged. |
+| 0.1 (additive) | #136 (D53), remote hosts R3c: new commands `transfer.upload`, `transfer.write`, `transfer.finish`, `transfer.read`, `transfer.list` and `transfer.delete` (provider `transfers`; see Transfers), working on every connection, and the folder `<data>/transfers/`. New `usage` reasons in `error.data.details.reason`: `transfers_full`, `too_many_uploads`, `hash_mismatch`, `offset_mismatch`, `past_size`, `incomplete`; `resource_exhausted` is unchanged. The daemon removes files in the folder older than 24 hours, hourly. Existing commands and errors are unchanged. |
