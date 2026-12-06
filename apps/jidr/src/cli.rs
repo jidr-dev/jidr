@@ -916,7 +916,8 @@ pub enum SettingsCmd {
         /// (confined, the default) or any path the daemon's user can access.
         #[arg(long, value_enum)]
         remote_paths: Option<RemotePathsArg>,
-        /// Largest single transfer in MB (default 8192).
+        /// Largest size of the transfers folder in MB, finished files and open
+        /// uploads (default 8192).
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         transfers_max_mb: Option<u32>,
     },

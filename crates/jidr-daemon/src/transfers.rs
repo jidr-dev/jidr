@@ -168,14 +168,25 @@ fn check_name(name: &str) -> JidrResult<()> {
         || name.len() > 255
         || name == "."
         || name == ".."
-        || name.contains(['/', '\\'])
-        || name.chars().any(char::is_control);
+        || name.contains(['/', '\\', ':', '"', '<', '>', '|', '?', '*'])
+        || name.chars().any(char::is_control)
+        || !is_one_component(name);
     if bad {
         return Err(JidrError::usage(format!(
             "name must be one file name without separators, not {name:?}"
         )));
     }
     Ok(())
+}
+
+/// `name` is exactly one normal path component, on every OS (a drive-relative
+/// name such as `C:x` is a prefix on Windows and would replace the whole path).
+fn is_one_component(name: &str) -> bool {
+    let mut parts = Path::new(name).components();
+    matches!(
+        (parts.next(), parts.next()),
+        (Some(Component::Normal(n)), None) if n == std::ffi::OsStr::new(name)
+    )
 }
 
 fn check_hash(hash: &str) -> JidrResult<String> {
@@ -262,15 +273,65 @@ pub fn is_inside(dir: &Path, path: &Path) -> bool {
         Ok(_) => true,
         Err(e) if e.code == ErrorCode::NotFound => {
             let Ok(root) = fs::canonicalize(dir) else {
-                return false;
+                // No folder yet: it is empty, so a lexical path under it is inside.
+                return path.is_absolute()
+                    && path.starts_with(dir)
+                    && !path.components().any(|c| c == Component::ParentDir);
             };
-            path.ancestors()
-                .skip(1)
-                .find_map(|a| fs::canonicalize(a).ok())
-                .is_some_and(|real| real.starts_with(&root))
+            for a in path.ancestors() {
+                if let Ok(real) = fs::canonicalize(a) {
+                    return real.starts_with(&root);
+                }
+                // A link that doesn't resolve could point anywhere.
+                if fs::symlink_metadata(a).is_ok() {
+                    return false;
+                }
+            }
+            false
         }
         Err(_) => false,
     }
+}
+
+/// True when `path` (already known to be inside `dir`) is a name the folder
+/// keeps for itself: a `<64 hex>` folder of finished uploads or a `*.part`
+/// file of an open one. A remote connection may not write there (D53).
+pub fn is_reserved(dir: &Path, path: &Path) -> bool {
+    // The path with its nearest existing parent resolved, so a link can't hide it.
+    let resolved = path
+        .ancestors()
+        .find_map(|a| {
+            let real = fs::canonicalize(a).ok()?;
+            Some(real.join(path.strip_prefix(a).ok()?))
+        })
+        .unwrap_or_else(|| path.to_path_buf());
+    let root = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let Ok(rest) = resolved
+        .strip_prefix(&root)
+        .or_else(|_| path.strip_prefix(dir))
+    else {
+        return false;
+    };
+    let Some(Component::Normal(first)) = rest.components().next() else {
+        return false;
+    };
+    let first = first.to_string_lossy();
+    first.ends_with(".part") || (first.len() == 64 && first.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Creates the transfers folder; on Unix it is readable by its owner only.
+pub fn create_dir(dir: &Path) -> std::io::Result<()> {
+    if let Some(parent) = dir.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut b = fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    b.create(dir)
 }
 
 /// Removes every file under `dir` last changed before `now - 24 h`, and the
@@ -313,14 +374,16 @@ impl Folder {
     fn upload(&self, conn: u64, max: u64, p: UploadParams) -> JidrResult<Value> {
         check_name(&p.name)?;
         let hash = check_hash(&p.sha256)?;
-        fs::create_dir_all(&self.dir).map_err(|e| io("creating the transfers folder", e))?;
+        create_dir(&self.dir).map_err(|e| io("creating the transfers folder", e))?;
         let path = self.dir.join(&hash).join(&p.name);
         let part = self.dir.join(format!("{hash}.part"));
+        // Hashed before the table is locked: it can take a while.
+        let known = self.known(&hash, &path, p.size);
         let mut ups = lock(&self.uploads);
         ups.retain(|_, u| u.alive());
         let same = ups
             .values()
-            .find(|u| u.hash == hash && u.size == p.size)
+            .find(|u| u.hash == hash && u.size == p.size && u.path == path)
             .map(|u| u.id);
         let owned = ups
             .values()
@@ -333,7 +396,6 @@ impl Folder {
                 json!({ "max": MAX_OPEN_UPLOADS }),
             ));
         }
-        let known = self.known(&hash, &path, p.size);
         let offset = if known {
             touch(&path);
             p.size
@@ -377,15 +439,14 @@ impl Folder {
     }
 
     /// The content is already in the folder: as `path`, or under another
-    /// name (then it is linked, or copied, to `path`).
+    /// name (then it is linked, or copied, to `path`). A file counts only
+    /// when its bytes hash to `hash`.
     fn known(&self, hash: &str, path: &Path, size: u64) -> bool {
-        let len = |p: &Path| {
-            fs::metadata(p)
-                .ok()
-                .filter(|m| m.is_file())
-                .map(|m| m.len())
+        let verified = |p: &Path| {
+            fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() == size)
+                && sha256_of(p).is_ok_and(|h| h == hash)
         };
-        if len(path) == Some(size) {
+        if verified(path) {
             return true;
         }
         let Ok(entries) = fs::read_dir(self.dir.join(hash)) else {
@@ -394,11 +455,14 @@ impl Folder {
         let other = entries
             .flatten()
             .map(|e| e.path())
-            .find(|p| len(p) == Some(size));
+            .find(|p| p != path && verified(p));
         match other {
-            Some(src) => fs::hard_link(&src, path)
-                .or_else(|_| fs::copy(&src, path).map(|_| ()))
-                .is_ok(),
+            Some(src) => {
+                let _ = fs::remove_file(path);
+                fs::hard_link(&src, path)
+                    .or_else(|_| fs::copy(&src, path).map(|_| ()))
+                    .is_ok()
+            }
             None => false,
         }
     }
@@ -485,7 +549,8 @@ impl Folder {
         if let Some(parent) = up.path.parent() {
             fs::create_dir_all(parent).map_err(|e| io("creating the file's folder", e))?;
         }
-        // A rename over an existing file fails on Windows.
+        // Clear the target first: replacing a file another process has open
+        // fails on Windows.
         let _ = fs::remove_file(&up.path);
         fs::rename(&up.part, &up.path).map_err(|e| io("finishing the upload", e))?;
         lock(&self.uploads).remove(&p.id);
@@ -516,7 +581,25 @@ impl Folder {
     fn list(&self) -> Value {
         let mut files = Vec::new();
         for dir in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
-            if !dir.file_type().is_ok_and(|t| t.is_dir()) {
+            let file_type = dir.file_type();
+            if file_type.as_ref().is_ok_and(|t| t.is_file()) {
+                // A default output of a confined connection, at the folder's root.
+                let name = dir.file_name().to_string_lossy().into_owned();
+                if !name.ends_with(".part")
+                    && let Ok(m) = dir.metadata()
+                {
+                    let modified = m.modified().ok().map(chrono::DateTime::<chrono::Utc>::from);
+                    files.push(json!({
+                        "path": text(&dir.path()),
+                        "name": name,
+                        "size": m.len(),
+                        "sha256": Value::Null,
+                        "modified": modified,
+                    }));
+                }
+                continue;
+            }
+            if !file_type.is_ok_and(|t| t.is_dir()) {
                 continue;
             }
             let hash = dir.file_name().to_string_lossy().into_owned();

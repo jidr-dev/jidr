@@ -857,7 +857,7 @@ async fn dispatch(c: &Client, cmd: Cmd, out: Out) -> JidrResult<()> {
             };
             out.ok(&v, |v| {
                 format!(
-                    "Default root mode: {}\nQuick boot on stop: {}\nRAM budget: {}% of host RAM\nAuto-hibernate: {}\nRemote paths: {}\nLargest transfer: {} MB",
+                    "Default root mode: {}\nQuick boot on stop: {}\nRAM budget: {}% of host RAM\nAuto-hibernate: {}\nRemote paths: {}\nTransfers folder cap: {} MB",
                     v["default_root_mode"].as_str().unwrap_or("?"),
                     if v["quick_boot"].as_bool().unwrap_or(true) {
                         "on"

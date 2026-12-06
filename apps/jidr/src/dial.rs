@@ -132,28 +132,28 @@ fn spawn_stdin() -> mpsc::Receiver<Vec<u8>> {
 /// installed, else detached, as the client does.
 fn start_daemon(paths: &JidrPaths) -> JidrResult<()> {
     #[cfg(target_os = "macos")]
-    if let Some(plist) = launch_agent() {
-        return kickstart(&plist);
+    if let Some(home) = launch_agent() {
+        return kickstart(&home);
     }
     spawn_daemon(paths, &SpawnOptions::default())
 }
 
+/// The home directory, when it holds the server's LaunchAgent plist.
 #[cfg(target_os = "macos")]
 fn launch_agent() -> Option<std::path::PathBuf> {
     let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
-    let plist = home.join(format!("Library/LaunchAgents/{LAUNCHD_LABEL}.plist"));
-    plist.is_file().then_some(plist)
+    let plist = home
+        .join("Library")
+        .join("LaunchAgents")
+        .join(format!("{LAUNCHD_LABEL}.plist"));
+    plist.is_file().then_some(home)
 }
 
 /// `launchctl kickstart gui/<uid>/ly.jidr.daemon`, the uid being the home
 /// directory's owner.
 #[cfg(target_os = "macos")]
-fn kickstart(plist: &std::path::Path) -> JidrResult<()> {
+fn kickstart(home: &std::path::Path) -> JidrResult<()> {
     use std::os::unix::fs::MetadataExt;
-    let home = plist
-        .ancestors()
-        .nth(3)
-        .ok_or_else(|| JidrError::unexpected("no home directory"))?;
     let uid = std::fs::metadata(home)
         .map_err(|e| JidrError::unexpected(format!("reading {}: {e}", home.display())))?
         .uid();
@@ -173,7 +173,7 @@ fn kickstart(plist: &std::path::Path) -> JidrResult<()> {
         Ok(())
     } else {
         Err(JidrError::unexpected(format!(
-            "launchctl kickstart {target} failed: {}",
+            "launchctl kickstart {target} failed: {} (log in to the Mac, or turn on automatic login, so the LaunchAgent is loaded)",
             String::from_utf8_lossy(&out.stderr).trim()
         )))
     }

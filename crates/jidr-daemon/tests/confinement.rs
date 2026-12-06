@@ -261,3 +261,125 @@ async fn a_remote_output_with_no_path_lands_in_the_transfers_folder() {
 
     h.stop().await;
 }
+
+#[tokio::test]
+async fn an_out_path_can_not_name_a_hash_folder_or_a_part_file() {
+    let h = Harness::start().await;
+    let mut local = h.client().await;
+    running_device(&mut local, "P").await;
+    let mut c = remote(&h).await;
+    let hash = "a".repeat(64);
+    let dir = h.paths.transfers_dir();
+    for local_path in [
+        dir.join(&hash).join("x.apk"),
+        dir.join(&hash),
+        dir.join(format!("{hash}.part")),
+        dir.join("any.part"),
+    ] {
+        let r = c
+            .call(
+                "file.pull",
+                json!({ "device": "P", "remote": "/sdcard/x", "local": local_path }),
+            )
+            .await;
+        assert_eq!(r["error"]["data"]["code"], "usage", "{r}");
+        assert_eq!(r["error"]["data"]["details"]["reason"], "reserved", "{r}");
+        assert_eq!(r["error"]["data"]["details"]["param"], "local", "{r}");
+    }
+    // An ordinary name at the folder's root passes the check.
+    let r = c
+        .call(
+            "file.pull",
+            json!({ "device": "P", "remote": "/sdcard/x", "local": dir.join("shot.png") }),
+        )
+        .await;
+    assert!(!outside(&r["error"], "local"), "{r}");
+    assert_ne!(r["error"]["data"]["details"]["reason"], "reserved", "{r}");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_explicit_output_in_the_folder_passes_before_the_folder_exists() {
+    let h = Harness::start().await;
+    let mut local = h.client().await;
+    running_device(&mut local, "P").await;
+    let mut c = remote(&h).await;
+    let dir = h.paths.transfers_dir();
+    assert!(!dir.exists());
+    let r = c
+        .call(
+            "file.pull",
+            json!({ "device": "P", "remote": "/sdcard/x", "local": dir.join("shot.png") }),
+        )
+        .await;
+    assert!(!outside(&r["error"], "local"), "{r}");
+    // A path beside the folder is still outside.
+    let r = c
+        .call(
+            "file.pull",
+            json!({ "device": "P", "remote": "/sdcard/x", "local": format!("{}-evil/x", dir.display()) }),
+        )
+        .await;
+    assert!(outside(&r["error"], "local"), "{r}");
+    h.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dangling_link_in_the_folder_is_outside() {
+    let h = Harness::start().await;
+    let mut local = h.client().await;
+    running_device(&mut local, "P").await;
+    let mut c = remote(&h).await;
+    let dir = h.paths.transfers_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let nowhere = h.tmp.path().join("nowhere");
+    let file_link = dir.join("dangling");
+    let dir_link = dir.join("dangling-dir");
+    std::os::unix::fs::symlink(nowhere.join("x"), &file_link).unwrap();
+    std::os::unix::fs::symlink(&nowhere, &dir_link).unwrap();
+    for local_path in [file_link, dir_link.join("x")] {
+        let r = c
+            .call(
+                "file.pull",
+                json!({ "device": "P", "remote": "/sdcard/x", "local": local_path }),
+            )
+            .await;
+        assert!(
+            outside(&r["error"], "local"),
+            "{}: {r}",
+            local_path.display()
+        );
+    }
+    assert!(!nowhere.exists());
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_default_output_at_the_folder_root_is_listed_read_and_deleted() {
+    let h = Harness::start().await;
+    phone_adb(&h);
+    let mut c = remote(&h).await;
+    let shot = c
+        .ok("physical.screenshot", json!({ "device": "R5CT1234ABC" }))
+        .await;
+    let path = shot["path"].as_str().unwrap().to_string();
+
+    let list = c.ok("transfer.list", json!({})).await;
+    let entry = list["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == path.as_str())
+        .unwrap_or_else(|| panic!("{path} not listed: {list}"));
+    assert!(entry["sha256"].is_null(), "{entry}");
+    assert!(entry["size"].as_u64().unwrap() > 0);
+
+    let read = c.ok("transfer.read", json!({ "path": path })).await;
+    assert_eq!(read["eof"], true);
+    c.ok("transfer.delete", json!({ "path": path })).await;
+    assert!(!Path::new(&path).exists());
+    let list = c.ok("transfer.list", json!({})).await;
+    assert_eq!(list["files"], json!([]));
+    h.stop().await;
+}

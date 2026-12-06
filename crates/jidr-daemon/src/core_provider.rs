@@ -94,7 +94,8 @@ pub struct SettingsParams {
     /// folder only, the default) or `trusted` (D53).
     #[serde(default)]
     pub remote_paths: Option<RemotePaths>,
-    /// Largest single transfer in MB, at least 1 (default 8192) (D53).
+    /// Largest size of the transfers folder in MB (finished files and open
+    /// uploads), at least 1 (default 8192) (D53).
     #[serde(default)]
     pub transfers_max_mb: Option<u32>,
 }

@@ -520,9 +520,10 @@ pub struct Settings {
     /// Hibernate running devices idle this many minutes (no Jidr command for
     /// them and no player attached); `0` = off (the default).
     pub auto_hibernate_minutes: u32,
-    /// Which paths remote connections may name (D53). Read from R3d on.
+    /// Which paths remote connections may name (D53).
     pub remote_paths: RemotePaths,
-    /// Largest single transfer, in MB (D53). Read from R3c on.
+    /// Largest size of the transfers folder in MB, finished files and open
+    /// uploads together (D53).
     pub transfers_max_mb: u32,
 }
 

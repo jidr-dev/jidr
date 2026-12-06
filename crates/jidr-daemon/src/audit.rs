@@ -67,11 +67,14 @@ impl AuditLog {
             }
             let mut line = entry.to_string();
             line.push('\n');
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.path)?
-                .write_all(line.as_bytes())
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            opts.open(&self.path)?.write_all(line.as_bytes())
         })();
         if let Err(e) = result {
             tracing::warn!("{}: {e}", self.path.display());

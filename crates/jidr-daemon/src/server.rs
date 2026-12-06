@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use jidr_adb::Adb;
 use jidr_core::provider::{
-    BytesFn, CallCtx, CommandSpec, DaemonContext, PathNote, ProgressFn, parse_params,
+    BytesFn, CallCtx, CommandSpec, DaemonContext, PathDir, PathNote, ProgressFn, parse_params,
 };
 use jidr_core::rpc::{DIAL_METHOD, DialParams, Notification};
 use jidr_core::{Endpoint, ErrorCode, JidrError, JidrResult, RemotePaths};
@@ -303,6 +303,14 @@ impl Daemon {
                     ))
                     .with_data(json!({ "param": param, "reason": "outside_transfers" })));
                 }
+                if spec.paths.get(param) == Some(&PathDir::Out)
+                    && crate::transfers::is_reserved(&dir, Path::new(path))
+                {
+                    return Err(JidrError::usage(format!(
+                        "{param} can't be a <sha256> folder or a .part file of the transfers folder; those belong to transfer.upload"
+                    ))
+                    .with_data(json!({ "param": param, "reason": "reserved" })));
+                }
             }
         }
         Ok(())
@@ -340,6 +348,9 @@ impl Daemon {
         // transfers folder (D53).
         let capture = (is_remote && self.state.settings().remote_paths == RemotePaths::Confined)
             .then(|| self.state.paths.transfers_dir());
+        if let Some(dir) = &capture {
+            let _ = crate::transfers::create_dir(dir);
+        }
         // Any command naming a device is activity on it (auto-hibernate).
         if let Some(sel) = params.get("device").and_then(Value::as_str)
             && let Ok(d) = self.state.device(sel).await

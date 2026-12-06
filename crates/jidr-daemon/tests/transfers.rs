@@ -258,7 +258,9 @@ async fn a_symlink_out_of_the_folder_is_refused() {
 async fn names_and_hashes_that_could_escape_are_usage_errors() {
     let h = Harness::start().await;
     let mut c = h.client().await;
-    for name in ["", ".", "..", "a/b", "../x", "a\\b", "a\nb"] {
+    for name in [
+        "", ".", "..", "a/b", "../x", "a\\b", "a\nb", "C:x", "a:b", "x:stream", "a*b", "a?b",
+    ] {
         let e = c
             .err(
                 "transfer.upload",
@@ -431,5 +433,52 @@ async fn bad_chunks_are_usage_errors() {
         )
         .await;
     assert_eq!(code(&e), "not_found", "{e}");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_planted_file_under_the_hash_folder_is_not_taken_for_the_content() {
+    let h = Harness::start().await;
+    let mut c = h.client().await;
+    let bytes = b"the real bytes";
+    let planted = h.paths.transfers_dir().join(sha(bytes));
+    std::fs::create_dir_all(&planted).unwrap();
+    std::fs::write(planted.join("x.apk"), b"xxxxxxxxxxxxxx").unwrap();
+    for name in ["x.apk", "y.apk"] {
+        let up = upload(&mut c, name, bytes).await;
+        assert_eq!(up["offset"], 0, "{up}");
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn the_same_content_under_two_names_gets_two_ids_and_both_paths() {
+    let h = Harness::start().await;
+    let mut a = h.client().await;
+    let mut b = h.client().await;
+    let bytes = b"shared content";
+    let up_a = upload(&mut a, "a.bin", bytes).await;
+    let up_b = upload(&mut b, "b.bin", bytes).await;
+    assert_ne!(up_a["id"], up_b["id"]);
+    assert_ne!(up_a["path"], up_b["path"]);
+    a.ok(
+        "transfer.write",
+        json!({ "id": up_a["id"], "offset": 0, "data": b64(bytes) }),
+    )
+    .await;
+    let done = a.ok("transfer.finish", json!({ "id": up_a["id"] })).await;
+    assert_eq!(
+        std::fs::read(done["path"].as_str().unwrap()).unwrap(),
+        bytes
+    );
+    // The second caller asks again: the content is known now, under a's name.
+    let again = upload(&mut b, "b.bin", bytes).await;
+    assert_eq!(again["offset"], bytes.len());
+    let done = b.ok("transfer.finish", json!({ "id": again["id"] })).await;
+    assert_eq!(done["path"], up_b["path"]);
+    assert_eq!(
+        std::fs::read(done["path"].as_str().unwrap()).unwrap(),
+        bytes
+    );
     h.stop().await;
 }
