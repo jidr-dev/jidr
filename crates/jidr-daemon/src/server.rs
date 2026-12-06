@@ -1,13 +1,16 @@
 //! JSON-RPC 2.0 over newline-delimited JSON on a Unix socket, or a named
 //! pipe on Windows ([`crate::transport`]).
 
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use jidr_adb::Adb;
-use jidr_core::provider::{BytesFn, CallCtx, DaemonContext, ProgressFn, parse_params};
-use jidr_core::rpc::Notification;
-use jidr_core::{Endpoint, ErrorCode, JidrError, JidrResult};
+use jidr_core::provider::{
+    BytesFn, CallCtx, CommandSpec, DaemonContext, PathDir, PathNote, ProgressFn, parse_params,
+};
+use jidr_core::rpc::{DIAL_METHOD, DialParams, Notification};
+use jidr_core::{Endpoint, ErrorCode, JidrError, JidrResult, RemotePaths};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -17,6 +20,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::Daemon;
+use crate::audit::RemoteConn;
 use crate::rpc::{
     self, HelloParams, HelloResult, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR, Request,
     Response, RpcError,
@@ -51,6 +55,10 @@ pub(crate) async fn handle_connection(daemon: Arc<Daemon>, r: Reader, mut w: Wri
     });
     let conn = daemon.client_connected();
     let hello = Arc::new(AtomicBool::new(false));
+    // Set by a `dial` line before anything else (D53).
+    let mut remote: Option<Arc<RemoteConn>> = None;
+    // True once any request line has been read: `dial` is too late.
+    let mut started = false;
     let mut subscription: Option<JoinHandle<()>> = None;
     let mut closing = daemon.closing.subscribe();
     let mut streams: Vec<JoinHandle<()>> = Vec::new();
@@ -110,6 +118,27 @@ pub(crate) async fn handle_connection(daemon: Arc<Daemon>, r: Reader, mut w: Wri
                 continue;
             }
         };
+        if req.method == DIAL_METHOD {
+            // A notification: there is no `id` to answer a bad one with, so
+            // a second `dial`, a late one or one with an `id` closes the
+            // connection.
+            let source = if req.id.is_some() || started || remote.is_some() {
+                None
+            } else {
+                serde_json::from_value::<DialParams>(match req.params {
+                    Value::Null => json!({}),
+                    p => p,
+                })
+                .ok()
+            };
+            let Some(source) = source else {
+                break;
+            };
+            remote = Some(Arc::new(RemoteConn::new(source)));
+            daemon.remote_connected();
+            continue;
+        }
+        started = true;
         let Some(id) = req.id.clone() else {
             // Notifications from clients have no meaning here.
             continue;
@@ -117,12 +146,21 @@ pub(crate) async fn handle_connection(daemon: Arc<Daemon>, r: Reader, mut w: Wri
         if req.method == "daemon.shutdown" {
             // Allowed before hello, so a newer client can replace a stale
             // daemon. Running emulators keep running and are re-adopted.
+            if remote.is_some() {
+                let _ = tx.send(line(&Response::err(
+                    id,
+                    RpcError::from_jidr(&JidrError::usage(
+                        "daemon.shutdown is not available on remote connections",
+                    )),
+                )));
+                continue;
+            }
             let _ = tx.send(line(&Response::ok(id, json!({ "stopping": true }))));
             daemon.stop.notify_one();
             continue;
         }
         if req.method == "hello" {
-            let resp = match daemon.hello(req.params) {
+            let resp = match daemon.hello(req.params, conn, remote.as_deref()) {
                 Ok(r) => {
                     hello.store(true, Ordering::Relaxed);
                     Response::ok(id, r)
@@ -163,9 +201,11 @@ pub(crate) async fn handle_connection(daemon: Arc<Daemon>, r: Reader, mut w: Wri
             let _ = tx.send(line(&resp));
             continue;
         }
-        let (daemon, tx) = (daemon.clone(), tx.clone());
+        let (daemon, tx, remote) = (daemon.clone(), tx.clone(), remote.clone());
         tokio::spawn(async move {
-            let resp = daemon.dispatch(conn, id, req.method, req.params).await;
+            let resp = daemon
+                .dispatch(conn, remote, id, req.method, req.params)
+                .await;
             let _ = tx.send(line(&resp));
         });
     }
@@ -174,34 +214,113 @@ pub(crate) async fn handle_connection(daemon: Arc<Daemon>, r: Reader, mut w: Wri
     }
     drop(tx);
     let _ = writer.await;
+    if remote.is_some() {
+        daemon.remote_disconnected();
+    }
     daemon.client_disconnected(conn);
 }
 
 impl Daemon {
-    fn hello(&self, params: Value) -> JidrResult<Value> {
+    /// `hello`. A local client must run the daemon's release; a remote one
+    /// (after `dial`) only has to speak its protocol (D53).
+    fn hello(&self, params: Value, conn: u64, remote: Option<&RemoteConn>) -> JidrResult<Value> {
         let p: HelloParams = jidr_core::provider::parse_params(params)?;
-        if p.version != self.version {
-            return Err(JidrError::new(
-                ErrorCode::DaemonStale,
-                format!(
-                    "the running daemon is {} but this client is {}; restart the daemon",
-                    self.version, p.version
-                ),
-            )
-            .with_data(json!({ "daemon_version": self.version, "client_version": p.version })));
+        match (remote, p.protocol.as_deref()) {
+            (Some(_), Some(protocol)) if protocol != rpc::PROTOCOL_VERSION => {
+                return Err(JidrError::new(
+                    ErrorCode::DaemonStale,
+                    format!(
+                        "the server speaks protocol {} but this client speaks {protocol}; update the older side",
+                        rpc::PROTOCOL_VERSION
+                    ),
+                )
+                .with_data(json!({
+                    "remote": true,
+                    "daemon_version": self.version,
+                    "client_version": p.version,
+                    "daemon_protocol": rpc::PROTOCOL_VERSION,
+                    "client_protocol": protocol,
+                })));
+            }
+            // A remote client that names a matching protocol may run another
+            // release; one that doesn't name any is held to the release.
+            (Some(_), Some(_)) => {}
+            _ if p.version != self.version => {
+                return Err(JidrError::new(
+                    ErrorCode::DaemonStale,
+                    format!(
+                        "the running daemon is {} but this client is {}; restart the daemon",
+                        self.version, p.version
+                    ),
+                )
+                .with_data(json!({
+                    "daemon_version": self.version,
+                    "client_version": p.version,
+                    "remote": remote.is_some(),
+                })));
+            }
+            _ => {}
+        }
+        if let Some(r) = remote {
+            // Only the first `hello` is a new connection for the audit log.
+            if r.client.set(p.client.unwrap_or_default()).is_ok() {
+                self.audit.connection(conn, r);
+            }
         }
         serde_json::to_value(HelloResult {
             version: self.version.clone(),
             protocol: rpc::PROTOCOL_VERSION.into(),
             pid: std::process::id(),
+            host: Some(self.host.clone()),
         })
         .map_err(|e| JidrError::unexpected(e.to_string()))
+    }
+
+    /// The rules for a remote connection (D53): `file.sync.start` isn't
+    /// available, and with `remote_paths: confined` every declared path param
+    /// must be inside the transfers folder.
+    fn confine(&self, spec: &CommandSpec, params: &Value) -> JidrResult<()> {
+        if spec.path_note == Some(PathNote::LocalFolder) {
+            return Err(JidrError::usage(format!(
+                "{} is not available on remote hosts yet",
+                spec.id
+            )));
+        }
+        if self.state.settings().remote_paths != RemotePaths::Confined {
+            return Ok(());
+        }
+        let dir = self.state.paths.transfers_dir();
+        for param in spec.paths.keys() {
+            let entries = match params.get(param) {
+                Some(Value::Array(a)) => a.iter().collect(),
+                Some(v) if !v.is_null() => vec![v],
+                _ => continue,
+            };
+            for path in entries.into_iter().filter_map(Value::as_str) {
+                if !crate::transfers::is_inside(&dir, Path::new(path)) {
+                    return Err(JidrError::usage(format!(
+                        "{param} must be a file in the transfers folder on this host; upload it with transfer.upload"
+                    ))
+                    .with_data(json!({ "param": param, "reason": "outside_transfers" })));
+                }
+                if spec.paths.get(param) == Some(&PathDir::Out)
+                    && crate::transfers::is_reserved(&dir, Path::new(path))
+                {
+                    return Err(JidrError::usage(format!(
+                        "{param} can't be a <sha256> folder or a .part file of the transfers folder; those belong to transfer.upload"
+                    ))
+                    .with_data(json!({ "param": param, "reason": "reserved" })));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Runs one request.
     pub(crate) async fn dispatch(
         self: &Arc<Self>,
         conn: u64,
+        remote: Option<Arc<RemoteConn>>,
         id: Value,
         method: String,
         params: Value,
@@ -219,6 +338,19 @@ impl Daemon {
             );
         };
         let (provider, spec) = (provider.clone(), spec.clone());
+        if spec.destructive
+            && let Some(r) = &remote
+        {
+            self.audit.command(conn, r, &method);
+        }
+        let is_remote = remote.is_some();
+        // A confined connection's outputs with no `path` land in the
+        // transfers folder (D53).
+        let capture = (is_remote && self.state.settings().remote_paths == RemotePaths::Confined)
+            .then(|| self.state.paths.transfers_dir());
+        if let Some(dir) = &capture {
+            let _ = crate::transfers::create_dir(dir);
+        }
         // Any command naming a device is activity on it (auto-hibernate).
         if let Some(sel) = params.get("device").and_then(Value::as_str)
             && let Ok(d) = self.state.device(sel).await
@@ -227,6 +359,9 @@ impl Daemon {
         }
         let result: JidrResult<Value> = async {
             crate::validate::validate(&spec.params, &params)?;
+            if is_remote {
+                self.confine(&spec, &params)?;
+            }
             let (guard, device) = if spec.locks_device {
                 let selector = params
                     .get("device")
@@ -244,7 +379,14 @@ impl Daemon {
             let daemon: Arc<dyn DaemonContext> = self.state.clone();
             if !spec.long_running {
                 return provider
-                    .call(&CallCtx::new(daemon).on_connection(conn), &method, params)
+                    .call(
+                        &CallCtx::new(daemon)
+                            .on_connection(conn)
+                            .remote(is_remote)
+                            .capture_folder(capture),
+                        &method,
+                        params,
+                    )
                     .await;
             }
             // Long-running: answer now with the job; the lock moves into it.
@@ -279,6 +421,8 @@ impl Daemon {
                 bytes,
                 cancel,
                 connection: Some(conn),
+                remote: is_remote,
+                capture_folder: capture,
             };
             let jobs = self.jobs.clone();
             daemon.emit(

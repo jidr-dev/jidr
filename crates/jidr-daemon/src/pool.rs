@@ -77,7 +77,8 @@ pub struct PoolReleaseParams {
 #[serde(deny_unknown_fields)]
 pub struct PoolRenewParams {
     pub lease: Uuid,
-    /// New lifetime from now, in seconds (default 2 h).
+    /// New lifetime from now, in seconds (default 2 h for a TTL lease). Without
+    /// it, a connection lease in its grace period moves to this connection.
     #[serde(default)]
     pub ttl_s: Option<u64>,
 }
@@ -525,7 +526,7 @@ impl CommandProvider for PoolProvider {
             )
             .long_running(),
             CommandSpec::new::<PoolReleaseParams>("pool.release", "Give a leased clone back: it is stopped and deleted"),
-            CommandSpec::new::<PoolRenewParams>("pool.renew", "Extend a lease (TTL leases, or one in its grace period)"),
+            CommandSpec::new::<PoolRenewParams>("pool.renew", "Extend a lease. Without ttl_s, a connection lease in its grace period moves to this connection (busy while its connection is open)"),
             CommandSpec::new::<jidr_core::provider::NoParams>("pool.list", "Current leases"),
         ]
     }
@@ -561,10 +562,13 @@ impl CommandProvider for PoolProvider {
             }
             "pool.renew" => {
                 let p: PoolRenewParams = parse_params(params)?;
-                let ttl = p.ttl_s.map(Duration::from_secs).unwrap_or(DEFAULT_TTL);
-                let l = lock(&self.state.leases)
-                    .renew(p.lease, ttl, Utc::now())
-                    .ok_or_else(|| JidrError::not_found(format!("no lease {}", p.lease)))?;
+                let l = lock(&self.state.leases).renew(
+                    p.lease,
+                    p.ttl_s.map(Duration::from_secs),
+                    DEFAULT_TTL,
+                    ctx.connection,
+                    Utc::now(),
+                )?;
                 json(l)
             }
             "pool.list" => {

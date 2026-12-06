@@ -23,6 +23,7 @@ impl std::fmt::Debug for Registry {
 /// Methods the server handles itself (not provider commands).
 pub const BUILTIN_METHODS: &[&str] = &[
     "hello",
+    "dial",
     "commands.list",
     "events.subscribe",
     "logcat.follow",

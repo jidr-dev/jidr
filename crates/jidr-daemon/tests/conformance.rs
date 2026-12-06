@@ -425,7 +425,7 @@ async fn settings_drive_create_and_quick_boot() {
     let s = c.ok("settings.get", json!({})).await;
     assert_eq!(
         s,
-        json!({ "default_root_mode": "adb", "quick_boot": true, "budget_percent": 75, "auto_hibernate_minutes": 0 })
+        json!({ "default_root_mode": "adb", "quick_boot": true, "budget_percent": 75, "auto_hibernate_minutes": 0, "remote_paths": "confined", "transfers_max_mb": 8192 })
     );
     // Default adb, but Play Store images refuse adb root: none.
     let ps = c
@@ -444,7 +444,7 @@ async fn settings_drive_create_and_quick_boot() {
         .await;
     assert_eq!(
         s,
-        json!({ "default_root_mode": "none", "quick_boot": false, "budget_percent": 75, "auto_hibernate_minutes": 0 })
+        json!({ "default_root_mode": "none", "quick_boot": false, "budget_percent": 75, "auto_hibernate_minutes": 0, "remote_paths": "confined", "transfers_max_mb": 8192 })
     );
     let saved: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(h.paths.settings_file()).unwrap()).unwrap();
@@ -453,6 +453,30 @@ async fn settings_drive_create_and_quick_boot() {
     let s = c.ok("settings.set", json!({ "quick_boot": true })).await;
     assert_eq!(s["default_root_mode"], "none");
     c.ok("settings.set", json!({ "quick_boot": false })).await;
+    // D53: the remote-path settings are stored; bad values are `usage`.
+    let s = c
+        .ok(
+            "settings.set",
+            json!({ "remote_paths": "trusted", "transfers_max_mb": 100 }),
+        )
+        .await;
+    assert_eq!(s["remote_paths"], "trusted");
+    assert_eq!(s["transfers_max_mb"], 100);
+    assert_eq!(
+        c.err("settings.set", json!({ "remote_paths": "open" }))
+            .await["code"],
+        -32602
+    );
+    assert_eq!(
+        c.err("settings.set", json!({ "transfers_max_mb": 0 }))
+            .await["code"],
+        -32602
+    );
+    c.ok(
+        "settings.set",
+        json!({ "remote_paths": "confined", "transfers_max_mb": 8192 }),
+    )
+    .await;
     assert_eq!(
         c.err("settings.set", json!({ "quick": true })).await["code"],
         -32602

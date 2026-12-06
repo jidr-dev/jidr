@@ -103,7 +103,8 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new::<DeviceParams>("gps.get", "The current GPS fix"),
         CommandSpec::new::<SetParams>("gps.set", "Set the GPS location"),
         CommandSpec::new::<RouteParams>("gps.route", "Replay a GPX or KML route at a chosen speed")
-            .long_running(),
+            .long_running()
+            .path_in("path"),
         CommandSpec::new::<ControlParams>(
             "gps.route_control",
             "Change the running route's speed, pause or loop",

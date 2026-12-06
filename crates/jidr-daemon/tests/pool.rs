@@ -321,3 +321,56 @@ async fn pool_refuses_a_writable_system_source() {
     );
     h.stop().await;
 }
+
+/// Two connections (D53): the lease taken on A survives A's drop when B
+/// renews it without `ttl_s`; with `ttl_s` an in-grace lease keeps the TTL
+/// behaviour; while A is open, B's renew is `busy`.
+#[tokio::test]
+async fn pool_lease_is_rebound_by_another_connection_after_a_drop() {
+    let h = Harness::start().await;
+    let mut c = h.client().await;
+    base(&mut c).await;
+    let mut a = h.client().await;
+    let r = a.run("pool.get", json!({ "base": "Base" })).await;
+    let lease = r["lease"]["id"].clone();
+    let mut b = h.client().await;
+    let busy = b.err("pool.renew", json!({ "lease": lease })).await;
+    assert_eq!(busy["data"]["code"], "busy", "{busy}");
+    // The holder's own renew is a no-op.
+    let own = a.ok("pool.renew", json!({ "lease": lease })).await;
+    assert!(own["expires_at"].is_null(), "{own}");
+    drop(a);
+    for _ in 0..100 {
+        if !c.ok("pool.list", json!({})).await[0]["lease"]["expires_at"].is_null() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // `ttl_s` on an in-grace lease: today's behaviour, no re-bind.
+    let ttl = b
+        .ok("pool.renew", json!({ "lease": lease, "ttl_s": 600 }))
+        .await;
+    assert_eq!(ttl["holder"]["kind"], "connection", "{ttl}");
+    assert!(ttl["expires_at"].is_string(), "{ttl}");
+    // Without `ttl_s` it moves to B and has no expiry.
+    let rebound = b.ok("pool.renew", json!({ "lease": lease })).await;
+    assert!(rebound["expires_at"].is_null(), "{rebound}");
+    let state = h.daemon.state().clone();
+    assert!(
+        state.reap(Utc::now() + Duration::days(1)).await.is_empty(),
+        "bound to B: survives the grace period"
+    );
+    // B closing starts the grace period again.
+    drop(b);
+    for _ in 0..100 {
+        if !c.ok("pool.list", json!({})).await[0]["lease"]["expires_at"].is_null() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        state.reap(Utc::now() + Duration::seconds(121)).await.len(),
+        1
+    );
+    h.stop().await;
+}

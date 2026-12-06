@@ -24,7 +24,9 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use jidr_adb::Adb;
-use jidr_core::provider::{CallCtx, CommandProvider, CommandSpec, DaemonContext, parse_params};
+use jidr_core::provider::{
+    CallCtx, CommandProvider, CommandSpec, DaemonContext, PathNote, parse_params,
+};
 use jidr_core::{JidrError, JidrResult};
 use notify::Watcher;
 use schemars::JsonSchema;
@@ -283,7 +285,9 @@ impl CommandProvider for SyncProvider {
             CommandSpec::new::<StartParams>(
                 "file.sync.start",
                 "Keep a folder on this machine copied to a running device: a first full copy, then every change (one way)",
-            ),
+            )
+            .path_in("local")
+            .path_note(PathNote::LocalFolder),
             CommandSpec::new::<StopParams>("file.sync.stop", "Stop a folder sync"),
             CommandSpec::new::<ListParams>("file.sync.list", "Folder syncs and their state"),
         ]

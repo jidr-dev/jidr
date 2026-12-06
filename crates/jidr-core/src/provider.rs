@@ -2,6 +2,7 @@
 //! registered by a provider (the daemon core, `jidr-widgets`, `jidr-root`);
 //! the GUI, CLI and MCP all call the same commands.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -13,6 +14,25 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::{Cancel, ConnectInfo, Device, JidrError, JidrPaths, JidrResult};
+
+/// Which way a path param moves data (D53): `in` is read by the daemon,
+/// `out` is written by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum PathDir {
+    In,
+    Out,
+}
+
+/// A rule that applies to a command's path params as a whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PathNote {
+    /// A folder on the daemon's machine that is never transferred.
+    LocalFolder,
+    /// The `in` path may be a folder (it is zipped before it is sent).
+    MayBeFolder,
+}
 
 /// One command row, as listed by `commands.list`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -30,6 +50,14 @@ pub struct CommandSpec {
     pub long_running: bool,
     /// Takes the per-device single-writer lock on `params.device`.
     pub locks_device: bool,
+    /// Params that hold a file path on the daemon's machine, with their
+    /// direction. A param of type array declares every entry. Absent when the
+    /// command takes no path.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub paths: BTreeMap<String, PathDir>,
+    /// A rule for those paths as a whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_note: Option<PathNote>,
 }
 
 impl CommandSpec {
@@ -48,6 +76,8 @@ impl CommandSpec {
             destructive: false,
             long_running: false,
             locks_device: false,
+            paths: BTreeMap::new(),
+            path_note: None,
         }
     }
 
@@ -63,6 +93,24 @@ impl CommandSpec {
 
     pub fn locks_device(mut self) -> Self {
         self.locks_device = true;
+        self
+    }
+
+    /// Declares `param` as a path the daemon reads.
+    pub fn path_in(mut self, param: &str) -> Self {
+        self.paths.insert(param.to_string(), PathDir::In);
+        self
+    }
+
+    /// Declares `param` as a path the daemon writes.
+    pub fn path_out(mut self, param: &str) -> Self {
+        self.paths.insert(param.to_string(), PathDir::Out);
+        self
+    }
+
+    /// Sets a rule for all of the command's paths.
+    pub fn path_note(mut self, note: PathNote) -> Self {
+        self.path_note = Some(note);
         self
     }
 }
@@ -103,6 +151,12 @@ pub struct CallCtx {
     /// The client connection the call came on (`None` for the daemon's own
     /// calls). Pool leases are tied to it (D42).
     pub connection: Option<u64>,
+    /// The call came on a remote connection (after `dial`, D53).
+    pub remote: bool,
+    /// Where an output with no `path` goes instead of the host's capture
+    /// folders: the transfers folder, on a remote connection with
+    /// `remote_paths: confined` (D53). Also marks the connection as confined.
+    pub capture_folder: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for CallCtx {
@@ -121,6 +175,8 @@ impl CallCtx {
             bytes: Arc::new(|_, _, _, _| {}),
             cancel: Cancel::new(),
             connection: None,
+            remote: false,
+            capture_folder: None,
         }
     }
 
@@ -128,6 +184,31 @@ impl CallCtx {
     pub fn on_connection(mut self, id: u64) -> Self {
         self.connection = Some(id);
         self
+    }
+
+    /// The same context, for a call on a remote connection (or not).
+    pub fn remote(mut self, remote: bool) -> Self {
+        self.remote = remote;
+        self
+    }
+
+    /// The same context, with outputs that name no path going to `dir`.
+    pub fn capture_folder(mut self, dir: Option<PathBuf>) -> Self {
+        self.capture_folder = dir;
+        self
+    }
+
+    /// True on a confined remote connection: it may only touch the transfers
+    /// folder, so its output defaults land there (D53).
+    pub fn confined(&self) -> bool {
+        self.capture_folder.is_some()
+    }
+
+    /// The folder for a default output: the override, else `~/<sub>/Jidr`.
+    pub fn capture_dir(&self, sub: &str) -> PathBuf {
+        self.capture_folder
+            .clone()
+            .unwrap_or_else(|| crate::paths::capture_dir(sub))
     }
 
     pub fn report(&self, fraction: Option<f32>, message: &str) {
@@ -233,6 +314,26 @@ mod tests {
         assert_eq!(wire["longRunning"], true);
         assert_eq!(wire["locksDevice"], true);
         assert!(wire["params"].get("$schema").is_none());
+    }
+
+    #[test]
+    fn paths_are_skipped_when_empty_and_default_on_read() {
+        let plain = CommandSpec::new::<P>("device.start", "Start");
+        let wire = serde_json::to_value(&plain).unwrap();
+        assert!(wire.get("paths").is_none() && wire.get("pathNote").is_none());
+        let spec = CommandSpec::new::<P>("x.y", "X")
+            .path_in("device")
+            .path_out("out")
+            .path_note(PathNote::MayBeFolder);
+        let wire = serde_json::to_value(&spec).unwrap();
+        assert_eq!(wire["paths"]["device"], "in");
+        assert_eq!(wire["paths"]["out"], "out");
+        assert_eq!(wire["pathNote"], "may_be_folder");
+        let back: CommandSpec = serde_json::from_value(wire).unwrap();
+        assert_eq!(back, spec);
+        let old = serde_json::to_value(&plain).unwrap();
+        let back: CommandSpec = serde_json::from_value(old).unwrap();
+        assert!(back.paths.is_empty() && back.path_note.is_none());
     }
 
     #[test]

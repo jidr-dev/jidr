@@ -39,7 +39,7 @@ For the site: `cd site && npm ci && npm run dev`.
 - **Every bug fix comes with a regression test.**
 - **Split licensing.** The GUI crates are GPL-3.0-only because they link Slint; everything else is Apache-2.0 and must never depend on Slint or the GUI. `cargo xtask license-check` enforces it.
 - **Clean room.** Use only Genymotion's public docs, the public AOSP emulator protos and docs, and behaviour you observe by running the SDK tools. Never decompile or inspect Genymotion binaries, never copy GPL code (Magisk, rootAVD), never bundle Google's SDK, system images or Magisk. Details in [docs/clean-room.md](docs/clean-room.md).
-- **Protocol changes** that touch the wire format, an existing command, error codes or events need a row in the changelog of [docs/control-protocol.md](docs/control-protocol.md). Regenerate the command reference with `JIDR_UPDATE_DOCS=1 cargo nextest run -p jidr-daemon protocol_doc`.
+- **Protocol changes** that touch the wire format, an existing command, error codes or events need a row in the changelog of [docs/control-protocol.md](docs/control-protocol.md). Regenerate the command reference with `JIDR_UPDATE_DOCS=1 cargo nextest run -p jidr protocol_doc`.
 - **Android Studio's SDK and AVDs stay read-only.** Tests create AVDs in temporary directories.
 - **Every app string is translatable.** `.slint` text goes through `@tr("…")`, and strings the GUI's Rust code shows go through `tr!` / `trn!` (`crates/jidr-ui/src/i18n.rs`). After adding or changing one, run `cargo xtask i18n` to update the catalogs. A new string shows in English until it's translated. `cargo xtask ci` lists what's missing and fails until every language has it. Rules and glossary: [crates/jidr-ui/i18n/README.md](crates/jidr-ui/i18n/README.md).
 

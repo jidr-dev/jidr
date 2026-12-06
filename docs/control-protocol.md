@@ -10,7 +10,8 @@ Frozen as **v0.1** at the git tag `protocol-v0.1`. A change after the tag needs 
 - **Windows (D54):** a named pipe `\\.\pipe\jidr-<h>`, where `<h>` is the first 16 hex digits of the SHA-256 of the lowercased data directory (`%LOCALAPPDATA%\Jidr\data`, or `$JIDR_HOME\data`). Only the user running the daemon can open it, and remote clients are refused. The framing below is the same.
 - **Framing:** [JSON-RPC 2.0](https://www.jsonrpc.org/specification), one JSON object per line (newline-delimited JSON, as in MCP's stdio transport). Lines are at most 4 MB.
 - **Concurrency:** requests on one connection run concurrently; match answers by `id`. Notifications from the daemon have no `id`.
-- **Lifetime (D4):** clients start the daemon on demand (`jidr daemon`, detached). It exits after 10 minutes with no running device, no connected client, no active job and no pool lease. Emulators that outlive a daemon are re-adopted by the next one.
+- **Remote (D53):** `jidr daemon dial` bridges a connection from another machine (over `ssh`) to this endpoint. Its first line is the connection-scoped [`dial`](#connection-scoped-methods) notification, which marks the connection remote; after that the bytes are the same framing. Remote connections are matched on `protocol`, not on the release (see [Handshake](#handshake)), and are recorded in the audit log (`<logs>/audit.log`, one JSON object per line: each remote `hello` and each destructive command a remote connection runs).
+- **Lifetime (D4):** clients start the daemon on demand (`jidr daemon`, detached). It exits after 10 minutes with no running device, no connected client, no active job and no pool lease. Emulators that outlive a daemon are re-adopted by the next one. `jidr daemon --server` (a server host, D53) never exits when idle.
 
 ## Handshake
 
@@ -24,10 +25,21 @@ The first request on a connection must be `hello`. Anything else before it gets 
 Clients ship with the daemon, so versions must be equal; there's no negotiation. A mismatch means a stale daemon from an older install:
 
 ```json
-← {"jsonrpc":"2.0","id":1,"error":{"code":-32008,"message":"the running daemon is 0.1.0 but this client is 0.2.0; restart the daemon","data":{"code":"daemon_stale","exit_code":8,"details":{"daemon_version":"0.1.0","client_version":"0.2.0"}}}}
+← {"jsonrpc":"2.0","id":1,"error":{"code":-32008,"message":"the running daemon is 0.1.0 but this client is 0.2.0; restart the daemon","data":{"code":"daemon_stale","exit_code":8,"details":{"daemon_version":"0.1.0","client_version":"0.2.0","remote":false}}}}
 ```
 
-`daemon.shutdown` is the one method allowed before `hello`: it lets a newer client replace a stale daemon. Running emulators keep running and are re-adopted.
+`daemon.shutdown` is the one method allowed before `hello`: it lets a newer client replace a stale daemon. Running emulators keep running and are re-adopted. It is refused on a remote connection with `usage`.
+
+On a **remote** connection (one that began with `dial`) the release does not have to match. The client sends `protocol` in `hello`, and the daemon compares it with its own; a mismatch is `daemon_stale` with `details.remote: true` (and `daemon_protocol`, `client_protocol`). A remote `hello` without `protocol` is held to the release rule above. Local connections are unchanged.
+
+A daemon older than D53 answers a `hello` that carries `protocol` with `usage` (it rejects the unknown field and names `protocol`), not `daemon_stale`; a client treats that as "server too old".
+
+`hello`'s result also has an optional `host: {id, name, os, arch, version}`: `id` is a UUID the daemon generates on its first start and keeps in its data directory (`host.json`), `name` is the machine's host name, `os` and `arch` are `macos`/`linux`/`windows` and `aarch64`/`x86_64`.
+
+```json
+→ {"jsonrpc":"2.0","id":1,"method":"hello","params":{"version":"0.2.0","protocol":"0.1","client":"cli"}}
+← {"jsonrpc":"2.0","id":1,"result":{"version":"0.1.0","protocol":"0.1","pid":4242,"host":{"id":"7c1f0f0e-5d63-4e0c-9f0a-2b0f6c1d9a11","name":"build-mac","os":"macos","arch":"aarch64","version":"0.1.0"}}}
+```
 
 ## Errors
 
@@ -41,11 +53,11 @@ Protocol errors use the standard JSON-RPC codes. Jidr errors carry one of nine c
 | `usage` | -32602 | 2 | Invalid params; the message names the offending key |
 | `unexpected` | -32001 | 1 | A bug, or an error we didn't classify |
 | `not_found` | -32003 | 3 | No such device, image, profile, job or snapshot (or the device isn't running) |
-| `busy` | -32004 | 4 | Another operation holds the device: `details: {holder, op, device}` |
+| `busy` | -32004 | 4 | Another operation holds the device: `details: {holder, op, device}`; also a lease (`pool.renew`, `simulator.renew`) held by another open connection, with no `details` |
 | `boot_timeout` | -32005 | 5 | The device didn't boot in time |
 | `sdk` | -32006 | 6 | SDK, emulator, adb, download or license problem (`details.pending_licenses` lists what to accept) |
 | `root_failed` | -32007 | 7 | Rooting, verifying or reverting root failed |
-| `daemon_stale` | -32008 | 8 | Client and daemon versions differ |
+| `daemon_stale` | -32008 | 8 | Client and daemon versions differ; on a remote connection, the protocol versions differ (`details.remote: true`) |
 | `resource_exhausted` | -32009 | 9 | Starting would go past the host RAM budget (D42): `details: {needed_mb, used_mb, budget_mb, total_mb, devices: [{id, name, expected_mb, measured_mb?}], suggestions}`. `device.start {force: true}` overrides it |
 
 Params are checked against the command's JSON Schema before anything runs: unknown keys, missing required keys and wrong primitive types are all `-32602`.
@@ -65,6 +77,29 @@ Commands take a device as `"device": "<name or id>"`; names are unique, case-ins
 ## Synced folders
 
 `file.sync.start` keeps a host folder copied to a running device, one way (#27). It refuses a folder with more than `max_files` files (10000) after skips, with `usage` and `details.max_files`, and answers at once with the sync (`{id, device, name, local, remote, state: mirroring|syncing|watching, files, bytes, ignore, pushed, removed, started_at, last_synced_at?, last_error?}`) while the first copy runs. Then it watches the folder and sends each batch of changes once the folder has been quiet for 300 ms (at most every 2 s while it keeps changing): files written are pushed, paths deleted or renamed away are deleted on the device. Files that are only on the device are left alone. `.git`, `node_modules` and `.DS_Store` are skipped at any depth unless `no_default_ignore`; symlinks aren't followed. One sync per device folder: a second one into the same folder, or a folder inside it, is `usage`. A sync ends with its device: when the device stops, hibernates, crashes or is deleted, `file.sync.stopped` says why, and it doesn't come back at the next start or after a daemon restart; start it again.
+
+## Transfers
+
+`transfer.*` moves files between a client and the daemon's machine without sharing a disk (#136, D53). A file goes into the transfers folder, `<data>/transfers/`, and the commands that take a path are then given the path the upload returned. Every connection can use it, local ones included, and nothing in it touches a path outside the folder.
+
+- `transfer.upload {name, size, sha256}` starts an upload and answers `{id, path, chunk_size, offset}`. `name` is one file name (no separators, `:`, `"<>|?*`, control characters, `.` or `..`), `sha256` is 64 hex characters. `path` is where the file will be (`<transfers>/<sha256>/<name>`), `chunk_size` is 1048576. `offset` is how many bytes the daemon already holds: 0 for a new upload, the bytes stored so far for one that was cut (a dropped connection or a daemon restart), and `size` when the content with this hash is already in the folder (then no byte is sent, and `finish` answers at once; a copy under another name is linked to `name`). The daemon hashes the stored file before it says so. Two uploads of the same content under different names get separate ids.
+- `transfer.write {id, offset, data}` appends one chunk (base64, at most 1 MiB decoded) and answers `{offset}`, the bytes now stored. `offset` must equal the bytes stored; otherwise it is `usage` with `details: {reason: "offset_mismatch", offset}`, so a client that lost an answer resumes from the right place. A chunk past `size` is `usage` with `details.reason: "past_size"`. An unknown or expired `id` is `not_found`: call `transfer.upload` again.
+- `transfer.finish {id}` checks the size and the SHA-256 and moves the file into place: `{path, size}`. A short upload is `usage` with `details: {reason: "incomplete", offset}`; a wrong hash deletes the upload and is `usage` with `details.reason: "hash_mismatch"`.
+- `transfer.read {path, offset?, len?}` answers `{data, eof}`: base64 of `len` bytes from `offset` (default 0), `len` clamped to `chunk_size`. `eof` is true when the chunk reaches the end of the file.
+- `transfer.list` answers `{files: [{path, name, size, sha256, modified}], uploads: [{id, path, size, offset}]}`: the finished files and the open uploads. A file at the folder's root (a default output of a confined connection) is listed with `sha256: null`.
+- `transfer.delete {path}` deletes a file or a folder of the transfers folder (not the folder itself) and the folder that is left empty. It is marked destructive.
+
+`transfer.read` and `transfer.delete` take an absolute `path` inside the folder. A relative path, one with `..`, one outside the folder and one that resolves outside it through a symlink are `usage`, and nothing outside the folder is looked at; a path inside that doesn't exist is `not_found`.
+
+Limits, all `usage` with `details.reason`: `transfers_full` when the folder (finished files and unfinished uploads) would go past the `transfers_max_mb` setting (`details: {max_mb, used_bytes}`), `too_many_uploads` when a connection already holds 4 open uploads (resuming one of them isn't a fifth), `hash_mismatch` as above. They aren't `resource_exhausted`, which is the RAM budget. The daemon removes every file in the folder (finished or not) that was last written more than 24 hours ago, once an hour and at start; a file that `transfer.upload` finds again as known is touched, so it lives another day.
+
+### Remote connections and paths
+
+On a remote connection (one that sent `dial`) with the setting `remote_paths: confined` (the default), every param a command declares as a path (`commands.list` `paths`; each entry of an array) must name a place inside the transfers folder: an absolute path with no `..`, whose real location (symlinks followed) is under `<data>/transfers/`. A path that doesn't exist yet, such as an output file, is checked through its nearest existing parent. Otherwise the call is `usage` with `details: {param, reason: "outside_transfers"}`, before the device lock is taken. An output param (`out`) can't name a `<sha256>` folder or a `*.part` file of the folder, which `transfer.upload` keeps for itself: that is `usage` with `details: {param, reason: "reserved"}`. With `remote_paths: trusted`, and on every local connection, any path is accepted. Two more rules apply to remote connections whatever the setting: `settings.set` carrying `remote_paths` or `transfers_max_mb` is `usage` (change them on the server), so a confined connection can't lift its own confinement, and `file.sync.start` is `usage` ("not available on remote hosts yet").
+
+An output with no `path` on such a connection (`media.screenshot`, `media.record`, `physical.screenshot`, `physical.record`, `simulator.screenshot`, `simulator.record`, and the `output` of `device.logs`) is written to the transfers folder instead of `~/Pictures/Jidr`, `~/Movies/Jidr` or the logs folder, which the first such call creates if no upload has; the result's `path` is that file, to fetch with `transfer.read`. `inline` outputs are unchanged. On a confined connection `simulator.push_file` and `simulator.pull_file` also resolve the app container's path (symlinks followed) and refuse, as `usage`, one that leaves the container.
+
+Confinement is not a security boundary on a Mac server that has Xcode: a simulator app runs as a host process under the service account, so someone who can install and launch an app on a simulator (`simulator.install`, `simulator.launch`) can make it read or write any file that account can. The transfers folder and the container check keep a well-behaved client, and an agent that follows the rules, away from the server's files; they don't stop a client that is allowed to run its own code on the host.
 
 ## Jobs
 
@@ -121,15 +156,16 @@ These act on the calling connection and aren't in `commands.list`:
 
 | Method | Params | Effect |
 |---|---|---|
-| `hello` | `{version, client?}` | Handshake (above) |
-| `commands.list` | — | Every command below, with its params schema |
+| `dial` | `{ssh_client?, ssh_connection?}` | A notification (no `id`, no answer), allowed only as the first line of a connection: marks it remote (D53) and records the SSH source for the audit log. A second `dial`, one after any other request, one with an `id`, or one with invalid params (an unknown key, a wrong type) closes the connection |
+| `hello` | `{version, protocol?, client?}` | Handshake (above) |
+| `commands.list` | — | Every command below, with its params schema and, for commands that take a file path on the daemon's machine, `paths` (D53) |
 | `events.subscribe` | `{topics?: string[]}` | Push matching events to this connection |
 | `logcat.follow` | `{device, filter?: string[]}` | Push `logcat` events for a running device, or a ready phone by serial, until the connection closes |
-| `daemon.shutdown` | — | Stop the daemon (allowed before `hello`) |
+| `daemon.shutdown` | — | Stop the daemon (allowed before `hello`; `usage` on a remote connection) |
 
 ## Commands
 
-Providers register commands with an id, a label, a params JSON Schema and three flags: `destructive` (MCP refuses it unless allowed, D5), `longRunning` and `locksDevice`. The daemon core provides the commands below; `jidr-widgets` (sensors, phone, network, media, microphone, snapshots) and `jidr-root` (root modes) add theirs when they land. `commands.list` is always the source of truth.
+Providers register commands with an id, a label, a params JSON Schema and three flags: `destructive` (MCP refuses it unless allowed, D5), `longRunning` and `locksDevice`. A command that takes a file path also declares it: `paths` maps each path param to `"in"` (the daemon reads it) or `"out"` (the daemon writes it); a param of array type declares every entry. Optional `pathNote` is `local_folder` (a folder on the daemon's machine, never transferred) or `may_be_folder` (an `in` path may be a folder). Both are omitted when empty. The daemon core provides the commands below; `jidr-widgets` (sensors, phone, network, media, microphone, snapshots) and `jidr-root` (root modes) add theirs when they land. `commands.list` is always the source of truth.
 
 <!-- commands:begin (generated from commands.list; JIDR_UPDATE_DOCS=1 cargo nextest run -p jidr protocol_doc) -->
 
@@ -143,6 +179,8 @@ Package name of an APK on this machine
 |---|---|---|---|
 | `apk` | string | yes | Path of the APK on this machine. |
 
+Paths: `apk` (in)
+
 #### `app.launch`
 
 Launch an installed app by package (or APK)
@@ -152,6 +190,8 @@ Launch an installed app by package (or APK)
 | `device` | string | yes |  |
 | `package` | string |  | Package to launch, e.g. `com.example.shop`. |
 | `apk` | string |  | Or an APK on this machine whose package to launch. |
+
+Paths: `apk` (in)
 
 #### `app.uninstall`
 
@@ -175,6 +215,8 @@ Play a WAV (or raw PCM) file as the device's microphone until it ends or audio.s
 | `loop` | boolean |  | Start again at the end, until `audio.stop`. |
 | `sample_rate` | integer |  | Headerless PCM only: its sample rate in Hz (8000–48000). |
 | `channels` | integer |  | Headerless PCM only: 1 (mono, the default) or 2 (stereo). |
+
+Paths: `path` (in)
 
 #### `audio.stop`
 
@@ -241,6 +283,8 @@ Add a local file to the download cache (offline Magisk, D30)
 |---|---|---|---|
 | `path` | string | yes | A local file to add to the download cache (e.g. a Magisk APK for offline use). |
 | `sha256` | string |  | Its expected SHA-256; the import fails if the file doesn't match. |
+
+Paths: `path` (in)
 
 #### `cache.list`
 
@@ -418,6 +462,8 @@ Zip a device's settings, emulator and crash logs and logcat for a bug report
 | `device` | string | yes |  |
 | `output` | string |  | Where to write the zip (default: Jidr's logs folder). |
 
+Paths: `output` (out)
+
 #### `device.props.get`
 
 A device's build props (model, brand, fingerprint…) and whether a restart is pending
@@ -472,6 +518,8 @@ Flash a zip: a Magisk or Zygisk module installs and reboots a Full-root device; 
 | `device` | string | yes | Device name or id (must be running). |
 | `path` | string | yes | A local zip: a Magisk or Zygisk module installs on a Full-root device; recovery, Riru and image zips are refused; anything else is copied to /sdcard/Download. |
 
+Paths: `path` (in)
+
 #### `file.install`
 
 Install an APK on a running device · locks the device
@@ -484,6 +532,8 @@ Install an APK on a running device · locks the device
 | `grant_permissions` | boolean |  | Grant runtime permissions (`-g`). |
 | `downgrade` | boolean |  | Allow a version downgrade (`-d`). |
 
+Paths: `apk` (in)
+
 #### `file.pull`
 
 Copy a file from a running device
@@ -494,6 +544,8 @@ Copy a file from a running device
 | `remote` | string | yes |  |
 | `local` | string | yes |  |
 
+Paths: `local` (out)
+
 #### `file.push`
 
 Copy a file to a running device (default /sdcard/Download/)
@@ -503,6 +555,8 @@ Copy a file to a running device (default /sdcard/Download/)
 | `device` | string | yes |  |
 | `local` | string | yes | Local file. |
 | `remote` | string |  | Device path; default `/sdcard/Download/`. |
+
+Paths: `local` (in)
 
 #### `file.sync.list`
 
@@ -524,6 +578,8 @@ Keep a folder on this machine copied to a running device: a first full copy, the
 | `ignore` | string[] |  | More file or folder names to skip at any depth (exact names, not patterns), besides `.git`, `node_modules` and `.DS_Store`. |
 | `no_default_ignore` | boolean |  | Sync `.git`, `node_modules` and `.DS_Store` too. |
 | `max_files` | integer |  | Refuse a folder with more files than this, after skips (default 10000). |
+
+Paths: `local` (in) · a folder on the daemon's machine, never transferred
 
 #### `file.sync.stop`
 
@@ -583,6 +639,8 @@ Replay a GPX or KML route at a chosen speed · long-running (job)
 | `speed` | number |  | Playback speed multiplier (1, 2, 4…). |
 | `loop` | boolean |  | Start again from the first point at the end. |
 | `mps` | number |  | Metres per second at 1× (default 10, a city drive). |
+
+Paths: `path` (in)
 
 #### `gps.route_control`
 
@@ -814,6 +872,8 @@ Record the screen and the device's audio until media.record_stop or max_seconds:
 | `fps` | integer |  | Frames per second (default 30). |
 | `audio` | boolean |  | Also record the device's audio (AAC; default true). If the emulator's audio stream fails, the recording goes on without it. Off macOS the WebM always has the emulator's audio track. |
 
+Paths: `path` (out)
+
 #### `media.record_stop`
 
 Stop the screen recording and save it
@@ -832,6 +892,8 @@ Save a PNG of the screen, or return it inline
 | `path` | string |  | Where to save the PNG (default `~/Pictures/Jidr/<device> <time>.png`). |
 | `inline` | boolean |  | Return the PNG in the answer (`png`, base64) instead of saving a file. |
 | `max_size` | integer |  | Fit the image in a square of this many pixels, keeping its aspect ratio. |
+
+Paths: `path` (out)
 
 ### `network.*`
 
@@ -962,6 +1024,8 @@ Install an APK on a phone
 | `grant_permissions` | boolean |  | Grant runtime permissions (`-g`). |
 | `downgrade` | boolean |  | Allow a version downgrade (`-d`). |
 
+Paths: `apk` (in)
+
 #### `physical.key`
 
 Press a key on a phone (back, home, power…)
@@ -997,6 +1061,8 @@ Copy a file from a phone
 | `remote` | string | yes | Path on the phone. |
 | `local` | string | yes | Where to save it on this machine. |
 
+Paths: `local` (out)
+
 #### `physical.push`
 
 Copy a file to a phone (default /sdcard/Download/)
@@ -1006,6 +1072,8 @@ Copy a file to a phone (default /sdcard/Download/)
 | `device` | string | yes |  |
 | `local` | string | yes | Local file. |
 | `remote` | string |  | Where on the phone (default `/sdcard/Download/`). |
+
+Paths: `local` (in)
 
 #### `physical.reboot`
 
@@ -1024,6 +1092,8 @@ Record a phone's screen to MP4 (adb screenrecord) until physical.record_stop or 
 | `device` | string | yes |  |
 | `path` | string |  | Where to save the MP4 (default `~/Movies/Jidr/<model> <time>.mp4`). |
 | `max_seconds` | integer |  | Stop on its own after this many seconds (1–180, Android's limit; default 180). |
+
+Paths: `path` (out)
 
 #### `physical.record_stop`
 
@@ -1051,6 +1121,8 @@ Save a PNG of a phone's screen (adb screencap), or return it inline
 | `path` | string |  | Where to save the PNG (default `~/Pictures/Jidr/<model> <time>.png`). |
 | `inline` | boolean |  | Return the PNG in the answer (`png`, base64) instead of saving a file. |
 | `max_size` | integer |  | Fit the image in a square of this many pixels, keeping its aspect ratio. |
+
+Paths: `path` (out)
 
 #### `physical.shell`
 
@@ -1130,12 +1202,12 @@ Give a leased clone back: it is stopped and deleted
 
 #### `pool.renew`
 
-Extend a lease (TTL leases, or one in its grace period)
+Extend a lease. Without ttl_s, a connection lease in its grace period moves to this connection (busy while its connection is open)
 
 | Param | Type | Required | Description |
 |---|---|---|---|
 | `lease` | uuid | yes |  |
-| `ttl_s` | integer |  | New lifetime from now, in seconds (default 2 h). |
+| `ttl_s` | integer |  | New lifetime from now, in seconds (default 2 h for a TTL lease). Without it, a connection lease in its grace period moves to this connection. |
 
 ### `profile.*`
 
@@ -1164,6 +1236,8 @@ Trust a CA certificate (PEM or DER, e.g. Burp's) as a system cert on a running F
 |---|---|---|---|
 | `device` | string | yes | Device name or id (must be in `magisk` mode and running). |
 | `path` | string | yes | A CA certificate, PEM or DER (`.pem`, `.crt`, `.cer`, `.der`), e.g. Burp's or mitmproxy's. |
+
+Paths: `path` (in)
 
 #### `root.cacert.list`
 
@@ -1207,6 +1281,8 @@ Install a Magisk module zip and reboot (Full-root devices only) · long-running 
 |---|---|---|---|
 | `device` | string | yes | Device name or id (must be in `magisk` mode). |
 | `path` | string | yes | A local Magisk module zip. |
+
+Paths: `path` (in)
 
 #### `root.set`
 
@@ -1324,6 +1400,8 @@ Change daemon-wide settings (only the fields given)
 | `quick_boot` | boolean |  | Save a quick-boot snapshot on stop (D29); from each device's next start. |
 | `budget_percent` | integer |  | Share of host RAM running devices may use, 10–100 percent (D42). |
 | `auto_hibernate_minutes` | integer |  | Hibernate running devices idle this many minutes; 0 = off. |
+| `remote_paths` | `confined` \| `trusted` |  | Which paths remote connections may name: `confined` (the transfers folder only, the default) or `trusted` (D53). |
+| `transfers_max_mb` | integer |  | Largest size of the transfers folder in MB (finished files and open uploads), at least 1 (default 8192) (D53). |
 
 ### `simulator.*`
 
@@ -1335,6 +1413,8 @@ Add photos, videos or contacts
 |---|---|---|---|
 | `device` | string | yes |  |
 | `files` | string[] | yes | Photos, videos or vCard contacts. |
+
+Paths: `files` (in)
 
 #### `simulator.appearance`
 
@@ -1453,6 +1533,8 @@ Install a simulator build (.app, or a .zip holding one)
 | `device` | string | yes |  |
 | `app` | string | yes | A simulator build: an `.app` folder, or a `.zip` holding one. |
 
+Paths: `app` (in) · may be a folder
+
 #### `simulator.key`
 
 Press home, volume or a text key (enter, backspace, tab)
@@ -1517,6 +1599,8 @@ Move along a route (GPX/KML file or points) at a speed
 | `points` | number[][] |  | Or the points as `[lat, lon]` pairs. |
 | `speed_mps` | number |  | Speed in metres per second (default 20). |
 
+Paths: `file` (in)
+
 #### `simulator.location_set`
 
 Set the simulated location
@@ -1578,6 +1662,8 @@ Copy a file out of an app's data container
 | `remote` | string | yes | Path inside the app's data container, e.g. `Documents/log.txt`. |
 | `local` | string | yes | Where to save it on this Mac. |
 
+Paths: `local` (out)
+
 #### `simulator.push_file`
 
 Copy a file into an app's data container (default Documents/)
@@ -1588,6 +1674,8 @@ Copy a file into an app's data container (default Documents/)
 | `bundle` | string | yes | The app whose data container receives the file. |
 | `local` | string | yes | A file on this Mac. |
 | `remote` | string |  | Path inside the app's data container (default `Documents/`). |
+
+Paths: `local` (in)
 
 #### `simulator.push_notification`
 
@@ -1608,6 +1696,8 @@ Record a simulator's screen (QuickTime, H.264) until simulator.record_stop or ma
 | `device` | string | yes |  |
 | `path` | string |  | Where to save the QuickTime movie (default `~/Movies/Jidr/<name> <time>.mov`). |
 | `max_seconds` | integer |  | Stop on its own after this many seconds (default 600). |
+
+Paths: `path` (out)
 
 #### `simulator.record_stop`
 
@@ -1634,6 +1724,15 @@ Rename a simulator
 |---|---|---|---|
 | `device` | string | yes |  |
 | `name` | string | yes |  |
+
+#### `simulator.renew`
+
+Extend a simulator lease. Without ttl_s, a connection lease in its grace period moves to this connection (busy while its connection is open)
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `lease` | uuid | yes | The lease id from `simulator.lease`. |
+| `ttl_s` | integer |  | New lifetime from now, in seconds (default 2 h for a TTL lease). Without it, a connection lease in its grace period moves to this connection. |
 
 #### `simulator.rotate`
 
@@ -1669,6 +1768,8 @@ Save a PNG of a simulator's screen, or return it inline
 | `path` | string |  | Where to save the PNG (default `~/Pictures/Jidr/<name> <time>.png`). |
 | `inline` | boolean |  | Return the PNG in the answer (`png`, base64) instead of saving a file. |
 | `max_size` | integer |  | Fit the image in a square of this many pixels, keeping its aspect ratio. |
+
+Paths: `path` (out)
 
 #### `simulator.shutdown`
 
@@ -1754,6 +1855,8 @@ Trust a CA certificate (for a debugging proxy)
 | `device` | string | yes |  |
 | `cert` | string | yes | A CA certificate (PEM or DER), e.g. a debugging proxy's. |
 
+Paths: `cert` (in)
+
 #### `simulator.ui_tree`
 
 The UI element tree of the app in front (type, identifier, label, value, frame in screenshot pixels)
@@ -1817,6 +1920,60 @@ Save a snapshot of a running device · long-running (job) · locks the device
 | `device` | string | yes |  |
 | `name` | string | yes | Snapshot name. |
 
+### `transfer.*`
+
+#### `transfer.delete`
+
+Delete a file or folder in the transfers folder · **destructive**
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `path` | string | yes | A file or folder in the transfers folder (an absolute path). |
+
+#### `transfer.finish`
+
+Check an upload's sha256 and move it into place; returns its path
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `id` | uuid | yes | The upload id from `transfer.upload`. |
+
+#### `transfer.list`
+
+Files in the transfers folder and the open uploads
+
+No params.
+
+#### `transfer.read`
+
+Read a chunk (at most 1 MiB, base64) of a file in the transfers folder
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `path` | string | yes | A file in the transfers folder (an absolute path). |
+| `offset` | integer |  | Where to start; default 0. |
+| `len` | integer |  | How many bytes; default and most 1 MiB. |
+
+#### `transfer.upload`
+
+Start (or resume) uploading a file into the transfers folder; a known sha256 answers offset == size
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | yes | The file's name: one path component, no separators. |
+| `size` | integer | yes | The file's size in bytes. |
+| `sha256` | string | yes | The file's SHA-256, 64 hex characters. |
+
+#### `transfer.write`
+
+Append one base64 chunk (at most 1 MiB) to an upload, at the offset it holds
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `id` | uuid | yes | The upload id from `transfer.upload`. |
+| `offset` | integer | yes | Where this chunk starts; it must equal the bytes stored so far. |
+| `data` | string | yes | The chunk, base64, at most 1 MiB decoded. |
+
 ### `ui.*`
 
 #### `ui.dump`
@@ -1866,3 +2023,13 @@ The UI hierarchy as uiautomator XML
 | 0.1 (additive) | #50 (D55): `input.gamepad.list` and `input.gamepad.connect` read the host's controllers on Linux too (evdev through `gilrs`), not only on macOS. Other hosts still answer `usage`. No params or results changed. |
 | 0.1 (additive) | #50 (D55): `media.record` works off macOS. There the emulator records WebM itself (console `screenrecord`: VP9 video, Vorbis audio, the device's resolution): the default path is `~/Videos/Jidr/<device> <time>.webm`, a given `path` must end in `.webm` (`usage` otherwise), recordings stop at 180 s, the emulator's limit, whatever `max_seconds` asks, and `audio` has no effect. The off-macOS result is `{path, format: "webm", fps, duration_s, width, height, audio: true, max_seconds}` (no `frames`). The macOS result gains `format: "mp4"`. Off macOS `media.record` used to fail with `sdk`. |
 | 0.1 (additive) | #50 (D54): `sdk.status` gains `hypervisor_problem` (string or null): why the emulator can't use hardware virtualization and how to fix it, for `/dev/kvm` on Linux and the Windows Hypervisor Platform on Windows; null when it works, and always on macOS. On Windows, `hypervisor` and `hypervisor_problem` come from `emulator -accel-check`, run once per daemon. No existing field changed meaning. |
+| 0.1 (additive) | #136 (D53): new connection-scoped notification `dial {ssh_client?, ssh_connection?}`, accepted once, as the first line of a connection, before `hello`: it marks the connection remote. A second `dial`, one after any request, or one with an `id` closes the connection. `hello` params gain optional `protocol`; on a remote connection `hello` compares `protocol` instead of `version`, and a mismatch is `daemon_stale` with `details: {remote: true, daemon_protocol, client_protocol, ...}`. `daemon_stale` details gain `remote` (false locally). `hello`'s result gains optional `host: {id, name, os, arch, version}`. `daemon.shutdown` on a remote connection is `usage`. The daemon writes `<logs>/audit.log`: one JSON line per remote `hello` and per destructive command a remote connection runs. No existing field changed meaning. |
+| 0.1 (additive) | #136 (D53): `jidr daemon dial` (CLI only, no new command or method): writes the `dial` line, then copies bytes between stdin/stdout and the local endpoint, starting the daemon when none answers. `jidr daemon --server` (and `daemon run --server`) never exits when idle; it is a process flag, not a protocol change. |
+| 0.1 (additive) | #136 (D53): `commands.list` rows gain optional `paths` (`{<param>: "in" \| "out"}`, omitted when empty) and `pathNote` (`local_folder` or `may_be_folder`, omitted when absent) on the 28 commands that take a file path. No behaviour changes; old clients ignore the fields, and a row without them reads as before. |
+| 0.1 (additive) | #136 (D53): `settings.get` / `settings.set` gain `remote_paths` (`"confined"` default, or `"trusted"`) and `transfers_max_mb` (integer, default 8192, at least 1). An unknown `remote_paths` value or `transfers_max_mb: 0` is `usage`. Both are stored in `settings.json`. Existing fields and local connections are unchanged. |
+| 0.1 (additive) | #136 (D53): new commands `transfer.upload`, `transfer.write`, `transfer.finish`, `transfer.read`, `transfer.list` and `transfer.delete` (provider `transfers`; see Transfers), working on every connection, and the folder `<data>/transfers/`. New `usage` reasons in `error.data.details.reason`: `transfers_full`, `too_many_uploads`, `hash_mismatch`, `offset_mismatch`, `past_size`, `incomplete`; `resource_exhausted` is unchanged. The daemon removes files in the folder older than 24 hours, hourly. Existing commands and errors are unchanged. |
+| 0.1 (additive) | #136 (D53): on a remote connection with `remote_paths: confined`, a path param outside the transfers folder is `usage` with `details: {param, reason: "outside_transfers"}` (new `reason`); `settings.set` with `remote_paths` or `transfers_max_mb` is `usage` on a remote connection; `file.sync.start` is `usage` on a remote connection. Local connections are unchanged, and so is a remote one with `remote_paths: trusted` apart from the `settings.set` and `file.sync.start` rules, which still apply to it. |
+| 0.1 (additive) | #136 (D53): on a remote connection with `remote_paths: confined`, an output with no `path` (`media.screenshot`, `media.record`, `physical.screenshot`, `physical.record`, `simulator.screenshot`, `simulator.record`, the `output` of `device.logs`) is written to the transfers folder (created if needed) instead of the host's capture or logs folder, and the result's `path` names it; `inline` is unchanged. `simulator.push_file` and `simulator.pull_file` on such a connection are `usage` when the resolved path (symlinks followed) leaves the app's container. Local connections and `remote_paths: trusted` are unchanged. No params or results changed. |
+| 0.1 (additive) | #136 (D53): `pool.renew {lease, ttl_s?}` from a connection other than the holder's is now `busy` while the lease's connection is open (before, it was a silent no-op; the holder's own renew is still a no-op). A connection lease in its grace period (its connection closed) is re-bound by `pool.renew` **without `ttl_s`**: the caller's connection becomes the holder, `expires_at` is cleared, and the lease ends again 2 minutes after that connection closes. With `ttl_s`, an in-grace lease behaves as before (`expires_at` = now + `ttl_s`, same holder), so a one-shot `jidr pool renew --ttl` doesn't bind it to a process that exits. TTL leases are unchanged. |
+| 0.1 (additive) | #136 (D53): new command `simulator.renew {lease, ttl_s?}` → the `SimLease`, with the same rules as `pool.renew`: `busy` from another connection while the holder's connection is open; without `ttl_s`, a connection lease in its grace period is re-bound to the caller's connection (`expires_at` cleared); with `ttl_s`, it is extended to now + `ttl_s` and keeps its holder; a TTL lease (every simulator lease after a daemon restart) is extended by `ttl_s` or 2 hours. |
+| 0.1 (additive) | #136 (D53): review fixes to the transfers commands. `transfer.upload` also refuses a `name` with `:`, `"`, `<`, `>`, `|`, `?` or `*`, or that is not one path component on the host (`usage`), and answers `offset == size` only after hashing the stored file; two uploads of the same content under different names get separate ids. `transfer.list` also lists a regular file at the folder's root (not `*.part`), with `sha256: null`. On a confined remote connection an `out` path param naming a `<sha256>` folder or a `*.part` file of the transfers folder is `usage` with `details: {param, reason: "reserved"}` (new `reason`), and a path inside a folder that doesn't exist yet is accepted. `settings.transfers_max_mb` is documented as the cap of the whole folder (no behaviour change). |

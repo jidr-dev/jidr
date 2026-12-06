@@ -32,6 +32,9 @@ pub enum Cmd {
     Daemon {
         #[command(subcommand)]
         action: Option<DaemonCmd>,
+        /// Run as a server (D53): never exit when idle. For `daemon` and `daemon run`.
+        #[arg(long, global = true)]
+        server: bool,
     },
     /// Create, start, stop and manage devices.
     Device {
@@ -268,6 +271,8 @@ pub enum Cmd {
 pub enum DaemonCmd {
     /// Run the daemon in the foreground (what auto-start runs).
     Run,
+    /// Bridge stdin and stdout to the daemon, starting it if needed (what `ssh host jidr daemon dial` runs, D53).
+    Dial,
     /// Stop the running daemon. Running devices keep running.
     Stop,
     /// Daemon version, uptime and device counts.
@@ -287,6 +292,21 @@ impl RootModeArg {
             Self::None => "none",
             Self::Adb => "adb",
             Self::Magisk => "magisk",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum RemotePathsArg {
+    Confined,
+    Trusted,
+}
+
+impl RemotePathsArg {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Confined => "confined",
+            Self::Trusted => "trusted",
         }
     }
 }
@@ -892,6 +912,14 @@ pub enum SettingsCmd {
         /// Hibernate running devices idle this many minutes (0 = off).
         #[arg(long)]
         auto_hibernate_minutes: Option<u32>,
+        /// Which paths remote connections may name: the transfers folder only
+        /// (confined, the default) or any path the daemon's user can access.
+        #[arg(long, value_enum)]
+        remote_paths: Option<RemotePathsArg>,
+        /// Largest size of the transfers folder in MB, finished files and open
+        /// uploads (default 8192).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        transfers_max_mb: Option<u32>,
     },
 }
 
