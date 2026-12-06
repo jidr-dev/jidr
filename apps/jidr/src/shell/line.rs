@@ -254,6 +254,8 @@ mod tests {
 
     #[test]
     fn splits_like_a_shell() {
+        // POSIX mode on every OS; `split` itself picks the OS's mode.
+        let split = |l: &str| split_with(l, true);
         assert_eq!(split("device list").unwrap(), w(&["device", "list"]));
         assert_eq!(
             split("  proxy  set Lab   8080 ").unwrap(),
@@ -282,6 +284,16 @@ mod tests {
         for bad in ["call x '{", r#"call x "{"#, "x \\"] {
             assert!(split(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn split_picks_the_mode_of_the_os() {
+        let expected = if cfg!(windows) {
+            w(&[r"a\b"])
+        } else {
+            w(&["ab"])
+        };
+        assert_eq!(super::split(r"a\b").unwrap(), expected);
     }
 
     #[test]
