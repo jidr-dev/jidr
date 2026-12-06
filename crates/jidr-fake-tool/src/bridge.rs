@@ -5,10 +5,6 @@ use std::path::Path;
 
 use crate::rules::Rule;
 
-/// The exit of a fake killed through its `stop_file` when the rule has no
-/// `exit` (OpenSSH's own "connection failed" status).
-const STOPPED: i32 = 255;
-
 /// `bridge`: connects to the Unix socket, writes the first line, then pumps
 /// stdin to the socket and the socket to stdout. Exits 0 when the socket
 /// closes (after stdin closes it half-closes the socket and waits for that),
@@ -19,6 +15,10 @@ pub fn bridge(rule: &Rule, socket: &Path) -> Result<i32, String> {
     use std::os::unix::net::UnixStream;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    /// The exit of a fake killed through its `stop_file` when the rule has no
+    /// `exit` (OpenSSH's own "connection failed" status).
+    const STOPPED: i32 = 255;
 
     let sock_err = |e: std::io::Error| format!("{}: {e}", socket.display());
     let mut stream = UnixStream::connect(socket).map_err(sock_err)?;
@@ -77,12 +77,17 @@ pub fn bridge(_rule: &Rule, _socket: &Path) -> Result<i32, String> {
 }
 
 /// `exec`: runs `program` with inherited stdio, the caller's environment
-/// plus `env`, and no arguments; returns its exit status.
-pub fn exec(program: &Path, env: &BTreeMap<String, String>) -> Result<i32, String> {
-    let vars = env
-        .iter()
-        .map(|(k, v)| (k, crate::rules::expand(v, |name| std::env::var(name).ok())));
+/// plus `env`, and `args` (the caller's own arguments are dropped); returns
+/// its exit status.
+pub fn exec(
+    program: &Path,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+) -> Result<i32, String> {
+    let expand = |v: &String| crate::rules::expand(v, |name| std::env::var(name).ok());
+    let vars = env.iter().map(|(k, v)| (k, expand(v)));
     let status = std::process::Command::new(program)
+        .args(args.iter().map(expand))
         .envs(vars)
         .status()
         .map_err(|e| format!("{}: {e}", program.display()))?;

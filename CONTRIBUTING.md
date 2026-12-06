@@ -69,7 +69,7 @@ let adb = jidr_testkit::install_fake(dir.path(), "adb", &json!([
 | `sleep_ms` | Keeps running this long after printing (a boot, a stream). |
 | `exit` | The exit code, 0 by default. |
 | `bridge`, `bridge_first_line`, `stop_file` | A fake `ssh` (Unix): connects to the socket, writes the first line, pumps stdin and stdout through it until a side closes (exit 0). When `stop_file` appears it is removed and the fake exits with `exit`, else 255. |
-| `exec`, `exec_env` | A fake `ssh` that runs a program with the extra env, without the caller's arguments, and exits with its status. |
+| `exec`, `exec_args`, `exec_env` | A fake `ssh` that runs a program with `exec_args` as its arguments (each `{env:X}` expanded) and the extra env, without the caller's own arguments, and exits with its status. |
 
 Relative paths are relative to the fake's folder. `jidr_testkit::set_rules` swaps the rules of an installed fake.
 

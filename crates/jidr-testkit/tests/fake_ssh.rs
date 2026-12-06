@@ -128,13 +128,17 @@ fn fake_ssh_exec_passes_stdio_and_the_exit_code() {
     let prog = install_fake(
         dir.path(),
         "prog",
-        &json!([{ "stdout": "env={env:FAKE_SSH_X}\n", "stderr": "err\n", "exit": 4 }]),
+        &json!([
+            { "args": ["daemon", "dial"], "stdout": "env={env:FAKE_SSH_X}\n", "stderr": "err\n", "exit": 4 },
+            { "stderr": "unexpected arguments\n", "exit": 9 }
+        ]),
     )
     .unwrap();
     let ssh = install_fake_ssh(
         dir.path(),
         FakeSsh::Exec {
             program: &prog,
+            args: &["daemon", "dial"],
             env: &[("FAKE_SSH_X", "42")],
         },
     )

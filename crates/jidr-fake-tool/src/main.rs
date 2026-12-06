@@ -97,7 +97,7 @@ fn act(rule: &Rule, args: &[String]) -> Result<i32, String> {
         return bridge::bridge(rule, socket);
     }
     if let Some(program) = &rule.exec {
-        return bridge::exec(program, &rule.exec_env);
+        return bridge::exec(program, &rule.exec_args, &rule.exec_env);
     }
     if rule.sleep_ms > 0 {
         std::thread::sleep(Duration::from_millis(rule.sleep_ms));

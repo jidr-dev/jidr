@@ -86,10 +86,12 @@ pub enum FakeSsh<'a> {
         first_line: Option<&'a str>,
         stop_file: Option<&'a Path>,
     },
-    /// Runs `program` with inherited stdio and the extra `env`, dropping the
-    /// arguments `ssh` was called with, and exits with its status.
+    /// Runs `program` with `args` (each `{env:X}` expanded), inherited stdio
+    /// and the extra `env`, dropping the arguments `ssh` was called with, and
+    /// exits with its status.
     Exec {
         program: &'a Path,
+        args: &'a [&'a str],
         env: &'a [(&'a str, &'a str)],
     },
 }
@@ -115,8 +117,9 @@ pub fn install_fake_ssh(dir: &Path, shape: FakeSsh<'_>) -> io::Result<PathBuf> {
             }
             rule
         }
-        FakeSsh::Exec { program, env } => json!({
+        FakeSsh::Exec { program, args, env } => json!({
             "exec": text(program),
+            "exec_args": args,
             "exec_env": env.iter().copied().collect::<BTreeMap<_, _>>(),
         }),
     };

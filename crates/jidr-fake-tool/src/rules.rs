@@ -48,9 +48,11 @@ pub struct Rule {
     /// that is non-zero, else 255. A path that exists at the start counts.
     pub stop_file: Option<PathBuf>,
     /// A program to run with inherited stdio and the caller's environment
-    /// plus `exec_env`, without the caller's arguments. The fake exits with
-    /// its status.
+    /// plus `exec_env`, with `exec_args` as its arguments (each `{env:X}`
+    /// expanded) and without the caller's arguments. The fake exits with its
+    /// status.
     pub exec: Option<PathBuf>,
+    pub exec_args: Vec<String>,
     pub exec_env: BTreeMap<String, String>,
 }
 
@@ -96,6 +98,15 @@ impl Rule {
                 "bridge_first_line" => r.bridge_first_line = Some(text(val, k)?),
                 "stop_file" => r.stop_file = Some(path(val, k, dir)?),
                 "exec" => r.exec = Some(path(val, k, dir)?),
+                "exec_args" => {
+                    r.exec_args = val
+                        .as_array()
+                        .ok_or("`exec_args` must be a list")?
+                        .iter()
+                        .map(|a| a.as_str().map(str::to_string))
+                        .collect::<Option<_>>()
+                        .ok_or("`exec_args` must be a list of strings")?;
+                }
                 "exec_env" => {
                     r.exec_env = val
                         .as_object()
@@ -266,8 +277,9 @@ mod tests {
             "wait_ms": 5, "touch": "t", "stdout": "o", "stderr": "e",
             "sleep_ms": 7, "exit": 3, "serve": "127.0.0.1:1",
             "bridge": "sock", "bridge_first_line": "hi", "stop_file": "stop",
-            "exec": "/abs/prog", "exec_env": { "A": "1" }
+            "exec": "/abs/prog", "exec_args": ["daemon", "{env:X}"], "exec_env": { "A": "1" }
         }));
+        assert_eq!(r.exec_args, ["daemon", "{env:X}"]);
         assert_eq!(r.bridge, Some(PathBuf::from("/fake/sock")));
         assert_eq!(r.stop_file, Some(PathBuf::from("/fake/stop")));
         assert_eq!(r.exec, Some(PathBuf::from("/abs/prog")));
