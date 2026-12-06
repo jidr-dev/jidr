@@ -47,6 +47,8 @@ pub struct Daemon {
     pub(crate) state: Arc<State>,
     pub(crate) jobs: Arc<jobs::JobManager>,
     idle_timeout: Option<std::time::Duration>,
+    /// Runs as a server (`jidr daemon --server`, D53): never exits when idle.
+    server: bool,
     /// Fired by `daemon.shutdown`.
     pub(crate) stop: tokio::sync::Notify,
     /// Set when serving ends; open connections close.
@@ -76,9 +78,20 @@ pub struct DaemonBuilder {
     providers: Vec<Arc<dyn CommandProvider>>,
     version: Option<String>,
     host_memory: Option<jidr_sdk::host::HostMemory>,
+    server: bool,
 }
 
 impl DaemonBuilder {
+    /// Marks a server daemon (`jidr daemon --server`, D53): it never exits
+    /// when idle.
+    pub fn server(mut self, server: bool) -> Self {
+        self.server = server;
+        if server {
+            self.config.idle_timeout = None;
+        }
+        self
+    }
+
     /// Adds a provider (registered after the core one, in call order).
     pub fn provider(mut self, p: Arc<dyn CommandProvider>) -> Self {
         self.providers.push(p);
@@ -130,6 +143,7 @@ impl DaemonBuilder {
             state,
             jobs,
             idle_timeout,
+            server: self.server,
             stop: tokio::sync::Notify::new(),
             closing: tokio::sync::watch::channel(false).0,
             registry,
@@ -151,7 +165,13 @@ impl Daemon {
             providers: Vec::new(),
             version: None,
             host_memory: None,
+            server: false,
         }
+    }
+
+    /// Whether this daemon runs as a server (`jidr daemon --server`, D53).
+    pub fn is_server(&self) -> bool {
+        self.server
     }
 
     pub fn state(&self) -> &Arc<State> {

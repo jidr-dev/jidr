@@ -1,6 +1,7 @@
 //! `jidr`: the Jidr CLI, daemon and MCP server.
 
 mod cli;
+mod dial;
 mod doctor;
 mod output;
 mod phone;
@@ -38,7 +39,12 @@ fn main() -> ExitCode {
         }
         Cmd::Daemon {
             action: None | Some(DaemonCmd::Run),
-        } => run_daemon(out),
+            server,
+        } => run_daemon(out, *server),
+        Cmd::Daemon {
+            action: Some(DaemonCmd::Dial),
+            ..
+        } => dial::main(),
         Cmd::Shell { script } => shell::main(&cli, script.as_deref(), out),
         _ => match tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -437,6 +443,7 @@ async fn run(cli: Cli, out: Out) -> JidrResult<()> {
 async fn before_connect(paths: &JidrPaths, cmd: &Cmd, out: Out) -> JidrResult<bool> {
     if let Cmd::Daemon {
         action: Some(DaemonCmd::Stop),
+        ..
     } = cmd
     {
         let endpoint = paths.endpoint();
@@ -616,6 +623,7 @@ async fn dispatch(c: &Client, cmd: Cmd, out: Out) -> JidrResult<()> {
         | Cmd::Uninstall { .. }
         | Cmd::Daemon {
             action: None | Some(DaemonCmd::Run | DaemonCmd::Stop),
+            ..
         } => {}
         Cmd::Mcp { .. } | Cmd::Shell { .. } => {
             return Err(JidrError::usage(
@@ -623,7 +631,16 @@ async fn dispatch(c: &Client, cmd: Cmd, out: Out) -> JidrResult<()> {
             ));
         }
         Cmd::Daemon {
+            action: Some(DaemonCmd::Dial),
+            ..
+        } => {
+            return Err(JidrError::usage(
+                "`daemon dial` can't run inside `jidr shell`",
+            ));
+        }
+        Cmd::Daemon {
             action: Some(DaemonCmd::Status),
+            ..
         } => {
             let v = c.call("daemon.status", json!({})).await?;
             out.ok(&v, |v| {
@@ -1605,7 +1622,7 @@ async fn base(c: &Client, out: Out, cmd: BaseCmd) -> JidrResult<()> {
 }
 
 /// `jidr daemon` (run in the foreground; what auto-start spawns).
-fn run_daemon(out: Out) -> u8 {
+fn run_daemon(out: Out, server: bool) -> u8 {
     use tracing_subscriber::EnvFilter;
     let filter = EnvFilter::try_from_env("JIDR_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt()
@@ -1620,7 +1637,7 @@ fn run_daemon(out: Out) -> u8 {
         Err(e) => return out.err(&JidrError::unexpected(format!("tokio runtime: {e}"))),
     };
     let result: JidrResult<()> = rt.block_on(async {
-        let daemon = build_daemon(JidrPaths::discover()?)?;
+        let daemon = build_daemon(JidrPaths::discover()?, server)?;
         daemon.serve(shutdown_signal()).await
     });
     match result {
@@ -1632,11 +1649,12 @@ fn run_daemon(out: Out) -> u8 {
 /// The daemon `jidr daemon` serves: the AOSP backend plus every provider.
 /// Root comes first: boot hooks run in this order, and its hook restores
 /// `adb root`, which the widgets' hook (packet loss, bad DNS) needs.
-fn build_daemon(paths: JidrPaths) -> JidrResult<Arc<jidr_daemon::Daemon>> {
+fn build_daemon(paths: JidrPaths, server: bool) -> JidrResult<Arc<jidr_daemon::Daemon>> {
     jidr_daemon::Daemon::builder(
         jidr_daemon::DaemonConfig::new(paths),
         Arc::new(jidr_backend::AospBackend::new()),
     )
+    .server(server)
     .provider(jidr_root::provider())
     .provider(jidr_widgets::provider())
     .build()
@@ -1723,7 +1741,7 @@ mod tests {
     #[test]
     fn daemon_serves_widget_and_root_commands() {
         let tmp = tempfile::tempdir().unwrap();
-        let daemon = build_daemon(JidrPaths::under(tmp.path())).unwrap();
+        let daemon = build_daemon(JidrPaths::under(tmp.path()), false).unwrap();
         for method in [
             "device.list",
             "gps.set",
@@ -1744,7 +1762,7 @@ mod tests {
     fn protocol_doc_matches_commands_list() {
         use jidr_daemon::protocol_doc::{render, splice};
         let tmp = tempfile::tempdir().unwrap();
-        let daemon = build_daemon(JidrPaths::under(tmp.path())).unwrap();
+        let daemon = build_daemon(JidrPaths::under(tmp.path()), false).unwrap();
         let generated = render(&daemon.registry().list());
         assert!(generated.contains("root.set") && generated.contains("gps.set"));
         let path =

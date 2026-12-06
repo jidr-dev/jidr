@@ -391,8 +391,48 @@ pub async fn shutdown_daemon(endpoint: &Endpoint) -> JidrResult<()> {
     Err(JidrError::unexpected("the old daemon did not exit"))
 }
 
+/// Opens the raw byte stream to the local daemon without saying `hello`
+/// (`jidr daemon dial`, D53). When none answers, `start` starts one, then
+/// this waits for it (default 15 s).
+pub async fn connect_raw(
+    paths: &JidrPaths,
+    start: impl FnOnce() -> JidrResult<()>,
+    timeout: Option<Duration>,
+) -> JidrResult<(transport::Reader, transport::Writer)> {
+    let endpoint = paths.endpoint();
+    let unavailable = |e: std::io::Error| {
+        JidrError::new(
+            ErrorCode::Unexpected,
+            format!("no Jidr daemon at {endpoint}: {e}"),
+        )
+        .with_data(json!({ "unavailable": is_unavailable(&e) }))
+    };
+    match transport::connect(&endpoint).await {
+        Ok(rw) => return Ok(rw),
+        Err(e) if is_unavailable(&e) => {}
+        Err(e) => return Err(unavailable(e)),
+    }
+    start()?;
+    let wait = timeout.unwrap_or(SPAWN_TIMEOUT);
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        match transport::connect(&endpoint).await {
+            Ok(rw) => return Ok(rw),
+            Err(e) if !is_unavailable(&e) => return Err(unavailable(e)),
+            Err(_) if tokio::time::Instant::now() >= deadline => {
+                return Err(JidrError::unexpected(format!(
+                    "the Jidr daemon did not start within {} s; see {}",
+                    wait.as_secs(),
+                    paths.logs.join("daemon.log").display()
+                )));
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
+}
+
 /// Starts `jidr daemon` detached from this process and its terminal.
-fn spawn_daemon(paths: &JidrPaths, opts: &SpawnOptions) -> JidrResult<()> {
+pub fn spawn_daemon(paths: &JidrPaths, opts: &SpawnOptions) -> JidrResult<()> {
     std::fs::create_dir_all(&paths.logs).ctx(
         ErrorCode::Unexpected,
         format!("creating {}", paths.logs.display()),

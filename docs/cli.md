@@ -122,7 +122,7 @@ jidr device start Phone
 | `jobs list [--all]`, `jobs wait <job>`, `jobs cancel <job>` | Long-running operations. |
 | `commands` | Every protocol command (what the GUI and MCP see). |
 | `call <method> [params-json]` | Call any protocol command directly, e.g. `jidr call device.start '{"device":"Phone","cold_boot":true}'`. Follows jobs. |
-| `daemon [run]`, `daemon stop`, `daemon status` | Run the daemon in the foreground, stop it (devices keep running), or show it. |
+| `daemon [run] [--server]`, `daemon stop`, `daemon status`, `daemon dial` | Run the daemon in the foreground (`--server`: a server host's daemon never exits when idle), stop it (devices keep running), or show it. `dial` is what `ssh <host> jidr daemon dial` runs on a server (D53): it copies stdin and stdout to the local daemon, starting it when none runs (through `launchctl kickstart` on a Mac with the server's LaunchAgent installed), and ends when either side closes. Its errors go to stderr, never stdout. |
 | `shell [script]` | Interactive shell, or run a script of commands; see [Shell](#shell). |
 | `completions <shell>` | Shell completions. |
 
@@ -321,6 +321,7 @@ Every command prints exactly one JSON line (`logcat -f` prints one per log line)
 | `JIDR_HOME` | Put all Jidr data under this directory (tests, portable setups) |
 | `JIDR_LOG` | Daemon log filter, e.g. `debug` |
 | `JIDR_DAEMON_BIN` | The `jidr` binary used to auto-start the daemon |
+| `JIDR_LAUNCHCTL` | The `launchctl` program `daemon dial` runs on a Mac with the `ly.jidr.daemon` LaunchAgent (tests point it at a fake) |
 | `JIDR_SDK_REPO` | SDK repository mirror (default Google's) |
 | `JIDR_RESTART_STALE` | Same as `--restart-stale` |
 

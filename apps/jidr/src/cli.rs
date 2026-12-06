@@ -32,6 +32,9 @@ pub enum Cmd {
     Daemon {
         #[command(subcommand)]
         action: Option<DaemonCmd>,
+        /// Run as a server (D53): never exit when idle. For `daemon` and `daemon run`.
+        #[arg(long, global = true)]
+        server: bool,
     },
     /// Create, start, stop and manage devices.
     Device {
@@ -268,6 +271,8 @@ pub enum Cmd {
 pub enum DaemonCmd {
     /// Run the daemon in the foreground (what auto-start runs).
     Run,
+    /// Bridge stdin and stdout to the daemon, starting it if needed (what `ssh host jidr daemon dial` runs, D53).
+    Dial,
     /// Stop the running daemon. Running devices keep running.
     Stop,
     /// Daemon version, uptime and device counts.
