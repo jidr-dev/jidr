@@ -46,6 +46,7 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::budget::DeviceUse;
+use crate::leases::Renewal;
 use crate::sim_runner::{KeyAction, to_points};
 use crate::state::State;
 
@@ -132,6 +133,18 @@ pub struct ReleaseParams {
     /// Or the leased simulator's UDID or name.
     #[serde(default)]
     pub device: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RenewParams {
+    /// The lease id from `simulator.lease`.
+    pub lease: Uuid,
+    /// New lifetime from now, in seconds (default 2 h for a TTL lease).
+    /// Without it, a connection lease in its grace period moves to this
+    /// connection.
+    #[serde(default)]
+    pub ttl_s: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -697,6 +710,49 @@ impl SimHub {
         }
     }
 
+    /// Renews lease `id` for connection `conn` by the rules of
+    /// [`crate::leases::renewal`] (D53). Simulator leases are separate from
+    /// the pool's (D50); only the rules are shared.
+    pub fn renew(
+        &self,
+        id: Uuid,
+        ttl: Option<Duration>,
+        conn: Option<u64>,
+        now: DateTime<Utc>,
+    ) -> JidrResult<SimLease> {
+        let mut o = lock(&self.owned);
+        let l = o
+            .leases
+            .iter_mut()
+            .find(|l| l.id == id)
+            .ok_or_else(|| JidrError::not_found(format!("no simulator lease {id}")))?;
+        let holder = match l.holder {
+            SimHolder::Connection { id } => Some(id),
+            SimHolder::Ttl => None,
+        };
+        match crate::leases::renewal(holder, l.expires_at.is_some(), conn, ttl.is_some()) {
+            Renewal::Keep => return Ok(l.clone()),
+            Renewal::Extend => {
+                let ttl = ttl.unwrap_or(DEFAULT_TTL);
+                l.expires_at = Some(now + chrono::Duration::from_std(ttl).unwrap_or_default());
+            }
+            Renewal::Rebind => {
+                if let Some(conn) = conn {
+                    l.holder = SimHolder::Connection { id: conn };
+                    l.expires_at = None;
+                }
+            }
+            Renewal::Busy => {
+                return Err(JidrError::busy(format!(
+                    "simulator lease {id} is held by a connection that is still open"
+                )));
+            }
+        }
+        let l = l.clone();
+        self.save(&o);
+        Ok(l)
+    }
+
     /// Leases due for release as of `now`.
     pub fn expired(&self, now: DateTime<Utc>) -> Vec<SimLease> {
         lock(&self.owned)
@@ -767,6 +823,10 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new::<ReleaseParams>(
             "simulator.release",
             "End a simulator lease: the simulator is shut down and deleted",
+        ),
+        CommandSpec::new::<RenewParams>(
+            "simulator.renew",
+            "Extend a simulator lease. Without ttl_s, a connection lease in its grace period moves to this connection (busy while its connection is open)",
         ),
         CommandSpec::new::<NoParams>("simulator.leases", "Simulator leases"),
         CommandSpec::new::<CloneParams>(
@@ -1001,6 +1061,15 @@ impl CommandProvider for SimulatorProvider {
                     }
                 };
                 self.state.release_simulator(id).await
+            }
+            "simulator.renew" => {
+                let p: RenewParams = parse_params(params)?;
+                to_value(hub.renew(
+                    p.lease,
+                    p.ttl_s.map(Duration::from_secs),
+                    ctx.connection,
+                    Utc::now(),
+                )?)
             }
             "simulator.leases" => {
                 parse_params::<NoParams>(params)?;
@@ -2967,6 +3036,63 @@ mod tests {
         let l = again.leases().pop().unwrap();
         assert_eq!(l.holder, SimHolder::Ttl);
         assert!(l.expires_at.is_some());
+    }
+
+    #[test]
+    fn a_simulator_lease_in_grace_is_rebound_and_a_ttl_renew_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = || {
+            SimHub::load(
+                dir.path().join("simulators.json"),
+                dir.path().join("cache"),
+                dir.path().join("logs"),
+            )
+        };
+        let hub = load();
+        let now = Utc::now();
+        let id = Uuid::new_v4();
+        hub.add_lease(SimLease {
+            id,
+            udid: "A".into(),
+            holder: SimHolder::Connection { id: 7 },
+            expires_at: None,
+            created_at: now,
+        });
+        let busy = hub.renew(id, None, Some(8), now).unwrap_err();
+        assert_eq!(busy.code, jidr_core::ErrorCode::Busy);
+        assert_eq!(
+            hub.renew(id, None, Some(7), now).unwrap().holder,
+            SimHolder::Connection { id: 7 }
+        );
+        hub.disconnected(7, now);
+        // With `ttl_s` an in-grace lease keeps the TTL behaviour.
+        let r = hub
+            .renew(id, Some(Duration::from_secs(600)), Some(8), now)
+            .unwrap();
+        assert_eq!(r.holder, SimHolder::Connection { id: 7 });
+        assert_eq!(r.expires_at, Some(now + chrono::Duration::seconds(600)));
+        hub.disconnected(7, now);
+        // Without it the lease moves to the caller, and survives the old grace.
+        let r = hub.renew(id, None, Some(8), now).unwrap();
+        assert_eq!(r.holder, SimHolder::Connection { id: 8 });
+        assert_eq!(r.expires_at, None);
+        assert!(hub.expired(now + chrono::Duration::days(1)).is_empty());
+        assert_eq!(
+            load().leases().pop().unwrap().holder,
+            SimHolder::Ttl,
+            "after a restart it is a TTL lease"
+        );
+        hub.disconnected(8, now);
+        assert_eq!(hub.expired(now + chrono::Duration::seconds(121)).len(), 1);
+        let ttl = load().leases().pop().unwrap();
+        let r = load().renew(ttl.id, None, Some(9), now).unwrap();
+        assert_eq!(r.holder, SimHolder::Ttl, "a TTL lease renews by TTL");
+        assert_eq!(
+            hub.renew(Uuid::new_v4(), None, Some(8), now)
+                .unwrap_err()
+                .code,
+            jidr_core::ErrorCode::NotFound
+        );
     }
 
     #[test]

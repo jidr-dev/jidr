@@ -1200,12 +1200,12 @@ Give a leased clone back: it is stopped and deleted
 
 #### `pool.renew`
 
-Extend a lease (TTL leases, or one in its grace period)
+Extend a lease. Without ttl_s, a connection lease in its grace period moves to this connection (busy while its connection is open)
 
 | Param | Type | Required | Description |
 |---|---|---|---|
 | `lease` | uuid | yes |  |
-| `ttl_s` | integer |  | New lifetime from now, in seconds (default 2 h). |
+| `ttl_s` | integer |  | New lifetime from now, in seconds (default 2 h for a TTL lease). Without it, a connection lease in its grace period moves to this connection. |
 
 ### `profile.*`
 
@@ -1723,6 +1723,15 @@ Rename a simulator
 | `device` | string | yes |  |
 | `name` | string | yes |  |
 
+#### `simulator.renew`
+
+Extend a simulator lease. Without ttl_s, a connection lease in its grace period moves to this connection (busy while its connection is open)
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `lease` | uuid | yes | The lease id from `simulator.lease`. |
+| `ttl_s` | integer |  | New lifetime from now, in seconds (default 2 h for a TTL lease). Without it, a connection lease in its grace period moves to this connection. |
+
 #### `simulator.rotate`
 
 Rotate a simulator
@@ -2019,3 +2028,5 @@ The UI hierarchy as uiautomator XML
 | 0.1 (additive) | #136 (D53), remote hosts R3c: new commands `transfer.upload`, `transfer.write`, `transfer.finish`, `transfer.read`, `transfer.list` and `transfer.delete` (provider `transfers`; see Transfers), working on every connection, and the folder `<data>/transfers/`. New `usage` reasons in `error.data.details.reason`: `transfers_full`, `too_many_uploads`, `hash_mismatch`, `offset_mismatch`, `past_size`, `incomplete`; `resource_exhausted` is unchanged. The daemon removes files in the folder older than 24 hours, hourly. Existing commands and errors are unchanged. |
 | 0.1 (additive) | #136 (D53), remote hosts R3d: on a remote connection with `remote_paths: confined`, a path param outside the transfers folder is `usage` with `details: {param, reason: "outside_transfers"}` (new `reason`); `settings.set` with `remote_paths` or `transfers_max_mb` is `usage` on a remote connection; `file.sync.start` is `usage` on a remote connection. Local connections and `remote_paths: trusted` are unchanged. |
 | 0.1 (additive) | #136 (D53), remote hosts R3e: on a remote connection with `remote_paths: confined`, an output with no `path` (`media.screenshot`, `media.record`, `physical.screenshot`, `physical.record`, `simulator.screenshot`, `simulator.record`, the `output` of `device.logs`) is written to the transfers folder (created if needed) instead of the host's capture or logs folder, and the result's `path` names it; `inline` is unchanged. `simulator.push_file` and `simulator.pull_file` on such a connection are `usage` when the resolved path (symlinks followed) leaves the app's container. Local connections and `remote_paths: trusted` are unchanged. No params or results changed. |
+| 0.1 (additive) | #136 (D53), remote hosts R6: `pool.renew {lease, ttl_s?}` from a connection other than the holder's is now `busy` while the lease's connection is open (before, it was a silent no-op; the holder's own renew is still a no-op). A connection lease in its grace period (its connection closed) is re-bound by `pool.renew` **without `ttl_s`**: the caller's connection becomes the holder, `expires_at` is cleared, and the lease ends again 2 minutes after that connection closes. With `ttl_s`, an in-grace lease behaves as before (`expires_at` = now + `ttl_s`, same holder), so a one-shot `jidr pool renew --ttl` doesn't bind it to a process that exits. TTL leases are unchanged. |
+| 0.1 (additive) | #136 (D53), remote hosts R6: new command `simulator.renew {lease, ttl_s?}` → the `SimLease`, with the same rules as `pool.renew`: `busy` from another connection while the holder's connection is open; without `ttl_s`, a connection lease in its grace period is re-bound to the caller's connection (`expires_at` cleared); with `ttl_s`, it is extended to now + `ttl_s` and keeps its holder; a TTL lease (every simulator lease after a daemon restart) is extended by `ttl_s` or 2 hours. |
