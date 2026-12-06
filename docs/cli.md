@@ -74,6 +74,41 @@ jidr device start Phone
 
 **MCP.** Add Jidr to Claude Code with `claude mcp add jidr -- jidr mcp` (or the full path, `~/.local/bin/jidr`, if Claude Code doesn't see your `PATH`). The `.mcpb` bundle for Claude Desktop is macOS-only, since Claude Desktop has no official Linux build. See [mcp.md](mcp.md).
 
+## Windows (preview)
+
+On x86_64 Windows, Jidr ships `jidr.exe`: the CLI, the daemon and the MCP server (D54). There is no desktop app, installer or winget package yet. The zip is unsigned and marked preview, and the first release after this change is the first to carry it. Everything in the Quick start above works the same way.
+
+You need:
+
+- Windows 11 on x64 (Windows 10 22H2 isn't blocked, but it's untested);
+- the Windows Hypervisor Platform turned on in Windows Features, and virtualization turned on in the BIOS/UEFI;
+- about 10 GB of free disk space for the SDK and one system image;
+- for USB phones, the maker's USB driver.
+
+The [latest release](https://github.com/jidr-dev/jidr/releases/latest) has `jidr-<version>-x86_64-pc-windows-msvc.zip` and its `.sha256`. In PowerShell:
+
+```powershell
+$version = "X.Y.Z"   # the latest release, without the v
+$name = "jidr-$version-x86_64-pc-windows-msvc"
+Invoke-WebRequest "https://github.com/jidr-dev/jidr/releases/download/v$version/$name.zip" -OutFile "$name.zip"
+Invoke-WebRequest "https://github.com/jidr-dev/jidr/releases/download/v$version/$name.zip.sha256" -OutFile "$name.zip.sha256"
+Get-FileHash "$name.zip" -Algorithm SHA256   # compare with the .sha256 file
+Expand-Archive "$name.zip" -DestinationPath "$HOME\Jidr"
+$bin = "$HOME\Jidr\$name"
+[Environment]::SetEnvironmentVariable("Path", "$([Environment]::GetEnvironmentVariable('Path', 'User'));$bin", "User")
+# open a new terminal, then:
+jidr --version
+jidr doctor
+```
+
+Keep `jidr.exe` where it is in the unpacked folder: the daemon finds the on-device helper in `helper\` next to it. To upgrade, unpack the new release the same way and point your `PATH` at the new folder; if a daemon of the old version is still running, the next command says so and `--restart-stale` replaces it.
+
+The zip isn't signed, so SmartScreen may say "Windows protected your PC" the first time `jidr.exe` runs. Choose "More info", then "Run anyway", or check the `.sha256` first as above.
+
+**Hypervisor.** The emulator needs the Windows Hypervisor Platform. `jidr doctor` and `jidr sdk status` report `"hypervisor": true` once it works, or say what to fix in `hypervisor_problem`. Jidr never changes Windows settings for you.
+
+**What's different from the Mac.** iOS simulators need a Mac, so `jidr sim` and its section aren't there. Screen recordings of a device are WebM, as on Linux (D55). Game controllers (`jidr gamepad`) aren't on Windows yet. `jidr mcp` is `jidr.exe mcp`; see [mcp.md](mcp.md) for Claude Desktop's config file.
+
 ## Commands
 
 | Command | What it does |

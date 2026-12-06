@@ -129,6 +129,7 @@ const en = {
     sha: "SHA-256",
     all: "All releases and notes on GitHub",
     linux: "On x86_64 Linux? Get the desktop app as an AppImage, a .deb or a tarball",
+    windows: "On x86_64 Windows 11? The CLI is in preview as a zip, from the next release",
   },
   copy: { label: "Copy", done: "Copied" },
   docs: {
@@ -296,6 +297,7 @@ const ar: Strings = {
     sha: "SHA-256",
     all: "كل الإصدارات وملاحظاتها على GitHub",
     linux: "على لينكس x86_64؟ نزّل تطبيق سطح المكتب بصيغة AppImage أو ‎.deb أو أرشيف tar",
+    windows: "على ويندوز 11 x86_64؟ أداة سطر الأوامر في نسخة تجريبية بصيغة zip، ابتداءً من الإصدار القادم",
   },
   copy: { label: "نسخ", done: "نُسخ" },
   docs: {

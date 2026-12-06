@@ -22,7 +22,7 @@ Full comparison: https://jidr.ly/vs/genymotion/
 - Free and open source (Apache-2.0; the desktop app is GPL-3.0-only).
 - Includes features Genymotion sells in paid plans: CLI automation, network speed and delay profiles, GPS route replay, quick boot and a root toggle.
 - Uses Google's official emulator images and the AOSP emulator, run locally on the Mac.
-- Mac only for now (macOS 14 or later on Apple Silicon); no Windows or Linux builds yet.
+- macOS 14 or later on Apple Silicon, and x86_64 Linux; on x86_64 Windows 11 a preview of the command line only, from the next release (no desktop app there yet).
 - Some Genymotion features are planned but not built yet, such as operator and SIM identity, IMEI changes, disk speed limits and gamepad passthrough.
 
 ## Install
