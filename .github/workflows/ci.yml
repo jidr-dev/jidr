@@ -150,6 +150,65 @@ jobs:
       - run: cargo xtask release --scan --out dist
       - run: packaging/linux/smoke.sh dist
 
+  # The Windows zip ships the Linux x86_64 helper and the fingerprint injector
+  # (a Windows host can't build them), so a small Linux job builds them for
+  # `windows-zip`, as release.yml's Linux job does for its Windows job.
+  windows-helper:
+    name: helper and injector for the Windows zip
+    needs: changes
+    if: needs.changes.outputs.release == 'true'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust (from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v4
+        # The fingerprint scenario injector is a dex (D52): javac, then D8 from
+        # R8's Maven release. Nothing from the Android SDK is needed.
+        with:
+          distribution: temurin
+          java-version: "17"
+      - run: cargo xtask helper --arch x86_64
+      - run: cargo xtask fingerprint-dex
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-helper
+          path: |
+            target/jidr-helper/x86_64/jidr-helper
+            target/jidr-helper/jidr-fingerprint.dex
+          if-no-files-found: error
+
+  # Runs the Windows branch of `cargo xtask release` (the preview zip, #50,
+  # D54) when the release code changes, so a broken zip shows up on the pull
+  # request rather than on release day.
+  windows-zip:
+    name: Windows x86_64 zip
+    needs: [changes, windows-helper]
+    if: needs.changes.outputs.release == 'true'
+    runs-on: windows-latest
+    steps:
+      - name: Allow long paths
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@v4
+      - name: Install Rust (from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-helper
+          path: windows-helper
+      - run: cargo xtask release --scan --out dist --helper windows-helper/x86_64/jidr-helper --dex windows-helper/jidr-fingerprint.dex
+      - name: Smoke test the zip
+        run: |
+          Expand-Archive -Path (Get-ChildItem dist/jidr-*-x86_64-pc-windows-msvc.zip).FullName -DestinationPath unzipped
+          $exe = (Get-ChildItem unzipped -Recurse -Filter jidr.exe | Select-Object -First 1).FullName
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { throw "jidr.exe --version exited with $LASTEXITCODE" }
+
   emulator:
     # Emulator integration tests on Linux KVM with x86_64 images (D28).
     # The arm64 run happens on an Apple Silicon Mac via `cargo xtask e2e-mac` before release.

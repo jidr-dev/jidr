@@ -4,7 +4,11 @@ name: Release
 # uploads them, with SHA256SUMS.txt, to that tag's GitHub Release. A Linux job
 # adds the x86_64 tarball, AppImage and .deb (the app, CLI, daemon and MCP;
 # #50, D49, D55) and their .sha256 files to the same release, and adds their
-# checksums to SHA256SUMS.txt. Then it
+# checksums to SHA256SUMS.txt. A Windows job adds the unsigned x86_64 preview
+# zip (jidr.exe: CLI, daemon and MCP; #50, D54) and its .sha256, with the
+# helper and the fingerprint dex the Linux job built; it isn't proven until the
+# first release that runs it (this workflow only runs on a tag or by hand), and
+# if it fails the macOS and Linux files and their checksums still ship. Then it
 # bumps the Homebrew cask in AbdurahmanAlmehdi/homebrew-tap and publishes
 # server.json to the MCP Registry (GitHub OIDC, no secret). Called by release-please.yml when a release
 # PR is merged; run it by hand (Actions › Release › Run workflow) to rebuild
@@ -184,24 +188,94 @@ jobs:
         with:
           name: linux-sums
           path: dist/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        # `cargo xtask release` leaves the x86_64 helper and the fingerprint
+        # dex in <target>/jidr-helper; the Windows zip ships the same files
+        # (a Windows host can't build them). The common folder is dropped:
+        # the artifact holds x86_64/jidr-helper and jidr-fingerprint.dex.
+        with:
+          name: linux-helper
+          path: |
+            target/jidr-helper/x86_64/jidr-helper
+            target/jidr-helper/jidr-fingerprint.dex
+          if-no-files-found: error
+
+  windows-x86_64:
+    name: Windows x86_64 zip
+    # The preview zip (#50, D54): jidr.exe, the helper and the injector from
+    # the Linux job. Unsigned, so no secret beyond the release upload.
+    needs: linux-x86_64
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Allow long paths
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+      - name: Install Rust (from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-helper
+          path: linux-helper
+      - name: Build, package and scan
+        run: >-
+          cargo xtask release --scan --out dist
+          --helper linux-helper/x86_64/jidr-helper
+          --dex linux-helper/jidr-fingerprint.dex
+      - name: Check the version matches the tag
+        run: |
+          version="$(cat dist/VERSION)"
+          [ "v${version}" = "${{ inputs.tag }}" ] || { echo "::error::built ${version}, tag is ${{ inputs.tag }}"; exit 1; }
+      - name: Upload to the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ inputs.tag }}" dist/jidr-*-x86_64-pc-windows-msvc.zip dist/*.zip.sha256 --clobber
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-sums
+          path: dist/SHA256SUMS.txt
 
   checksums:
     name: SHA256SUMS.txt
     # The macOS job uploads SHA256SUMS.txt for the DMG and the .mcpb; this
-    # adds the Linux packages' lines to it.
-    needs: [macos-arm64, linux-x86_64]
+    # adds the Linux packages' lines and, when the Windows job produced them,
+    # the zip's. It waits for the Windows job but runs whether or not it
+    # succeeded; macOS and Linux must both have succeeded, as before.
+    needs: [macos-arm64, linux-x86_64, windows-x86_64]
+    if: ${{ always() && needs.macos-arm64.result == 'success' && needs.linux-x86_64.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: linux-sums
           path: linux
+      - uses: actions/download-artifact@v4
+        # Missing when the Windows job failed: the step may fail, the job goes on.
+        continue-on-error: true
+        with:
+          name: windows-sums
+          path: windows
       - name: Merge and upload
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release download "${{ inputs.tag }}" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS.txt --dir mac
-          sort -u -k2,2 mac/SHA256SUMS.txt linux/SHA256SUMS.txt > SHA256SUMS.txt
+          files=(mac/SHA256SUMS.txt linux/SHA256SUMS.txt)
+          if [ -f windows/SHA256SUMS.txt ]; then
+            files+=(windows/SHA256SUMS.txt)
+          else
+            echo "::warning::no Windows checksums; the Windows zip is not on this release"
+          fi
+          sort -u -k2,2 "${files[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
           gh release upload "${{ inputs.tag }}" --repo "$GITHUB_REPOSITORY" SHA256SUMS.txt --clobber
 
