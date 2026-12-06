@@ -638,9 +638,12 @@ fn remove_any(path: &Path) -> JidrResult<()> {
 /// Rewrites an emulator ini (`hardware-qemu.ini`, a snapshot's
 /// `hardware.ini`) for AVD `dst`: `avd.name` / `avd.id`, and every path
 /// segment `<src>.avd` (the emulator writes paths like
-/// `<home>/../avd/<src>.avd/userdata-qemu.img`).
+/// `<home>/../avd/<src>.avd/userdata-qemu.img`, with `\` separators on
+/// Windows). Both `/` and `\` count as separators on every OS, and the
+/// separators already in the value are kept.
 pub fn rewrite_avd_refs(text: &str, src: &str, dst: &str) -> String {
-    let (from, to) = (format!("/{src}.avd"), format!("/{dst}.avd"));
+    let from = format!("{src}.avd");
+    let to = format!("{dst}.avd");
     let mut out = String::with_capacity(text.len());
     for line in text.split_inclusive('\n') {
         let (body, end) = match line.strip_suffix('\n') {
@@ -651,19 +654,34 @@ pub fn rewrite_avd_refs(text: &str, src: &str, dst: &str) -> String {
             Some((k, v)) if matches!(k.trim(), "avd.name" | "avd.id") && v.trim() == src => {
                 format!("{}= {dst}", k)
             }
-            Some((k, v)) => {
-                let mut v = v.replace(&format!("{from}/"), &format!("{to}/"));
-                if v.trim_end().ends_with(&from) {
-                    let cut = v.trim_end().len() - from.len();
-                    v = format!("{}{to}", &v[..cut]);
-                }
-                format!("{k}={v}")
-            }
+            Some((k, v)) => format!("{k}={}", rewrite_segment(v, &from, &to)),
             None => body.to_string(),
         };
         out.push_str(&rewritten);
         out.push_str(end);
     }
+    out
+}
+
+/// Replaces each whole path segment `from` in `value` with `to`: it starts
+/// right after a `/` or `\` and ends at a `/` or `\`, or at the end of the
+/// value (trailing whitespace aside).
+fn rewrite_segment(value: &str, from: &str, to: &str) -> String {
+    let is_sep = |c: char| c == '/' || c == '\\';
+    let content_end = value.trim_end().len();
+    let mut out = String::with_capacity(value.len());
+    let mut last = 0;
+    for (i, _) in value.match_indices(from) {
+        let end = i + from.len();
+        let starts = value[..i].chars().next_back().is_some_and(is_sep);
+        let ends = end == content_end || value[end..].chars().next().is_some_and(is_sep);
+        if i >= last && starts && ends {
+            out.push_str(&value[last..i]);
+            out.push_str(to);
+            last = end;
+        }
+    }
+    out.push_str(&value[last..]);
     out
 }
 
@@ -902,6 +920,23 @@ other.src.avd.like = /h/avd/src.avd.bak/x
             "p = /a/d.avd\n"
         );
         assert_eq!(rewrite_avd_refs(HW_QEMU, "zzz", "dst"), HW_QEMU);
+    }
+
+    #[test]
+    fn rewrite_handles_windows_paths() {
+        let r = |v: &str| rewrite_avd_refs(&format!("p = {v}\n"), "src", "dst");
+        assert_eq!(
+            r(r"C:\Users\me\.android\avd\src.avd\userdata-qemu.img"),
+            "p = C:\\Users\\me\\.android\\avd\\dst.avd\\userdata-qemu.img\n"
+        );
+        // Mixed separators, as in the clone test's fixture.
+        assert_eq!(
+            r(r"C:\Temp\x\src.avd/userdata-qemu.img"),
+            "p = C:\\Temp\\x\\dst.avd/userdata-qemu.img\n"
+        );
+        assert_eq!(r(r"C:\a\src.avd"), "p = C:\\a\\dst.avd\n");
+        assert_eq!(r(r"C:\a\xsrc.avd\f"), "p = C:\\a\\xsrc.avd\\f\n");
+        assert_eq!(r(r"C:\a\src.avd.bak\f"), "p = C:\\a\\src.avd.bak\\f\n");
     }
 
     /// A used AVD with a saved snapshot, the quick-boot one, locks and tags.
