@@ -3050,6 +3050,7 @@ dependencies = [
 name = "jidr-client"
 version = "0.11.0"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "hex",
  "jidr-backend",
@@ -3062,6 +3063,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "uuid",
+ "zip",
 ]
 
 [[package]]

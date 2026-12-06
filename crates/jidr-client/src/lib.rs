@@ -26,6 +26,7 @@ use tokio::sync::{Mutex, broadcast, oneshot, watch};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+pub mod files;
 pub mod hosts;
 pub mod resolve;
 pub mod ssh;
@@ -143,6 +144,8 @@ pub struct Client {
     /// How many times a remote connection has been re-established.
     reconnects: Arc<watch::Sender<u64>>,
     subs: Subscriptions,
+    /// What `files` caches for this connection.
+    files: files::FileState,
 }
 
 impl std::fmt::Debug for Client {
@@ -420,7 +423,14 @@ impl Client {
             connected,
             reconnects,
             subs,
+            files: files::FileState::default(),
         }
+    }
+
+    /// Whether this is a connection to a remote host (`connect_host`), whose
+    /// paths are on another machine: see [`run_with_files`](Self::run_with_files).
+    pub fn is_remote(&self) -> bool {
+        self.host.is_some()
     }
 
     /// The error of a call that met a lost connection.
