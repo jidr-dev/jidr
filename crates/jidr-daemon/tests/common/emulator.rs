@@ -15,11 +15,34 @@ use super::Conn;
 /// Device names start with this, so orphans of killed runs can be found.
 pub const PREFIX: &str = "jd13";
 
+/// `HOME`, or `USERPROFILE` on Windows, which doesn't set `HOME`.
+fn home() -> Option<PathBuf> {
+    ["HOME", "USERPROFILE"]
+        .iter()
+        .find_map(|k| std::env::var_os(k).filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+}
+
+/// `%LOCALAPPDATA%` on Windows.
+fn local_appdata() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
 pub fn test_sdk() -> PathBuf {
     std::env::var_os("JIDR_TEST_SDK")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap()).join("Library/Android/sdk")
+            if cfg!(windows) {
+                // Android Studio's default; `JIDR_TEST_SDK` overrides it.
+                local_appdata()
+                    .or_else(|| home().map(|h| h.join("AppData/Local")))
+                    .unwrap_or_default()
+                    .join("Android/Sdk")
+            } else {
+                home().unwrap_or_default().join("Library/Android/sdk")
+            }
         })
 }
 
@@ -35,7 +58,14 @@ pub fn test_image() -> ImageRef {
 /// Where the test image is installed: the test SDK, or else the user's Jidr
 /// SDK (linked into the temp private SDK, read-only).
 fn image_dir(image: &ImageRef) -> Option<PathBuf> {
-    let jidr_sdk = dirs_data().map(|d| d.join("Jidr/sdk"));
+    // Windows keeps all of Jidr's data under `%LOCALAPPDATA%\Jidr\data`.
+    let jidr_sdk = dirs_data().map(|d| {
+        d.join(if cfg!(windows) {
+            "Jidr/data/sdk"
+        } else {
+            "Jidr/sdk"
+        })
+    });
     [Some(test_sdk()), jidr_sdk]
         .into_iter()
         .flatten()
@@ -44,7 +74,11 @@ fn image_dir(image: &ImageRef) -> Option<PathBuf> {
 }
 
 fn dirs_data() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support"))
+    if cfg!(windows) {
+        local_appdata()
+    } else {
+        home().map(|h| h.join("Library/Application Support"))
+    }
 }
 
 /// A unique device name for this test process.
@@ -53,12 +87,19 @@ pub fn name(base: &str) -> String {
 }
 
 /// Links the image into the temp SDK. Windows needs Developer Mode or an
-/// administrator for this (the `windows-2025` runner is one).
+/// administrator for this (the `windows-latest` runner's account is an
+/// administrator).
 fn link_dir(dir: &std::path::Path, link: &std::path::Path) {
     #[cfg(unix)]
     std::os::unix::fs::symlink(dir, link).unwrap();
     #[cfg(windows)]
-    std::os::windows::fs::symlink_dir(dir, link).unwrap();
+    std::os::windows::fs::symlink_dir(dir, link).unwrap_or_else(|e| {
+        panic!(
+            "linking {} needs Developer Mode or an administrator on Windows (or install the \
+             image under JIDR_TEST_SDK): {e}",
+            dir.display()
+        )
+    });
 }
 
 pub struct Emu {

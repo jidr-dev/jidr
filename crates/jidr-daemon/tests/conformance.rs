@@ -297,7 +297,6 @@ async fn the_pipe_admits_only_the_current_user() {
 /// `sid`. SDDL rendering abbreviates well-known SIDs, so a machine or domain
 /// account with RID 500 (the built-in Administrator, which the GitHub runner
 /// uses) shows up as `LA`.
-#[cfg_attr(not(windows), allow(dead_code))]
 fn allow_entry_grants_full_access_to(dacl: &str, sid: &str) -> bool {
     let Some(start) = dacl.find("(A;") else {
         return false;

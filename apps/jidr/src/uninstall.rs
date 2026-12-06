@@ -139,36 +139,68 @@ pub fn clean_mcp_configs(home: &Path, appdata: Option<&Path>) -> Vec<McpCleanup>
 }
 
 /// Refuses to delete anything that isn't plainly a Jidr directory.
-pub fn safe_to_remove(p: &Path, home: &Path) -> bool {
-    let local_appdata = home.join("AppData").join("Local");
-    let protected = [
+/// `local_data` is the real `%LOCALAPPDATA%` (Windows), which can sit
+/// outside `home`; it and its `Android` folder are protected too.
+pub fn safe_to_remove(p: &Path, home: &Path, local_data: Option<&Path>) -> bool {
+    safe_to_remove_on(p, home, local_data, cfg!(windows))
+}
+
+/// [`safe_to_remove`] for `windows` or not, so the rules run on every OS.
+/// Windows paths compare case-insensitively.
+fn safe_to_remove_on(p: &Path, home: &Path, local_data: Option<&Path>, windows: bool) -> bool {
+    let fold = |x: &Path| {
+        if windows {
+            PathBuf::from(x.to_string_lossy().to_lowercase())
+        } else {
+            x.to_path_buf()
+        }
+    };
+    // The Windows Android SDK default is `%LOCALAPPDATA%\Android\Sdk`.
+    let locals: Vec<PathBuf> = std::iter::once(home.join("AppData").join("Local"))
+        .chain(local_data.map(Path::to_path_buf))
+        .collect();
+    let mut protected = vec![
         PathBuf::from("/"),
         home.to_path_buf(),
         home.join("Library"),
         home.join("Library/Android"),
         home.join(".android"),
         home.join("AppData"),
-        local_appdata.clone(),
     ];
-    // The Windows Android SDK default is `%LOCALAPPDATA%\Android\Sdk`.
-    let android = [
+    protected.extend(locals.iter().cloned());
+    let mut android = vec![
         home.join("Library/Android"),
         home.join(".android"),
         home.join("Android"),
-        local_appdata.join("Android"),
     ];
+    android.extend(locals.iter().map(|l| l.join("Android")));
+    let protected: Vec<PathBuf> = protected.iter().map(|x| fold(x)).collect();
+    let android: Vec<PathBuf> = android.iter().map(|x| fold(x)).collect();
+    let (p, home) = (fold(p), fold(home));
+    // A drive prefix isn't a folder level: `C:\Windows` is as shallow as `/usr`.
+    let depth = p
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::Prefix(_)))
+        .count();
     p.is_absolute()
-        && p.components().count() > 2
-        && home.parent() != Some(p)
-        && !protected.iter().any(|x| x == p)
-        && !android.iter().any(|a| p.starts_with(a) || a.starts_with(p))
+        && depth > 2
+        && home.parent() != Some(p.as_path())
+        && !protected.contains(&p)
+        && !android
+            .iter()
+            .any(|a| p.starts_with(a) || a.starts_with(&p))
 }
 
-fn remove(p: &Path, home: &Path, removed: &mut Vec<PathBuf>) -> JidrResult<()> {
+fn remove(
+    p: &Path,
+    home: &Path,
+    local_data: Option<&Path>,
+    removed: &mut Vec<PathBuf>,
+) -> JidrResult<()> {
     if !p.exists() {
         return Ok(());
     }
-    if !safe_to_remove(p, home) {
+    if !safe_to_remove(p, home, local_data) {
         return Err(JidrError::unexpected(format!(
             "refusing to delete {}",
             p.display()
@@ -286,10 +318,14 @@ pub async fn run(paths: &JidrPaths, home: &Path, purge: bool) -> JidrResult<Repo
     if cfg!(windows) {
         stop_adb_server(paths).await;
     }
-    remove(&paths.cache, home, &mut report.removed)?;
-    remove(&paths.logs, home, &mut report.removed)?;
+    let local_data = cfg!(windows)
+        .then(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
+        .flatten();
+    let local_data = local_data.as_deref();
+    remove(&paths.cache, home, local_data, &mut report.removed)?;
+    remove(&paths.logs, home, local_data, &mut report.removed)?;
     if purge {
-        remove(&paths.data, home, &mut report.removed)?;
+        remove(&paths.data, home, local_data, &mut report.removed)?;
     } else if paths.data.exists() {
         report.kept.push(paths.data.clone());
     }
@@ -365,11 +401,12 @@ mod tests {
                 r"C:\Users\me\.android\avd",
                 r"relative\dir",
             ] {
-                assert!(!safe_to_remove(Path::new(bad), home), "{bad}");
+                assert!(!safe_to_remove(Path::new(bad), home, None), "{bad}");
             }
             assert!(safe_to_remove(
                 Path::new(r"C:\Users\me\AppData\Local\Jidr\data"),
-                home
+                home,
+                None
             ));
         } else {
             let home = Path::new("/Users/me");
@@ -383,13 +420,18 @@ mod tests {
                 "relative/dir",
                 "/tmp",
             ] {
-                assert!(!safe_to_remove(Path::new(bad), home), "{bad}");
+                assert!(!safe_to_remove(Path::new(bad), home, None), "{bad}");
             }
             assert!(safe_to_remove(
                 Path::new("/Users/me/Library/Application Support/Jidr"),
-                home
+                home,
+                None
             ));
-            assert!(safe_to_remove(Path::new("/tmp/jidr-e2e.x/data"), home));
+            assert!(safe_to_remove(
+                Path::new("/tmp/jidr-e2e.x/data"),
+                home,
+                None
+            ));
         }
     }
 
@@ -404,9 +446,65 @@ mod tests {
             local.join("Android").join("Sdk"),
             home.parent().map(Path::to_path_buf).unwrap_or_default(),
         ] {
-            assert!(!safe_to_remove(&bad, &home), "{}", bad.display());
+            assert!(!safe_to_remove(&bad, &home, None), "{}", bad.display());
         }
-        assert!(safe_to_remove(&local.join("Jidr").join("data"), &home));
+        assert!(safe_to_remove(
+            &local.join("Jidr").join("data"),
+            &home,
+            None
+        ));
+    }
+
+    #[test]
+    fn windows_paths_compare_case_insensitively_and_protect_a_moved_local_appdata() {
+        let root = std::env::temp_dir();
+        let home = root.join("Me");
+        // A redirected %LOCALAPPDATA%, outside the profile.
+        let moved = root
+            .join("Profiles")
+            .join("Me")
+            .join("AppData")
+            .join("Local");
+        let upper = |p: &Path| PathBuf::from(p.to_string_lossy().to_uppercase());
+        for bad in [
+            moved.clone(),
+            moved.join("Android"),
+            moved.join("Android").join("Sdk"),
+            upper(&moved.join("Android").join("Sdk")),
+            upper(&home.join("AppData").join("Local").join("Android")),
+            upper(&home),
+        ] {
+            assert!(
+                !safe_to_remove_on(&bad, &home, Some(&moved), true),
+                "{}",
+                bad.display()
+            );
+        }
+        // Case matters on Unix.
+        assert!(safe_to_remove_on(
+            &upper(&moved.join("Android").join("Sdk")),
+            &home,
+            Some(&moved),
+            false
+        ));
+        assert!(safe_to_remove_on(
+            &moved.join("Jidr").join("data"),
+            &home,
+            Some(&moved),
+            true
+        ));
+    }
+
+    #[test]
+    fn a_top_level_folder_is_refused() {
+        // `/usr` on Unix, `C:\Windows` on Windows: the drive isn't a level.
+        let home = std::env::temp_dir().join("me");
+        let top = std::env::temp_dir()
+            .ancestors()
+            .last()
+            .map(|r| r.join("Windows"))
+            .unwrap_or_default();
+        assert!(!safe_to_remove(&top, &home, None), "{}", top.display());
     }
 
     #[test]
@@ -458,13 +556,14 @@ mod tests {
                 r"C:\Users\me\.android\avd",
                 r"C:\Users\me\Android\Sdk",
             ] {
-                assert!(!safe_to_remove(Path::new(bad), home), "{bad}");
+                assert!(!safe_to_remove(Path::new(bad), home, None), "{bad}");
             }
             assert!(safe_to_remove(
                 Path::new(r"C:\Users\me\AppData\Local\Jidr\cache"),
-                home
+                home,
+                None
             ));
         }
-        assert!(!safe_to_remove(Path::new(r"relative\Jidr"), home));
+        assert!(!safe_to_remove(Path::new(r"relative\Jidr"), home, None));
     }
 }

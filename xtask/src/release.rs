@@ -77,16 +77,44 @@ fn parse_args(args: &[String]) -> Result<Options> {
     Ok(opts)
 }
 
+/// `--helper` and `--dex` only feed the Windows zip; elsewhere they would be
+/// ignored without a word, so they are an error.
+fn windows_only_options(opts: &Options, windows: bool) -> Result<()> {
+    if !windows {
+        for (option, set) in [("--helper", &opts.helper), ("--dex", &opts.dex)] {
+            if set.is_some() {
+                bail!("{option} is for the Windows zip only (Windows only)");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The release clears `out` before assembling, so a prebuilt file inside it
+/// would be gone by then.
+fn refuse_inside_out(out: &Path, prebuilt: Option<&Path>, option: &str) -> Result<()> {
+    match prebuilt {
+        Some(path) if path.starts_with(out) => bail!(
+            "{option}: {} is inside --out {}, which is cleared first; put it elsewhere",
+            path.display(),
+            out.display()
+        ),
+        _ => Ok(()),
+    }
+}
+
 pub fn run(args: &[String]) -> Result<()> {
     let opts = parse_args(args)?;
     if opts.help {
         println!("{USAGE}");
         return Ok(());
     }
+    let windows = cfg!(windows) && cfg!(target_arch = "x86_64");
+    windows_only_options(&opts, windows)?;
     if cfg!(target_os = "linux") && cfg!(target_arch = "x86_64") {
         return run_linux(&opts);
     }
-    if cfg!(windows) && cfg!(target_arch = "x86_64") {
+    if windows {
         return run_windows(&opts);
     }
     if !cfg!(target_os = "macos") {
@@ -462,6 +490,8 @@ fn run_windows(opts: &Options) -> Result<()> {
         .clone()
         .map(|o| if o.is_absolute() { o } else { root.join(o) })
         .unwrap_or_else(|| target.join("release-artifacts"));
+    refuse_inside_out(&out, helper.as_deref(), "--helper")?;
+    refuse_inside_out(&out, dex.as_deref(), "--dex")?;
     println!("xtask: release {version} (Windows) → {}", out.display());
 
     crate::run(&cargo(), &["build", "--release", "--locked", "-p", "jidr"])?;
@@ -1203,8 +1233,12 @@ fn classify_name(name: &str) -> Option<&'static str> {
     if name.contains("magisk") {
         return Some("Magisk (GPL-3.0, downloaded at runtime, never bundled)");
     }
-    // Windows spellings: `adb.exe`, `AdbWinApi.dll`, `qemu-system-x86_64.exe`.
-    let tool = name.strip_suffix(".exe").unwrap_or(name);
+    // Windows spellings: `adb.exe`, `sdkmanager.bat`, `AdbWinApi.dll`,
+    // `qemu-system-x86_64.exe`.
+    let tool = [".exe", ".bat", ".cmd"]
+        .iter()
+        .find_map(|ext| name.strip_suffix(ext))
+        .unwrap_or(name);
     if SDK_TOOLS.contains(&tool)
         || name.starts_with("qemu-system")
         || name.starts_with("libqemu")
@@ -1232,7 +1266,7 @@ fn classify_name(name: &str) -> Option<&'static str> {
 fn classify_content(head: &[u8]) -> Option<&'static str> {
     let starts = |magic: &[u8]| head.starts_with(magic);
     if starts(b"\x7fELF") {
-        return Some("ELF binary (Android/Linux code has no place in the macOS app)");
+        return Some("ELF binary (Android/Linux code, outside helper/<arch>/jidr-helper)");
     }
     if starts(b"MZ") {
         return Some("Windows executable or DLL (PE)");
@@ -1329,6 +1363,37 @@ mod tests {
     }
 
     #[test]
+    fn helper_and_dex_are_errors_off_windows() {
+        let opts = |helper: Option<&str>, dex: Option<&str>| Options {
+            helper: helper.map(PathBuf::from),
+            dex: dex.map(PathBuf::from),
+            ..Options::default()
+        };
+        let err = windows_only_options(&opts(Some("h"), None), false).unwrap_err();
+        assert!(err.to_string().contains("--helper"), "{err}");
+        let err = windows_only_options(&opts(None, Some("d")), false).unwrap_err();
+        assert!(err.to_string().contains("--dex"), "{err}");
+        assert!(windows_only_options(&opts(None, None), false).is_ok());
+        assert!(windows_only_options(&opts(Some("h"), Some("d")), true).is_ok());
+    }
+
+    #[test]
+    fn a_prebuilt_file_inside_out_is_refused() {
+        let out = Path::new("/w/windows-helper");
+        let err = refuse_inside_out(
+            out,
+            Some(Path::new("/w/windows-helper/x86_64/jidr-helper")),
+            "--helper",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("--helper"), "{err}");
+        assert!(
+            refuse_inside_out(out, Some(Path::new("/w/dist-helper/jidr-helper")), "--dex").is_ok()
+        );
+        assert!(refuse_inside_out(out, None, "--dex").is_ok());
+    }
+
+    #[test]
     fn forbidden_names() {
         for name in [
             "magisk.apk",
@@ -1338,6 +1403,9 @@ mod tests {
             "adb",
             "adb.exe",
             "emulator.exe",
+            "sdkmanager.bat",
+            "avdmanager.bat",
+            "sdkmanager.cmd",
             "adbwinapi.dll",
             "adbwinusbapi.dll",
             "qemu-system-x86_64.exe",
@@ -1417,6 +1485,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(app.join("Resources/classes.dex"), b"dex\n035").unwrap();
+        // Unix only: creating a symlink on Windows needs Developer Mode.
         #[cfg(unix)]
         std::os::unix::fs::symlink("/Applications", tmp.join("Applications")).unwrap();
         let found = scan_tree(&tmp).unwrap();

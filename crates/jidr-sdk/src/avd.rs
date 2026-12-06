@@ -652,7 +652,8 @@ pub fn rewrite_avd_refs(text: &str, src: &str, dst: &str) -> String {
         };
         let rewritten = match body.split_once('=') {
             Some((k, v)) if matches!(k.trim(), "avd.name" | "avd.id") && v.trim() == src => {
-                format!("{}= {dst}", k)
+                // Keep a CRLF file's `\r`.
+                format!("{k}= {dst}{}", &v[v.trim_end().len()..])
             }
             Some((k, v)) => format!("{k}={}", rewrite_segment(v, &from, &to)),
             None => body.to_string(),
@@ -937,6 +938,15 @@ other.src.avd.like = /h/avd/src.avd.bak/x
         assert_eq!(r(r"C:\a\src.avd"), "p = C:\\a\\dst.avd\n");
         assert_eq!(r(r"C:\a\xsrc.avd\f"), "p = C:\\a\\xsrc.avd\\f\n");
         assert_eq!(r(r"C:\a\src.avd.bak\f"), "p = C:\\a\\src.avd.bak\\f\n");
+        // CRLF files keep their `\r` on every rewritten line.
+        assert_eq!(
+            rewrite_avd_refs(
+                "avd.name = src\r\navd.id=src\r\np = C:\\a\\src.avd\\f\r\n",
+                "src",
+                "dst"
+            ),
+            "avd.name = dst\r\navd.id= dst\r\np = C:\\a\\dst.avd\\f\r\n"
+        );
     }
 
     /// A used AVD with a saved snapshot, the quick-boot one, locks and tags.

@@ -251,7 +251,7 @@ jobs:
     # the zip's. It waits for the Windows job but runs whether or not it
     # succeeded; macOS and Linux must both have succeeded, as before.
     needs: [macos-arm64, linux-x86_64, windows-x86_64]
-    if: ${{ always() && needs.macos-arm64.result == 'success' && needs.linux-x86_64.result == 'success' }}
+    if: ${{ !cancelled() && needs.macos-arm64.result == 'success' && needs.linux-x86_64.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
