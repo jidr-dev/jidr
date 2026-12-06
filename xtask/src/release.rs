@@ -147,7 +147,7 @@ pub fn run(args: &[String]) -> Result<()> {
         &out.join(&mcpb_name),
         &version,
     )?;
-    std::os::unix::fs::symlink("/Applications", staging.join("Applications"))
+    symlink("/Applications", &staging.join("Applications"))
         .context("linking /Applications into the DMG")?;
 
     let dmg_name = format!("Jidr-{version}-arm64.dmg");
@@ -637,9 +637,9 @@ fn assemble_deb(
     linux_binaries(bin, helper, dex, &lib)?;
     std::fs::create_dir_all(dir.join("usr/bin"))?;
     for name in ["jidr", "jidr-gui"] {
-        std::os::unix::fs::symlink(
-            format!("../lib/jidr/{name}"),
-            dir.join("usr/bin").join(name),
+        symlink(
+            &format!("../lib/jidr/{name}"),
+            &dir.join("usr/bin").join(name),
         )
         .with_context(|| format!("linking /usr/bin/{name}"))?;
     }
@@ -721,6 +721,33 @@ fn tempdir_in_target() -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// Symlinks `link` to `target`. Only the macOS DMG and Linux packages need
+/// it, and they are only built on Unix.
+#[cfg(unix)]
+fn symlink(target: &str, link: &Path) -> Result<()> {
+    Ok(std::os::unix::fs::symlink(target, link)?)
+}
+
+#[cfg(not(unix))]
+fn symlink(_target: &str, _link: &Path) -> Result<()> {
+    anyhow::bail!("this packaging step needs macOS or Linux")
+}
+
+/// Marks `path` executable (0755). Unix only, like [`symlink`].
+#[cfg(unix)]
+fn make_executable(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    Ok(std::fs::set_permissions(
+        path,
+        std::fs::Permissions::from_mode(0o755),
+    )?)
+}
+
+#[cfg(not(unix))]
+fn make_executable(_path: &Path) -> Result<()> {
+    anyhow::bail!("this packaging step needs macOS or Linux")
+}
+
 /// Bytes in the regular files under `dir` (symlinks not followed).
 fn tree_size(dir: &Path) -> Result<u64> {
     let mut total = 0;
@@ -757,10 +784,7 @@ fn assemble_appdir(
         .context("reading packaging/linux/AppRun")?;
     let apprun = dir.join("AppRun");
     std::fs::write(&apprun, render_version(&template, version, "AppRun")?)?;
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&apprun, std::fs::Permissions::from_mode(0o755))?;
-    }
+    make_executable(&apprun)?;
     copy(
         &root.join(format!("packaging/linux/{LINUX_APP_ID}.desktop")),
         &dir.join(format!("{LINUX_APP_ID}.desktop")),
@@ -1393,6 +1417,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(app.join("Resources/classes.dex"), b"dex\n035").unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink("/Applications", tmp.join("Applications")).unwrap();
         let found = scan_tree(&tmp).unwrap();
         std::fs::remove_dir_all(&tmp).unwrap();
