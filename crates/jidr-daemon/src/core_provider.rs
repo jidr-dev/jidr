@@ -1195,11 +1195,14 @@ impl CommandProvider for CoreProvider {
                     Err(_) => None,
                 };
                 let out = p.output.unwrap_or_else(|| {
-                    self.state.paths.logs.join(format!(
-                        "{}-logs-{}.zip",
-                        d.avd,
-                        chrono::Utc::now().format("%Y%m%d-%H%M%S")
-                    ))
+                    ctx.capture_folder
+                        .clone()
+                        .unwrap_or_else(|| self.state.paths.logs.clone())
+                        .join(format!(
+                            "{}-logs-{}.zip",
+                            d.avd,
+                            chrono::Utc::now().format("%Y%m%d-%H%M%S")
+                        ))
                 });
                 let files = crate::bundle::write_bundle(
                     &out,

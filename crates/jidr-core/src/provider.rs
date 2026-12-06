@@ -153,6 +153,10 @@ pub struct CallCtx {
     pub connection: Option<u64>,
     /// The call came on a remote connection (after `dial`, D53).
     pub remote: bool,
+    /// Where an output with no `path` goes instead of the host's capture
+    /// folders: the transfers folder, on a remote connection with
+    /// `remote_paths: confined` (D53). Also marks the connection as confined.
+    pub capture_folder: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for CallCtx {
@@ -172,6 +176,7 @@ impl CallCtx {
             cancel: Cancel::new(),
             connection: None,
             remote: false,
+            capture_folder: None,
         }
     }
 
@@ -185,6 +190,25 @@ impl CallCtx {
     pub fn remote(mut self, remote: bool) -> Self {
         self.remote = remote;
         self
+    }
+
+    /// The same context, with outputs that name no path going to `dir`.
+    pub fn capture_folder(mut self, dir: Option<PathBuf>) -> Self {
+        self.capture_folder = dir;
+        self
+    }
+
+    /// True on a confined remote connection: it may only touch the transfers
+    /// folder, so its output defaults land there (D53).
+    pub fn confined(&self) -> bool {
+        self.capture_folder.is_some()
+    }
+
+    /// The folder for a default output: the override, else `~/<sub>/Jidr`.
+    pub fn capture_dir(&self, sub: &str) -> PathBuf {
+        self.capture_folder
+            .clone()
+            .unwrap_or_else(|| crate::paths::capture_dir(sub))
     }
 
     pub fn report(&self, fraction: Option<f32>, message: &str) {

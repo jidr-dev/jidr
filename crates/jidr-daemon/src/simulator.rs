@@ -1097,11 +1097,7 @@ impl CommandProvider for SimulatorProvider {
                     return jidr_core::shot::inline_answer(&png, screen.filter(|_| scaled));
                 }
                 let path = p.path.unwrap_or_else(|| {
-                    jidr_core::paths::capture_path(
-                        &jidr_core::paths::capture_dir("Pictures"),
-                        &s.name,
-                        "png",
-                    )
+                    jidr_core::paths::capture_path(&ctx.capture_dir("Pictures"), &s.name, "png")
                 });
                 write_file(&path, &png)?;
                 let (w, h) = jidr_core::shot::png_size(&png).unwrap_or((0, 0));
@@ -1175,7 +1171,11 @@ impl CommandProvider for SimulatorProvider {
                 } else {
                     dest
                 };
-                copy_path(&p.local, &dest)?;
+                let jail = ctx.confined().then_some(Jail {
+                    root: &root,
+                    src: false,
+                });
+                copy_path(&p.local, &dest, jail)?;
                 Ok(json!({ "pushed": p.local, "remote": dest }))
             }
             "simulator.pull_file" => {
@@ -1189,7 +1189,11 @@ impl CommandProvider for SimulatorProvider {
                         p.remote, p.bundle
                     )));
                 }
-                copy_path(&src, &p.local)?;
+                let jail = ctx.confined().then_some(Jail {
+                    root: &root,
+                    src: true,
+                });
+                copy_path(&src, &p.local, jail)?;
                 Ok(json!({ "pulled": src, "local": p.local }))
             }
             "simulator.log" => {
@@ -1732,7 +1736,7 @@ impl SimulatorProvider {
         let s = self.booted(simctl, &p.device).await?;
         let secs = p.max_seconds.unwrap_or(600).clamp(1, 3600);
         let path = p.path.unwrap_or_else(|| {
-            jidr_core::paths::capture_path(&jidr_core::paths::capture_dir("Movies"), &s.name, "mov")
+            jidr_core::paths::capture_path(&ctx.capture_dir("Movies"), &s.name, "mov")
         });
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)
@@ -2250,14 +2254,49 @@ fn inside(root: &Path, remote: &str) -> JidrResult<PathBuf> {
     Ok(root.join(rel))
 }
 
-/// Copies a file or a folder (recursively), creating parent folders.
-fn copy_path(src: &Path, dest: &Path) -> JidrResult<()> {
+/// The end of a copy that is an app's container, for a confined connection:
+/// everything on that end must really (symlinks followed) be inside `root`.
+#[derive(Clone, Copy)]
+struct Jail<'a> {
+    root: &'a Path,
+    /// The container is the source (`pull_file`), else the destination.
+    src: bool,
+}
+
+impl Jail<'_> {
+    fn check(&self, src: &Path, dest: &Path) -> JidrResult<()> {
+        let path = if self.src { src } else { dest };
+        let outside = || JidrError::usage(format!("{} leaves the app's container", path.display()));
+        let root = std::fs::canonicalize(self.root).map_err(|_| outside())?;
+        // The nearest part that exists, resolved; a dangling link is outside.
+        let mut at = path;
+        let real = loop {
+            if at.symlink_metadata().is_ok() {
+                break std::fs::canonicalize(at).map_err(|_| outside())?;
+            }
+            at = at.parent().ok_or_else(outside)?;
+        };
+        if real.starts_with(&root) {
+            Ok(())
+        } else {
+            Err(outside())
+        }
+    }
+}
+
+/// Copies a file or a folder (recursively), creating parent folders. With a
+/// `jail` every file and folder on the container's end is checked first, so
+/// a symlink that leaves the container is `usage`, not followed.
+fn copy_path(src: &Path, dest: &Path, jail: Option<Jail<'_>>) -> JidrResult<()> {
     let err = |p: &Path, e: std::io::Error| JidrError::unexpected(format!("{}: {e}", p.display()));
+    if let Some(j) = jail {
+        j.check(src, dest)?;
+    }
     if src.is_dir() {
         std::fs::create_dir_all(dest).map_err(|e| err(dest, e))?;
         for entry in std::fs::read_dir(src).map_err(|e| err(src, e))? {
             let entry = entry.map_err(|e| err(src, e))?;
-            copy_path(&entry.path(), &dest.join(entry.file_name()))?;
+            copy_path(&entry.path(), &dest.join(entry.file_name()), jail)?;
         }
         return Ok(());
     }
@@ -2942,6 +2981,62 @@ mod tests {
             Path::new("/c/Library/x")
         );
         assert!(inside(root, "../etc/passwd").is_err());
+    }
+
+    /// A symlink inside an app's container that points outside it: a confined
+    /// copy refuses it (D53), an unconfined one follows it as before.
+    #[cfg(unix)]
+    #[test]
+    fn a_confined_copy_refuses_a_symlink_out_of_the_container() {
+        let usage = jidr_core::ErrorCode::Usage;
+        let tmp = tempfile::tempdir().unwrap();
+        let container = tmp.path().join("container");
+        let secret = tmp.path().join("secret");
+        std::fs::create_dir_all(container.join("Documents")).unwrap();
+        std::fs::create_dir_all(&secret).unwrap();
+        std::fs::write(secret.join("key"), "s3cret").unwrap();
+        std::fs::write(container.join("Documents/own.txt"), "mine").unwrap();
+        std::os::unix::fs::symlink(&secret, container.join("Documents/link")).unwrap();
+        std::os::unix::fs::symlink(secret.join("key"), container.join("keylink")).unwrap();
+        let pull = Jail {
+            root: &container,
+            src: true,
+        };
+
+        // Pull a link to a file outside, and a folder holding a link out.
+        let out = tmp.path().join("out");
+        for (remote, local) in [("keylink", "k"), ("Documents", "d")] {
+            let src = inside(&container, remote).unwrap();
+            let e = copy_path(&src, &out.join(local), Some(pull)).unwrap_err();
+            assert_eq!(e.code, usage, "{remote}: {e}");
+        }
+        assert!(!out.join("k").exists());
+
+        // Push through a link that leads out, and through a dangling one.
+        let push = Jail {
+            root: &container,
+            src: false,
+        };
+        let file = tmp.path().join("in.txt");
+        std::fs::write(&file, "x").unwrap();
+        std::os::unix::fs::symlink(secret.join("new"), container.join("dangling")).unwrap();
+        for remote in ["Documents/link/in.txt", "dangling"] {
+            let dest = inside(&container, remote).unwrap();
+            let e = copy_path(&file, &dest, Some(push)).unwrap_err();
+            assert_eq!(e.code, usage, "{remote}: {e}");
+        }
+        assert!(!secret.join("in.txt").exists() && !secret.join("new").exists());
+
+        // Inside the container a confined copy works, new folders included.
+        let own = inside(&container, "Documents/own.txt").unwrap();
+        copy_path(&own, &out.join("own.txt"), Some(pull)).unwrap();
+        let dest = inside(&container, "Documents/new/in.txt").unwrap();
+        copy_path(&file, &dest, Some(push)).unwrap();
+        assert_eq!(std::fs::read_to_string(dest).unwrap(), "x");
+
+        // Unconfined, the link is followed, as before.
+        copy_path(&container.join("keylink"), &out.join("k"), None).unwrap();
+        assert_eq!(std::fs::read_to_string(out.join("k")).unwrap(), "s3cret");
     }
 
     #[test]

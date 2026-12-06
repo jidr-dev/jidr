@@ -311,7 +311,7 @@ impl CommandProvider for PhysicalProvider {
                 }
                 let path = p.path.unwrap_or_else(|| {
                     jidr_core::paths::capture_path(
-                        &jidr_core::paths::capture_dir("Pictures"),
+                        &ctx.capture_dir("Pictures"),
                         phone.display_name(),
                         "png",
                     )
@@ -562,11 +562,7 @@ impl PhysicalProvider {
         let (adb, phone) = self.ready(ctx, &p.device).await?;
         let secs = p.max_seconds.unwrap_or(RECORD_MAX_S).clamp(1, RECORD_MAX_S);
         let path = p.path.unwrap_or_else(|| {
-            jidr_core::paths::capture_path(
-                &jidr_core::paths::capture_dir("Movies"),
-                phone.display_name(),
-                "mp4",
-            )
+            jidr_core::paths::capture_path(&ctx.capture_dir("Movies"), phone.display_name(), "mp4")
         });
         let stop = Arc::new(Notify::new());
         {

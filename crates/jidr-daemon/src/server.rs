@@ -336,6 +336,10 @@ impl Daemon {
             self.audit.command(conn, r, &method);
         }
         let is_remote = remote.is_some();
+        // A confined connection's outputs with no `path` land in the
+        // transfers folder (D53).
+        let capture = (is_remote && self.state.settings().remote_paths == RemotePaths::Confined)
+            .then(|| self.state.paths.transfers_dir());
         // Any command naming a device is activity on it (auto-hibernate).
         if let Some(sel) = params.get("device").and_then(Value::as_str)
             && let Ok(d) = self.state.device(sel).await
@@ -365,7 +369,10 @@ impl Daemon {
             if !spec.long_running {
                 return provider
                     .call(
-                        &CallCtx::new(daemon).on_connection(conn).remote(is_remote),
+                        &CallCtx::new(daemon)
+                            .on_connection(conn)
+                            .remote(is_remote)
+                            .capture_folder(capture),
                         &method,
                         params,
                     )
@@ -404,6 +411,7 @@ impl Daemon {
                 cancel,
                 connection: Some(conn),
                 remote: is_remote,
+                capture_folder: capture,
             };
             let jobs = self.jobs.clone();
             daemon.emit(

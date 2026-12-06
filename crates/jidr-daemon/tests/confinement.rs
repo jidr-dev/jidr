@@ -8,6 +8,7 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use common::{Conn, Harness};
+use jidr_testkit::{Call, Reply, install_fake_fn};
 use serde_json::{Value, json};
 
 const DIAL: &str = r#"{"jsonrpc":"2.0","method":"dial","params":{"ssh_client":"10.0.0.2 5000 22","ssh_connection":"10.0.0.2 5000 10.0.0.1 22"}}"#;
@@ -208,5 +209,55 @@ async fn file_sync_start_is_refused_on_a_remote_connection() {
             .contains("not available on remote hosts"),
         "{r}"
     );
+    h.stop().await;
+}
+
+/// adb with one ready phone that answers a screenshot.
+fn phone_adb(h: &Harness) {
+    let dir = h.tmp.path().join("studio/platform-tools");
+    install_fake_fn(&dir, "adb", |call: &Call, reply: &mut Reply| {
+        match (call.arg(0), call.arg(1)) {
+            ("devices", _) => reply.out(
+                "List of devices attached\nR5CT1234ABC device usb:1-1 product:shiba model:Pixel_8 device:shiba transport_id:3\n\n",
+            ),
+            ("exec-out", _) => reply.out(
+                b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x04\x38\x00\x00\x09\x60rest",
+            ),
+            ("shell", "getprop") => reply.out("[ro.product.model]: [Pixel 8]\n"),
+            ("shell", cmd) => reply.out(format!("ran: {cmd}\n")),
+            _ => {}
+        }
+        0
+    })
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_remote_output_with_no_path_lands_in_the_transfers_folder() {
+    let h = Harness::start().await;
+    phone_adb(&h);
+    let mut c = remote(&h).await;
+    let dir = h.paths.transfers_dir();
+    assert!(
+        !dir.exists(),
+        "the first upload makes the folder, not this test"
+    );
+
+    let shot = c
+        .ok("physical.screenshot", json!({ "device": "R5CT1234ABC" }))
+        .await;
+    let path = PathBuf::from(shot["path"].as_str().unwrap());
+    assert!(path.starts_with(&dir), "{shot}");
+    assert!(std::fs::read(&path).unwrap().starts_with(b"\x89PNG"));
+
+    // `inline` still answers in the reply and writes nothing.
+    let inline = c
+        .ok(
+            "physical.screenshot",
+            json!({ "device": "R5CT1234ABC", "inline": true }),
+        )
+        .await;
+    assert!(inline.get("path").is_none(), "{inline}");
+
     h.stop().await;
 }
