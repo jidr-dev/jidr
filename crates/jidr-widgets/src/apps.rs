@@ -41,11 +41,13 @@ pub struct PackageParams {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        CommandSpec::new::<InspectParams>("app.inspect", "Package name of an APK on this machine"),
+        CommandSpec::new::<InspectParams>("app.inspect", "Package name of an APK on this machine")
+            .path_in("apk"),
         CommandSpec::new::<LaunchParams>(
             "app.launch",
             "Launch an installed app by package (or APK)",
-        ),
+        )
+        .path_in("apk"),
         CommandSpec::new::<PackageParams>("app.uninstall", "Uninstall an app and its data")
             .destructive()
             .locks_device(),

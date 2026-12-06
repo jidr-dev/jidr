@@ -32,7 +32,7 @@ Each release also publishes Jidr to the [MCP Registry](https://registry.modelcon
 
 | Tool | Hints | What it does |
 |---|---|---|
-| `command_list {prefix?}` | read-only | Every Jidr command with its params schema and flags |
+| `command_list {prefix?}` | read-only | Every Jidr command with its params schema, flags and declared path params |
 | `command_run {command, params, timeout_s?}` | may be destructive | Runs any command; long-running ones (boot, image install) are waited for, up to `timeout_s` (900 s), then returned as a job |
 | `pool_get {base, ttl_s?, timeout_s?}` | interacts | A throwaway device of your own: a copy-on-write clone of a base, resumed from its snapshot in seconds. Returns `{lease, device, serial, connect}`. Without `ttl_s` the lease lasts as long as this MCP session, plus 2 minutes |
 | `pool_release {lease \| device}` | destructive (your clone only) | Gives the clone back: it is stopped and deleted |
@@ -67,7 +67,7 @@ Every tool carries `readOnlyHint`, `destructiveHint`, `idempotentHint` and `open
 Use a device of your own, never the user's (for example not `emulator-5554`):
 
 - **iOS:** `simulator_lease` gives each session its own simulator; use its `udid` for everything (`command_run simulator.install {device, app}`, `simulator.launch {device, bundle}`, then screenshot → tap → ui_dump) and call `simulator_release` when done. Never drive simulators you didn't lease; the user's are theirs.
-- **Throwaway:** `pool_get {base}` (bases: `command_run base.list`; a person makes one with `jidr base create <device> <name>`). Use the returned `serial` with adb, Flutter or Gradle, and call `pool_release` when done. If the session ends without it, the daemon deletes the clone 2 minutes later. For long tasks pass `ttl_s` and extend it with `command_run pool.renew`.
+- **Throwaway:** `pool_get {base}` (bases: `command_run base.list`; a person makes one with `jidr base create <device> <name>`). Use the returned `serial` with adb, Flutter or Gradle, and call `pool_release` when done. If the session ends without it, the daemon deletes the clone 2 minutes later. For long tasks pass `ttl_s` and extend it with `command_run pool.renew`. Leases survive a reconnect: if your MCP session lost its connection, call `command_run pool.renew {lease}` (or `simulator.renew {lease}`) **without `ttl_s`** within the 2 minutes; the lease moves to your new connection. It's `busy` while the old connection is still open.
 - **Persistent:** `command_run device.create {name, image, profile: "agent-lean"}` (about 4 GB of host RAM instead of ~7.6 GB) and `device.start`; hibernate it with `device.hibernate` when idle.
 - **Full machine:** `pool_get` waits up to `timeout_s` (120 s) for room in the host RAM budget, then fails with `resource_exhausted`. `device.start` fails with it at once; its `data.devices` says what uses the RAM and `data.hibernate_candidates` which running devices are idle longest. Hibernate or release your own devices, or wait; don't hibernate the user's. Booted iOS simulators count against the same budget, at the larger of 1 GB slim or 4 GB stock and what they really use (D51), so a lease past it fails with `resource_exhausted` too; that's one reason `simulator_lease` slims by default.
 

@@ -10,7 +10,9 @@ use jidr_adb::{Adb, InstallOptions};
 use jidr_core::provider::{
     CallCtx, CommandProvider, CommandSpec, DaemonContext, DeviceParams, NoParams, parse_params,
 };
-use jidr_core::{Device, ImageRef, JidrError, JidrResult, LaunchPrefs, RootMode, RootState};
+use jidr_core::{
+    Device, ImageRef, JidrError, JidrResult, LaunchPrefs, RemotePaths, RootMode, RootState,
+};
 use jidr_sdk::{
     AvdSpec, CatalogFilter, ConsentStore, Fetcher, Repository, Sdk, SdkSet, profiles, repo,
 };
@@ -88,6 +90,14 @@ pub struct SettingsParams {
     /// Hibernate running devices idle this many minutes; 0 = off.
     #[serde(default)]
     pub auto_hibernate_minutes: Option<u32>,
+    /// Which paths remote connections may name: `confined` (the transfers
+    /// folder only, the default) or `trusted` (D53).
+    #[serde(default)]
+    pub remote_paths: Option<RemotePaths>,
+    /// Largest size of the transfers folder in MB (finished files and open
+    /// uploads), at least 1 (default 8192) (D53).
+    #[serde(default)]
+    pub transfers_max_mb: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -956,23 +966,28 @@ impl CommandProvider for CoreProvider {
                 "gRPC endpoint, token and adb serial of a running device",
             ),
             CommandSpec::new::<InstallParams>("file.install", "Install an APK on a running device")
-                .locks_device(),
+                .locks_device()
+                .path_in("apk"),
             CommandSpec::new::<PushParams>(
                 "file.push",
                 "Copy a file to a running device (default /sdcard/Download/)",
-            ),
-            CommandSpec::new::<PullParams>("file.pull", "Copy a file from a running device"),
+            )
+            .path_in("local"),
+            CommandSpec::new::<PullParams>("file.pull", "Copy a file from a running device")
+                .path_out("local"),
             CommandSpec::new::<LogcatDumpParams>("logcat.dump", "Dump the device log"),
             CommandSpec::new::<DeviceParams>("logcat.clear", "Clear the device log"),
             CommandSpec::new::<LogsParams>(
                 "device.logs",
                 "Zip a device's settings, emulator and crash logs and logcat for a bug report",
-            ),
+            )
+            .path_out("output"),
             CommandSpec::new::<NoParams>("cache.list", "Files in the download cache (by SHA-256)"),
             CommandSpec::new::<CacheImportParams>(
                 "cache.import",
                 "Add a local file to the download cache (offline Magisk, D30)",
-            ),
+            )
+            .path_in("path"),
             CommandSpec::new::<CachePruneParams>(
                 "cache.prune",
                 "Delete cached downloads (they're downloaded again when needed)",
@@ -1081,6 +1096,14 @@ impl CommandProvider for CoreProvider {
                 {
                     return Err(JidrError::usage("budget_percent must be 10–100"));
                 }
+                if ctx.remote && (p.remote_paths.is_some() || p.transfers_max_mb.is_some()) {
+                    return Err(JidrError::usage(
+                        "remote_paths and transfers_max_mb can't be changed on a remote connection; change them on the server",
+                    ));
+                }
+                if p.transfers_max_mb == Some(0) {
+                    return Err(JidrError::usage("transfers_max_mb must be at least 1"));
+                }
                 json(self.state.update_settings(|s| {
                     if let Some(b) = p.budget_percent {
                         s.budget_percent = b;
@@ -1093,6 +1116,12 @@ impl CommandProvider for CoreProvider {
                     }
                     if let Some(q) = p.quick_boot {
                         s.quick_boot = q;
+                    }
+                    if let Some(r) = p.remote_paths {
+                        s.remote_paths = r;
+                    }
+                    if let Some(m) = p.transfers_max_mb {
+                        s.transfers_max_mb = m;
                     }
                 })?)
             }
@@ -1167,11 +1196,14 @@ impl CommandProvider for CoreProvider {
                     Err(_) => None,
                 };
                 let out = p.output.unwrap_or_else(|| {
-                    self.state.paths.logs.join(format!(
-                        "{}-logs-{}.zip",
-                        d.avd,
-                        chrono::Utc::now().format("%Y%m%d-%H%M%S")
-                    ))
+                    ctx.capture_folder
+                        .clone()
+                        .unwrap_or_else(|| self.state.paths.logs.clone())
+                        .join(format!(
+                            "{}-logs-{}.zip",
+                            d.avd,
+                            chrono::Utc::now().format("%Y%m%d-%H%M%S")
+                        ))
                 });
                 let files = crate::bundle::write_bundle(
                     &out,

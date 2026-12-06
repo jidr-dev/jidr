@@ -32,7 +32,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use jidr_core::process::NoConsole;
 use jidr_core::provider::{
-    CallCtx, CommandProvider, CommandSpec, DaemonContext, NoParams, parse_params,
+    CallCtx, CommandProvider, CommandSpec, DaemonContext, NoParams, PathNote, parse_params,
 };
 use jidr_core::{
     JidrError, JidrResult, SimConnectInfo, SimDeviceTypeInfo, SimHolder, SimLease, SimRuntimeInfo,
@@ -46,6 +46,7 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::budget::DeviceUse;
+use crate::leases::Renewal;
 use crate::sim_runner::{KeyAction, to_points};
 use crate::state::State;
 
@@ -132,6 +133,18 @@ pub struct ReleaseParams {
     /// Or the leased simulator's UDID or name.
     #[serde(default)]
     pub device: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RenewParams {
+    /// The lease id from `simulator.lease`.
+    pub lease: Uuid,
+    /// New lifetime from now, in seconds (default 2 h for a TTL lease).
+    /// Without it, a connection lease in its grace period moves to this
+    /// connection.
+    #[serde(default)]
+    pub ttl_s: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -697,6 +710,49 @@ impl SimHub {
         }
     }
 
+    /// Renews lease `id` for connection `conn` by the rules of
+    /// [`crate::leases::renewal`] (D53). Simulator leases are separate from
+    /// the pool's (D50); only the rules are shared.
+    pub fn renew(
+        &self,
+        id: Uuid,
+        ttl: Option<Duration>,
+        conn: Option<u64>,
+        now: DateTime<Utc>,
+    ) -> JidrResult<SimLease> {
+        let mut o = lock(&self.owned);
+        let l = o
+            .leases
+            .iter_mut()
+            .find(|l| l.id == id)
+            .ok_or_else(|| JidrError::not_found(format!("no simulator lease {id}")))?;
+        let holder = match l.holder {
+            SimHolder::Connection { id } => Some(id),
+            SimHolder::Ttl => None,
+        };
+        match crate::leases::renewal(holder, l.expires_at.is_some(), conn, ttl.is_some()) {
+            Renewal::Keep => return Ok(l.clone()),
+            Renewal::Extend => {
+                let ttl = ttl.unwrap_or(DEFAULT_TTL);
+                l.expires_at = Some(now + chrono::Duration::from_std(ttl).unwrap_or_default());
+            }
+            Renewal::Rebind => {
+                if let Some(conn) = conn {
+                    l.holder = SimHolder::Connection { id: conn };
+                    l.expires_at = None;
+                }
+            }
+            Renewal::Busy => {
+                return Err(JidrError::busy(format!(
+                    "simulator lease {id} is held by a connection that is still open"
+                )));
+            }
+        }
+        let l = l.clone();
+        self.save(&o);
+        Ok(l)
+    }
+
     /// Leases due for release as of `now`.
     pub fn expired(&self, now: DateTime<Utc>) -> Vec<SimLease> {
         lock(&self.owned)
@@ -768,6 +824,10 @@ pub fn specs() -> Vec<CommandSpec> {
             "simulator.release",
             "End a simulator lease: the simulator is shut down and deleted",
         ),
+        CommandSpec::new::<RenewParams>(
+            "simulator.renew",
+            "Extend a simulator lease. Without ttl_s, a connection lease in its grace period moves to this connection (busy while its connection is open)",
+        ),
         CommandSpec::new::<NoParams>("simulator.leases", "Simulator leases"),
         CommandSpec::new::<CloneParams>(
             "simulator.clone",
@@ -801,12 +861,14 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new::<ScreenshotParams>(
             "simulator.screenshot",
             "Save a PNG of a simulator's screen, or return it inline",
-        ),
+        )
+        .path_out("path"),
         CommandSpec::new::<RecordParams>(
             "simulator.record",
             "Record a simulator's screen (QuickTime, H.264) until simulator.record_stop or max_seconds",
         )
-        .long_running(),
+        .long_running()
+        .path_out("path"),
         CommandSpec::new::<SimParams>(
             "simulator.record_stop",
             "Stop a simulator's screen recording and save it",
@@ -814,7 +876,9 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new::<InstallParams>(
             "simulator.install",
             "Install a simulator build (.app, or a .zip holding one)",
-        ),
+        )
+        .path_in("app")
+        .path_note(PathNote::MayBeFolder),
         CommandSpec::new::<BundleParams>("simulator.uninstall", "Uninstall an app"),
         CommandSpec::new::<SimParams>("simulator.apps", "Installed apps"),
         CommandSpec::new::<LaunchParams>("simulator.launch", "Launch an app"),
@@ -822,18 +886,21 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new::<PushFileParams>(
             "simulator.push_file",
             "Copy a file into an app's data container (default Documents/)",
-        ),
+        )
+        .path_in("local"),
         CommandSpec::new::<PullFileParams>(
             "simulator.pull_file",
             "Copy a file out of an app's data container",
-        ),
+        )
+        .path_out("local"),
         CommandSpec::new::<LogParams>("simulator.log", "Recent lines of a simulator's log"),
         CommandSpec::new::<UrlParams>("simulator.open_url", "Open a URL or deep link"),
         CommandSpec::new::<LocationParams>("simulator.location_set", "Set the simulated location"),
         CommandSpec::new::<RouteParams>(
             "simulator.location_route",
             "Move along a route (GPX/KML file or points) at a speed",
-        ),
+        )
+        .path_in("file"),
         CommandSpec::new::<SimParams>(
             "simulator.location_clear",
             "Stop a route and clear the simulated location",
@@ -865,11 +932,13 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new::<MediaParams>(
             "simulator.add_media",
             "Add photos, videos or contacts",
-        ),
+        )
+        .path_in("files"),
         CommandSpec::new::<CertParams>(
             "simulator.trust_cert",
             "Trust a CA certificate (for a debugging proxy)",
-        ),
+        )
+        .path_in("cert"),
         CommandSpec::new::<SimParams>(
             "simulator.input_prepare",
             "Start the XCTest input runner on a booted simulator (built once per Xcode version; tap and friends start it on demand)",
@@ -993,6 +1062,15 @@ impl CommandProvider for SimulatorProvider {
                 };
                 self.state.release_simulator(id).await
             }
+            "simulator.renew" => {
+                let p: RenewParams = parse_params(params)?;
+                to_value(hub.renew(
+                    p.lease,
+                    p.ttl_s.map(Duration::from_secs),
+                    ctx.connection,
+                    Utc::now(),
+                )?)
+            }
             "simulator.leases" => {
                 parse_params::<NoParams>(params)?;
                 to_value(hub.leases())
@@ -1088,11 +1166,7 @@ impl CommandProvider for SimulatorProvider {
                     return jidr_core::shot::inline_answer(&png, screen.filter(|_| scaled));
                 }
                 let path = p.path.unwrap_or_else(|| {
-                    jidr_core::paths::capture_path(
-                        &jidr_core::paths::capture_dir("Pictures"),
-                        &s.name,
-                        "png",
-                    )
+                    jidr_core::paths::capture_path(&ctx.capture_dir("Pictures"), &s.name, "png")
                 });
                 write_file(&path, &png)?;
                 let (w, h) = jidr_core::shot::png_size(&png).unwrap_or((0, 0));
@@ -1166,7 +1240,11 @@ impl CommandProvider for SimulatorProvider {
                 } else {
                     dest
                 };
-                copy_path(&p.local, &dest)?;
+                let jail = ctx.confined().then_some(Jail {
+                    root: &root,
+                    src: false,
+                });
+                copy_path(&p.local, &dest, jail)?;
                 Ok(json!({ "pushed": p.local, "remote": dest }))
             }
             "simulator.pull_file" => {
@@ -1180,7 +1258,11 @@ impl CommandProvider for SimulatorProvider {
                         p.remote, p.bundle
                     )));
                 }
-                copy_path(&src, &p.local)?;
+                let jail = ctx.confined().then_some(Jail {
+                    root: &root,
+                    src: true,
+                });
+                copy_path(&src, &p.local, jail)?;
                 Ok(json!({ "pulled": src, "local": p.local }))
             }
             "simulator.log" => {
@@ -1723,7 +1805,7 @@ impl SimulatorProvider {
         let s = self.booted(simctl, &p.device).await?;
         let secs = p.max_seconds.unwrap_or(600).clamp(1, 3600);
         let path = p.path.unwrap_or_else(|| {
-            jidr_core::paths::capture_path(&jidr_core::paths::capture_dir("Movies"), &s.name, "mov")
+            jidr_core::paths::capture_path(&ctx.capture_dir("Movies"), &s.name, "mov")
         });
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)
@@ -2241,14 +2323,49 @@ fn inside(root: &Path, remote: &str) -> JidrResult<PathBuf> {
     Ok(root.join(rel))
 }
 
-/// Copies a file or a folder (recursively), creating parent folders.
-fn copy_path(src: &Path, dest: &Path) -> JidrResult<()> {
+/// The end of a copy that is an app's container, for a confined connection:
+/// everything on that end must really (symlinks followed) be inside `root`.
+#[derive(Clone, Copy)]
+struct Jail<'a> {
+    root: &'a Path,
+    /// The container is the source (`pull_file`), else the destination.
+    src: bool,
+}
+
+impl Jail<'_> {
+    fn check(&self, src: &Path, dest: &Path) -> JidrResult<()> {
+        let path = if self.src { src } else { dest };
+        let outside = || JidrError::usage(format!("{} leaves the app's container", path.display()));
+        let root = std::fs::canonicalize(self.root).map_err(|_| outside())?;
+        // The nearest part that exists, resolved; a dangling link is outside.
+        let mut at = path;
+        let real = loop {
+            if at.symlink_metadata().is_ok() {
+                break std::fs::canonicalize(at).map_err(|_| outside())?;
+            }
+            at = at.parent().ok_or_else(outside)?;
+        };
+        if real.starts_with(&root) {
+            Ok(())
+        } else {
+            Err(outside())
+        }
+    }
+}
+
+/// Copies a file or a folder (recursively), creating parent folders. With a
+/// `jail` every file and folder on the container's end is checked first, so
+/// a symlink that leaves the container is `usage`, not followed.
+fn copy_path(src: &Path, dest: &Path, jail: Option<Jail<'_>>) -> JidrResult<()> {
     let err = |p: &Path, e: std::io::Error| JidrError::unexpected(format!("{}: {e}", p.display()));
+    if let Some(j) = jail {
+        j.check(src, dest)?;
+    }
     if src.is_dir() {
         std::fs::create_dir_all(dest).map_err(|e| err(dest, e))?;
         for entry in std::fs::read_dir(src).map_err(|e| err(src, e))? {
             let entry = entry.map_err(|e| err(src, e))?;
-            copy_path(&entry.path(), &dest.join(entry.file_name()))?;
+            copy_path(&entry.path(), &dest.join(entry.file_name()), jail)?;
         }
         return Ok(());
     }
@@ -2922,6 +3039,63 @@ mod tests {
     }
 
     #[test]
+    fn a_simulator_lease_in_grace_is_rebound_and_a_ttl_renew_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = || {
+            SimHub::load(
+                dir.path().join("simulators.json"),
+                dir.path().join("cache"),
+                dir.path().join("logs"),
+            )
+        };
+        let hub = load();
+        let now = Utc::now();
+        let id = Uuid::new_v4();
+        hub.add_lease(SimLease {
+            id,
+            udid: "A".into(),
+            holder: SimHolder::Connection { id: 7 },
+            expires_at: None,
+            created_at: now,
+        });
+        let busy = hub.renew(id, None, Some(8), now).unwrap_err();
+        assert_eq!(busy.code, jidr_core::ErrorCode::Busy);
+        assert_eq!(
+            hub.renew(id, None, Some(7), now).unwrap().holder,
+            SimHolder::Connection { id: 7 }
+        );
+        hub.disconnected(7, now);
+        // With `ttl_s` an in-grace lease keeps the TTL behaviour.
+        let r = hub
+            .renew(id, Some(Duration::from_secs(600)), Some(8), now)
+            .unwrap();
+        assert_eq!(r.holder, SimHolder::Connection { id: 7 });
+        assert_eq!(r.expires_at, Some(now + chrono::Duration::seconds(600)));
+        hub.disconnected(7, now);
+        // Without it the lease moves to the caller, and survives the old grace.
+        let r = hub.renew(id, None, Some(8), now).unwrap();
+        assert_eq!(r.holder, SimHolder::Connection { id: 8 });
+        assert_eq!(r.expires_at, None);
+        assert!(hub.expired(now + chrono::Duration::days(1)).is_empty());
+        assert_eq!(
+            load().leases().pop().unwrap().holder,
+            SimHolder::Ttl,
+            "after a restart it is a TTL lease"
+        );
+        hub.disconnected(8, now);
+        assert_eq!(hub.expired(now + chrono::Duration::seconds(121)).len(), 1);
+        let ttl = load().leases().pop().unwrap();
+        let r = load().renew(ttl.id, None, Some(9), now).unwrap();
+        assert_eq!(r.holder, SimHolder::Ttl, "a TTL lease renews by TTL");
+        assert_eq!(
+            hub.renew(Uuid::new_v4(), None, Some(8), now)
+                .unwrap_err()
+                .code,
+            jidr_core::ErrorCode::NotFound
+        );
+    }
+
+    #[test]
     fn container_paths_stay_inside() {
         let root = Path::new("/c");
         assert_eq!(
@@ -2933,6 +3107,62 @@ mod tests {
             Path::new("/c/Library/x")
         );
         assert!(inside(root, "../etc/passwd").is_err());
+    }
+
+    /// A symlink inside an app's container that points outside it: a confined
+    /// copy refuses it (D53), an unconfined one follows it as before.
+    #[cfg(unix)]
+    #[test]
+    fn a_confined_copy_refuses_a_symlink_out_of_the_container() {
+        let usage = jidr_core::ErrorCode::Usage;
+        let tmp = tempfile::tempdir().unwrap();
+        let container = tmp.path().join("container");
+        let secret = tmp.path().join("secret");
+        std::fs::create_dir_all(container.join("Documents")).unwrap();
+        std::fs::create_dir_all(&secret).unwrap();
+        std::fs::write(secret.join("key"), "s3cret").unwrap();
+        std::fs::write(container.join("Documents/own.txt"), "mine").unwrap();
+        std::os::unix::fs::symlink(&secret, container.join("Documents/link")).unwrap();
+        std::os::unix::fs::symlink(secret.join("key"), container.join("keylink")).unwrap();
+        let pull = Jail {
+            root: &container,
+            src: true,
+        };
+
+        // Pull a link to a file outside, and a folder holding a link out.
+        let out = tmp.path().join("out");
+        for (remote, local) in [("keylink", "k"), ("Documents", "d")] {
+            let src = inside(&container, remote).unwrap();
+            let e = copy_path(&src, &out.join(local), Some(pull)).unwrap_err();
+            assert_eq!(e.code, usage, "{remote}: {e}");
+        }
+        assert!(!out.join("k").exists());
+
+        // Push through a link that leads out, and through a dangling one.
+        let push = Jail {
+            root: &container,
+            src: false,
+        };
+        let file = tmp.path().join("in.txt");
+        std::fs::write(&file, "x").unwrap();
+        std::os::unix::fs::symlink(secret.join("new"), container.join("dangling")).unwrap();
+        for remote in ["Documents/link/in.txt", "dangling"] {
+            let dest = inside(&container, remote).unwrap();
+            let e = copy_path(&file, &dest, Some(push)).unwrap_err();
+            assert_eq!(e.code, usage, "{remote}: {e}");
+        }
+        assert!(!secret.join("in.txt").exists() && !secret.join("new").exists());
+
+        // Inside the container a confined copy works, new folders included.
+        let own = inside(&container, "Documents/own.txt").unwrap();
+        copy_path(&own, &out.join("own.txt"), Some(pull)).unwrap();
+        let dest = inside(&container, "Documents/new/in.txt").unwrap();
+        copy_path(&file, &dest, Some(push)).unwrap();
+        assert_eq!(std::fs::read_to_string(dest).unwrap(), "x");
+
+        // Unconfined, the link is followed, as before.
+        copy_path(&container.join("keylink"), &out.join("k"), None).unwrap();
+        assert_eq!(std::fs::read_to_string(out.join("k")).unwrap(), "s3cret");
     }
 
     #[test]

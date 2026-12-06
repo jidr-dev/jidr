@@ -135,14 +135,16 @@ impl CommandProvider for RootProvider {
             )
             .locks_device()
             .long_running()
-            .destructive(),
+            .destructive()
+            .path_in("path"),
             CommandSpec::new::<flash::FlashParams>(
                 "file.flash",
                 "Flash a zip: a Magisk or Zygisk module installs and reboots a Full-root device; recovery, Riru and image zips are refused; anything else is copied to /sdcard/Download",
             )
             .locks_device()
             .long_running()
-            .destructive(),
+            .destructive()
+            .path_in("path"),
             CommandSpec::new::<AutoGrantParams>(
                 "root.auto_grant",
                 "Grant every app root without a prompt on a Full-root device (D22, off by default)",
@@ -162,7 +164,8 @@ impl CommandProvider for RootProvider {
                 "Trust a CA certificate (PEM or DER, e.g. Burp's) as a system cert on a running Full-root device; restarts it",
             )
             .locks_device()
-            .long_running(),
+            .long_running()
+            .path_in("path"),
             CommandSpec::new::<DeviceParams>(
                 "root.cacert.list",
                 "The CA certificates Jidr added to a running Full-root device and whether each is trusted",

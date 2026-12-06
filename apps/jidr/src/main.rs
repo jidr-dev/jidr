@@ -1,6 +1,7 @@
 //! `jidr`: the Jidr CLI, daemon and MCP server.
 
 mod cli;
+mod dial;
 mod doctor;
 mod output;
 mod phone;
@@ -38,7 +39,12 @@ fn main() -> ExitCode {
         }
         Cmd::Daemon {
             action: None | Some(DaemonCmd::Run),
-        } => run_daemon(out),
+            server,
+        } => run_daemon(out, *server),
+        Cmd::Daemon {
+            action: Some(DaemonCmd::Dial),
+            ..
+        } => dial::main(),
         Cmd::Shell { script } => shell::main(&cli, script.as_deref(), out),
         _ => match tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -437,6 +443,7 @@ async fn run(cli: Cli, out: Out) -> JidrResult<()> {
 async fn before_connect(paths: &JidrPaths, cmd: &Cmd, out: Out) -> JidrResult<bool> {
     if let Cmd::Daemon {
         action: Some(DaemonCmd::Stop),
+        ..
     } = cmd
     {
         let endpoint = paths.endpoint();
@@ -616,6 +623,7 @@ async fn dispatch(c: &Client, cmd: Cmd, out: Out) -> JidrResult<()> {
         | Cmd::Uninstall { .. }
         | Cmd::Daemon {
             action: None | Some(DaemonCmd::Run | DaemonCmd::Stop),
+            ..
         } => {}
         Cmd::Mcp { .. } | Cmd::Shell { .. } => {
             return Err(JidrError::usage(
@@ -623,7 +631,16 @@ async fn dispatch(c: &Client, cmd: Cmd, out: Out) -> JidrResult<()> {
             ));
         }
         Cmd::Daemon {
+            action: Some(DaemonCmd::Dial),
+            ..
+        } => {
+            return Err(JidrError::usage(
+                "`daemon dial` can't run inside `jidr shell`",
+            ));
+        }
+        Cmd::Daemon {
             action: Some(DaemonCmd::Status),
+            ..
         } => {
             let v = c.call("daemon.status", json!({})).await?;
             out.ok(&v, |v| {
@@ -813,6 +830,8 @@ async fn dispatch(c: &Client, cmd: Cmd, out: Out) -> JidrResult<()> {
                     quick_boot,
                     budget_percent,
                     auto_hibernate_minutes,
+                    remote_paths,
+                    transfers_max_mb,
                 } => {
                     let mut p = Map::new();
                     if let Some(r) = default_root {
@@ -827,12 +846,18 @@ async fn dispatch(c: &Client, cmd: Cmd, out: Out) -> JidrResult<()> {
                     if let Some(m) = auto_hibernate_minutes {
                         p.insert("auto_hibernate_minutes".into(), json!(m));
                     }
+                    if let Some(r) = remote_paths {
+                        p.insert("remote_paths".into(), json!(r.as_str()));
+                    }
+                    if let Some(m) = transfers_max_mb {
+                        p.insert("transfers_max_mb".into(), json!(m));
+                    }
                     c.call("settings.set", Value::Object(p)).await?
                 }
             };
             out.ok(&v, |v| {
                 format!(
-                    "Default root mode: {}\nQuick boot on stop: {}\nRAM budget: {}% of host RAM\nAuto-hibernate: {}",
+                    "Default root mode: {}\nQuick boot on stop: {}\nRAM budget: {}% of host RAM\nAuto-hibernate: {}\nRemote paths: {}\nTransfers folder cap: {} MB",
                     v["default_root_mode"].as_str().unwrap_or("?"),
                     if v["quick_boot"].as_bool().unwrap_or(true) {
                         "on"
@@ -843,7 +868,9 @@ async fn dispatch(c: &Client, cmd: Cmd, out: Out) -> JidrResult<()> {
                     match v["auto_hibernate_minutes"].as_u64() {
                         Some(0) | None => "off".to_string(),
                         Some(m) => format!("after {m} idle minutes"),
-                    }
+                    },
+                    v["remote_paths"].as_str().unwrap_or("confined"),
+                    v["transfers_max_mb"],
                 )
             });
         }
@@ -1605,7 +1632,7 @@ async fn base(c: &Client, out: Out, cmd: BaseCmd) -> JidrResult<()> {
 }
 
 /// `jidr daemon` (run in the foreground; what auto-start spawns).
-fn run_daemon(out: Out) -> u8 {
+fn run_daemon(out: Out, server: bool) -> u8 {
     use tracing_subscriber::EnvFilter;
     let filter = EnvFilter::try_from_env("JIDR_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt()
@@ -1620,7 +1647,7 @@ fn run_daemon(out: Out) -> u8 {
         Err(e) => return out.err(&JidrError::unexpected(format!("tokio runtime: {e}"))),
     };
     let result: JidrResult<()> = rt.block_on(async {
-        let daemon = build_daemon(JidrPaths::discover()?)?;
+        let daemon = build_daemon(JidrPaths::discover()?, server)?;
         daemon.serve(shutdown_signal()).await
     });
     match result {
@@ -1632,11 +1659,12 @@ fn run_daemon(out: Out) -> u8 {
 /// The daemon `jidr daemon` serves: the AOSP backend plus every provider.
 /// Root comes first: boot hooks run in this order, and its hook restores
 /// `adb root`, which the widgets' hook (packet loss, bad DNS) needs.
-fn build_daemon(paths: JidrPaths) -> JidrResult<Arc<jidr_daemon::Daemon>> {
+fn build_daemon(paths: JidrPaths, server: bool) -> JidrResult<Arc<jidr_daemon::Daemon>> {
     jidr_daemon::Daemon::builder(
         jidr_daemon::DaemonConfig::new(paths),
         Arc::new(jidr_backend::AospBackend::new()),
     )
+    .server(server)
     .provider(jidr_root::provider())
     .provider(jidr_widgets::provider())
     .build()
@@ -1723,7 +1751,7 @@ mod tests {
     #[test]
     fn daemon_serves_widget_and_root_commands() {
         let tmp = tempfile::tempdir().unwrap();
-        let daemon = build_daemon(JidrPaths::under(tmp.path())).unwrap();
+        let daemon = build_daemon(JidrPaths::under(tmp.path()), false).unwrap();
         for method in [
             "device.list",
             "gps.set",
@@ -1736,6 +1764,50 @@ mod tests {
         }
     }
 
+    /// A command param named like a path must be declared on its
+    /// `CommandSpec` (D53), so a remote client knows what to upload or fetch.
+    /// A param that has a path-like name but isn't a path goes in
+    /// `NOT_A_PATH`.
+    #[test]
+    fn path_params_are_declared() {
+        const PATH_NAMES: &[&str] = &[
+            "path", "local", "output", "apk", "app", "file", "files", "zip", "cert",
+        ];
+        /// `(command, param)`: named like a path, but not one.
+        const NOT_A_PATH: &[(&str, &str)] = &[
+            // The hash or store file name of an installed certificate.
+            ("root.cacert.remove", "cert"),
+            // A file inside the transfers folder, read or deleted there.
+            ("transfer.read", "path"),
+            ("transfer.delete", "path"),
+        ];
+        let tmp = tempfile::tempdir().unwrap();
+        let daemon = build_daemon(JidrPaths::under(tmp.path()), false).unwrap();
+        let mut missing = Vec::new();
+        for spec in daemon.registry().list() {
+            let props = spec.params.get("properties").and_then(|p| p.as_object());
+            for param in spec.paths.keys() {
+                assert!(
+                    props.is_some_and(|p| p.contains_key(param)),
+                    "{} declares `{param}`, which isn't one of its params",
+                    spec.id
+                );
+            }
+            for name in props.into_iter().flat_map(|p| p.keys()) {
+                if PATH_NAMES.contains(&name.as_str())
+                    && !spec.paths.contains_key(name)
+                    && !NOT_A_PATH.contains(&(spec.id.as_str(), name.as_str()))
+                {
+                    missing.push(format!("{}.{name}", spec.id));
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "path-like params without a declaration (CommandSpec::path_in / path_out, or NOT_A_PATH): {missing:?}"
+        );
+    }
+
     /// docs/control-protocol.md's command reference must match what
     /// `jidr daemon` serves: core, jobs, widgets and root (gap G16; the old
     /// check in jidr-daemon saw only the core). `JIDR_UPDATE_DOCS=1 cargo
@@ -1744,7 +1816,7 @@ mod tests {
     fn protocol_doc_matches_commands_list() {
         use jidr_daemon::protocol_doc::{render, splice};
         let tmp = tempfile::tempdir().unwrap();
-        let daemon = build_daemon(JidrPaths::under(tmp.path())).unwrap();
+        let daemon = build_daemon(JidrPaths::under(tmp.path()), false).unwrap();
         let generated = render(&daemon.registry().list());
         assert!(generated.contains("root.set") && generated.contains("gps.set"));
         let path =

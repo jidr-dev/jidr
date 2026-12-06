@@ -213,7 +213,8 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new::<ScreenshotParams>(
             "physical.screenshot",
             "Save a PNG of a phone's screen (adb screencap), or return it inline",
-        ),
+        )
+        .path_out("path"),
         CommandSpec::new::<PhoneParams>(
             "physical.screen",
             "A phone's screen size in pixels with the current rotation applied: the space physical.tap and physical.swipe use",
@@ -226,17 +227,21 @@ pub fn specs() -> Vec<CommandSpec> {
             "physical.record",
             "Record a phone's screen to MP4 (adb screenrecord) until physical.record_stop or max_seconds",
         )
-        .long_running(),
+        .long_running()
+        .path_out("path"),
         CommandSpec::new::<PhoneParams>(
             "physical.record_stop",
             "Stop a phone's screen recording and save it",
         ),
-        CommandSpec::new::<InstallParams>("physical.install", "Install an APK on a phone"),
+        CommandSpec::new::<InstallParams>("physical.install", "Install an APK on a phone")
+            .path_in("apk"),
         CommandSpec::new::<PushParams>(
             "physical.push",
             "Copy a file to a phone (default /sdcard/Download/)",
-        ),
-        CommandSpec::new::<PullParams>("physical.pull", "Copy a file from a phone"),
+        )
+        .path_in("local"),
+        CommandSpec::new::<PullParams>("physical.pull", "Copy a file from a phone")
+            .path_out("local"),
         CommandSpec::new::<LogcatParams>("physical.logcat", "Dump a phone's log"),
         CommandSpec::new::<ShellParams>(
             "physical.shell",
@@ -306,7 +311,7 @@ impl CommandProvider for PhysicalProvider {
                 }
                 let path = p.path.unwrap_or_else(|| {
                     jidr_core::paths::capture_path(
-                        &jidr_core::paths::capture_dir("Pictures"),
+                        &ctx.capture_dir("Pictures"),
                         phone.display_name(),
                         "png",
                     )
@@ -557,11 +562,7 @@ impl PhysicalProvider {
         let (adb, phone) = self.ready(ctx, &p.device).await?;
         let secs = p.max_seconds.unwrap_or(RECORD_MAX_S).clamp(1, RECORD_MAX_S);
         let path = p.path.unwrap_or_else(|| {
-            jidr_core::paths::capture_path(
-                &jidr_core::paths::capture_dir("Movies"),
-                phone.display_name(),
-                "mp4",
-            )
+            jidr_core::paths::capture_path(&ctx.capture_dir("Movies"), phone.display_name(), "mp4")
         });
         let stop = Arc::new(Notify::new());
         {

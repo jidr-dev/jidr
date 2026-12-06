@@ -142,6 +142,10 @@ pub struct HelloParams {
     /// `cli`, `gui`, `mcp`, …
     #[serde(default)]
     pub client: Option<String>,
+    /// The protocol version the client speaks. A remote connection (after
+    /// `dial`) is matched on this instead of `version` (D53).
+    #[serde(default)]
+    pub protocol: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -149,6 +153,34 @@ pub struct HelloResult {
     pub version: String,
     pub protocol: String,
     pub pid: u32,
+    /// The machine the daemon runs on (D53).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<HostInfo>,
+}
+
+/// Who a daemon is: `hello`'s `host`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct HostInfo {
+    /// Generated on the daemon's first start and kept in its data directory.
+    pub id: uuid::Uuid,
+    pub name: String,
+    pub os: String,
+    pub arch: String,
+    pub version: String,
+}
+
+/// The connection-scoped `dial` notification (no `id`, no answer): marks the
+/// connection as remote, before `hello`, at most once (D53).
+pub const DIAL_METHOD: &str = "dial";
+
+/// `dial` params: the SSH environment of `jidr daemon dial`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DialParams {
+    #[serde(default)]
+    pub ssh_client: Option<String>,
+    #[serde(default)]
+    pub ssh_connection: Option<String>,
 }
 
 #[cfg(test)]

@@ -416,10 +416,11 @@ impl Session {
             Cmd::Shell { .. }
             | Cmd::Mcp { .. }
             | Cmd::Daemon {
-                action: None | Some(DaemonCmd::Run),
+                action: None | Some(DaemonCmd::Run | DaemonCmd::Dial),
+                ..
             } => {
                 return Err(out.err(&JidrError::usage(
-                    "`shell`, `mcp` and `daemon run` can't run inside the shell",
+                    "`shell`, `mcp`, `daemon run` and `daemon dial` can't run inside the shell",
                 )));
             }
             Cmd::Completions { shell } => {
@@ -445,7 +446,8 @@ impl Session {
         let drops_daemon = matches!(
             cmd,
             Cmd::Daemon {
-                action: Some(DaemonCmd::Stop)
+                action: Some(DaemonCmd::Stop),
+                ..
             } | Cmd::Uninstall { .. }
         );
         let r = self.run(cmd, out);

@@ -68,7 +68,7 @@ What to do, in order:
 
 ## With MCP or `jidr call`
 
-With the MCP server (`jidr mcp`), `pool_get {base}` and `pool_release {lease | device}` do the same as the CLI. Without `ttl_s`, the lease lasts as long as your MCP session; if the session ends without a release, the daemon deletes the clone 2 minutes later. Other commands go through `command_run`: `base.list`, `pool.renew`, `device.hibernate`, `host.budget`.
+With the MCP server (`jidr mcp`), `pool_get {base}` and `pool_release {lease | device}` do the same as the CLI. Without `ttl_s`, the lease lasts as long as your MCP session; if the session ends without a release, the daemon deletes the clone 2 minutes later. Other commands go through `command_run`: `base.list`, `pool.renew`, `device.hibernate`, `host.budget`. If your connection to the daemon dropped, `command_run pool.renew {lease}` (for an iOS lease, `simulator.renew {lease}`) without `ttl_s` within those 2 minutes moves the lease to your new connection; with `ttl_s` it only extends the time. `busy` means the old connection is still open, so the lease isn't yours to take.
 
 Every command above is also a protocol command for scripts:
 

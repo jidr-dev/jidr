@@ -73,12 +73,14 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new::<ShotParams>(
             "media.screenshot",
             "Save a PNG of the screen, or return it inline",
-        ),
+        )
+        .path_out("path"),
         CommandSpec::new::<RecordParams>(
             "media.record",
             "Record the screen and the device's audio until media.record_stop or max_seconds: MP4 (H.264, AAC) on macOS, WebM (VP9, Vorbis, up to 180 s) elsewhere",
         )
-        .long_running(),
+        .long_running()
+        .path_out("path"),
         CommandSpec::new::<DeviceParams>(
             "media.record_stop",
             "Stop the screen recording and save it",
@@ -87,10 +89,6 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 pub use jidr_core::paths::capture_path as default_path;
-
-fn home_dir(sub: &str) -> PathBuf {
-    jidr_core::paths::capture_dir(sub)
-}
 
 /// The recording's file type and folder on this host.
 pub fn record_format() -> (&'static str, &'static str) {
@@ -170,9 +168,9 @@ pub async fn call(
                 };
                 return jidr_core::shot::inline_answer(&img.image, screen);
             }
-            let path = p
-                .path
-                .unwrap_or_else(|| default_path(&home_dir("Pictures"), &t.device.name, "png"));
+            let path = p.path.unwrap_or_else(|| {
+                default_path(&ctx.capture_dir("Pictures"), &t.device.name, "png")
+            });
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir).map_err(|e| {
                     JidrError::usage(format!("cannot create {}: {e}", dir.display()))
@@ -196,7 +194,7 @@ pub async fn call(
             let max = Duration::from_secs(p.max_seconds.unwrap_or(3600).max(1));
             let path = p
                 .path
-                .unwrap_or_else(|| default_path(&home_dir(folder), &t.device.name, ext));
+                .unwrap_or_else(|| default_path(&ctx.capture_dir(folder), &t.device.name, ext));
             if path.exists() {
                 return Err(JidrError::usage(format!(
                     "{} already exists",

@@ -1,7 +1,7 @@
 //! Renders the command reference in docs/control-protocol.md from
 //! `commands.list`, so the document can't drift from the code.
 
-use jidr_core::provider::CommandSpec;
+use jidr_core::provider::{CommandSpec, PathDir, PathNote};
 use serde_json::Value;
 
 pub const BEGIN: &str = "<!-- commands:begin (generated from commands.list; JIDR_UPDATE_DOCS=1 cargo nextest run -p jidr protocol_doc) -->";
@@ -125,6 +125,28 @@ pub fn render(specs: &[CommandSpec]) -> String {
                 }
             }
             _ => out.push_str("\nNo params.\n"),
+        }
+        if !s.paths.is_empty() {
+            let paths: Vec<String> = s
+                .paths
+                .iter()
+                .map(|(param, dir)| {
+                    let dir = match dir {
+                        PathDir::In => "in",
+                        PathDir::Out => "out",
+                    };
+                    format!("`{param}` ({dir})")
+                })
+                .collect();
+            out.push_str(&format!("\nPaths: {}", paths.join(", ")));
+            match s.path_note {
+                Some(PathNote::LocalFolder) => {
+                    out.push_str(" · a folder on the daemon's machine, never transferred")
+                }
+                Some(PathNote::MayBeFolder) => out.push_str(" · may be a folder"),
+                None => {}
+            }
+            out.push('\n');
         }
     }
     out
