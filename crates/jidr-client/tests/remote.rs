@@ -3,6 +3,7 @@
 #![cfg(unix)]
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use jidr_client::Client;
 use jidr_client::hosts::Hosts;
@@ -24,7 +25,143 @@ fn client_paths(tmp: &Path) -> JidrPaths {
 }
 
 fn opts(ssh: PathBuf) -> SshOptions {
-    SshOptions { program: Some(ssh) }
+    SshOptions {
+        program: Some(ssh),
+        reconnect_start: Some(Duration::from_millis(50)),
+        reconnect_max: Some(Duration::from_millis(200)),
+    }
+}
+
+/// A daemon, and a client of host `mini` whose fake `ssh` dies when the
+/// returned stop file is created.
+async fn remote_client(tmp: &Path) -> (TestDaemon, Client, PathBuf) {
+    let d = TestDaemon::start(tmp).await.unwrap();
+    let Endpoint::Unix(socket) = d.paths.endpoint() else {
+        panic!("a Unix socket");
+    };
+    let stop = tmp.join("kill-ssh");
+    let ssh = install_fake_ssh(
+        &tmp.join("bin"),
+        FakeSsh::Bridge {
+            socket: &socket,
+            first_line: Some(DIAL),
+            stop_file: Some(&stop),
+        },
+    )
+    .unwrap();
+    let c = Client::connect_host_with(&client_paths(tmp), "mini", "test", &opts(ssh))
+        .await
+        .unwrap();
+    (d, c, stop)
+}
+
+/// Kills the fake `ssh` and waits for the client to be connected again.
+async fn kill_and_wait(c: &Client, stop: &Path) {
+    let mut rx = c.subscribe_reconnects();
+    let before = *rx.borrow();
+    std::fs::write(stop, b"").unwrap();
+    tokio::time::timeout(Duration::from_secs(20), rx.wait_for(|n| *n > before))
+        .await
+        .expect("the client reconnects")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_remote_client_reconnects_and_keeps_its_subscription() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (d, c, stop) = remote_client(tmp.path()).await;
+    let mut events = c.subscribe(&["device.boot"]).await.unwrap();
+    assert_eq!(*c.subscribe_reconnects().borrow(), 0);
+
+    kill_and_wait(&c, &stop).await;
+
+    assert_eq!(c.call("device.list", json!({})).await.unwrap(), json!([]));
+    assert!(c.daemon().host.is_some());
+    c.call("device.create", json!({ "name": "Ev", "image": "35" }))
+        .await
+        .unwrap();
+    c.run("device.start", json!({ "device": "Ev" }), |_| {})
+        .await
+        .unwrap();
+    let stage = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let e = events.recv().await.unwrap();
+            if e.topic == "device.boot" {
+                return e.data["stage"].clone();
+            }
+        }
+    })
+    .await
+    .expect("a boot event arrives on the old receiver");
+    assert_eq!(stage, json!("spawned"));
+    drop(c);
+    d.stop().await;
+}
+
+#[tokio::test]
+async fn a_call_in_flight_at_the_kill_is_lost_and_a_followed_job_is_followed_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (d, c, stop) = remote_client(tmp.path()).await;
+    let c = std::sync::Arc::new(c);
+    c.call("device.create", json!({ "name": "P", "image": "35" }))
+        .await
+        .unwrap();
+    let gate = d.backend.gate_starts();
+
+    // Followed with `run`: it must outlive the break.
+    let follower = {
+        let c = c.clone();
+        tokio::spawn(async move {
+            c.run("device.start", json!({ "device": "P" }), |_| {})
+                .await
+        })
+    };
+    let job = loop {
+        let jobs = c.call("jobs.list", json!({})).await.unwrap();
+        if let Some(j) = jobs.as_array().and_then(|l| l.first()) {
+            break j["id"].clone();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    // A call that is waiting on the server when the connection breaks.
+    let waiting = {
+        let c = c.clone();
+        tokio::spawn(async move {
+            c.call("jobs.wait", json!({ "job": job, "timeout_s": 30 }))
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    kill_and_wait(&c, &stop).await;
+
+    let e = waiting.await.unwrap().unwrap_err();
+    assert_eq!(e.code, ErrorCode::Unexpected);
+    assert!(
+        e.message.contains("connection to mini was lost"),
+        "{}",
+        e.message
+    );
+    assert!(!follower.is_finished(), "the follower waits for the job");
+    gate.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(20), follower)
+        .await
+        .expect("the follower finishes")
+        .unwrap()
+        .unwrap();
+    d.stop().await;
+}
+
+#[tokio::test]
+async fn a_local_client_does_not_reconnect() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = TestDaemon::start(tmp.path()).await.unwrap();
+    let c = Client::connect(&d.paths.endpoint(), "test").await.unwrap();
+    d.stop().await;
+    let e = c.call("device.list", json!({})).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::Unexpected);
+    assert!(!e.message.contains("was lost"), "{}", e.message);
+    assert_eq!(*c.subscribe_reconnects().borrow(), 0);
 }
 
 #[tokio::test]

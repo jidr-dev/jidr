@@ -30,6 +30,9 @@ const MAX_CONTROL_PATH: usize = 104 - 1 - 17;
 const CONTROL_NAME_LEN: usize = 40;
 /// How long to wait for `ssh` to exit after the connection broke.
 const EXIT_WAIT: Duration = Duration::from_secs(2);
+/// The reconnect backoff of a broken connection: 1, 2, 4 ... up to 30 s.
+const RECONNECT_START: Duration = Duration::from_secs(1);
+const RECONNECT_MAX: Duration = Duration::from_secs(30);
 /// How much of `ssh`'s stderr is kept.
 const STDERR_CAP: usize = 8 * 1024;
 
@@ -38,9 +41,22 @@ const STDERR_CAP: usize = 8 * 1024;
 pub struct SshOptions {
     /// The `ssh` program. Default: `$JIDR_SSH`, then `ssh` on `PATH`.
     pub program: Option<PathBuf>,
+    /// The wait before the first reconnect (default 1 s); it doubles after
+    /// each failed attempt up to `reconnect_max`.
+    pub reconnect_start: Option<Duration>,
+    /// The longest wait between reconnect attempts (default 30 s).
+    pub reconnect_max: Option<Duration>,
 }
 
 impl SshOptions {
+    /// The reconnect backoff: first wait and cap.
+    pub(crate) fn backoff(&self) -> (Duration, Duration) {
+        (
+            self.reconnect_start.unwrap_or(RECONNECT_START),
+            self.reconnect_max.unwrap_or(RECONNECT_MAX),
+        )
+    }
+
     fn program(&self) -> OsString {
         self.program
             .as_ref()
