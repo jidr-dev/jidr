@@ -125,6 +125,11 @@ impl JidrPaths {
         self.data.join("devices.json")
     }
 
+    /// Files uploaded by remote clients (D53).
+    pub fn transfers_dir(&self) -> PathBuf {
+        self.data.join("transfers")
+    }
+
     /// Daemon-wide settings (gap B4).
     pub fn settings_file(&self) -> PathBuf {
         self.data.join("settings.json")

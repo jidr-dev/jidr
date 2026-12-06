@@ -296,6 +296,21 @@ impl RootModeArg {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum RemotePathsArg {
+    Confined,
+    Trusted,
+}
+
+impl RemotePathsArg {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Confined => "confined",
+            Self::Trusted => "trusted",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum OnOff {
     On,
@@ -897,6 +912,13 @@ pub enum SettingsCmd {
         /// Hibernate running devices idle this many minutes (0 = off).
         #[arg(long)]
         auto_hibernate_minutes: Option<u32>,
+        /// Which paths remote connections may name: the transfers folder only
+        /// (confined, the default) or any path the daemon's user can access.
+        #[arg(long, value_enum)]
+        remote_paths: Option<RemotePathsArg>,
+        /// Largest single transfer in MB (default 8192).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        transfers_max_mb: Option<u32>,
     },
 }
 

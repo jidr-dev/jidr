@@ -494,6 +494,16 @@ pub struct JobBytes {
     pub total: u64,
 }
 
+/// How far a remote connection's paths reach (D53): only the transfers folder
+/// (`confined`), or any path the daemon's user can access (`trusted`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RemotePaths {
+    #[default]
+    Confined,
+    Trusted,
+}
+
 /// Daemon-wide settings (gap B4), kept in `settings.json` so the CLI, the GUI
 /// and agents agree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -510,6 +520,10 @@ pub struct Settings {
     /// Hibernate running devices idle this many minutes (no Jidr command for
     /// them and no player attached); `0` = off (the default).
     pub auto_hibernate_minutes: u32,
+    /// Which paths remote connections may name (D53). Read from R3d on.
+    pub remote_paths: RemotePaths,
+    /// Largest single transfer, in MB (D53). Read from R3c on.
+    pub transfers_max_mb: u32,
 }
 
 impl Default for Settings {
@@ -519,6 +533,8 @@ impl Default for Settings {
             quick_boot: true,
             budget_percent: 75,
             auto_hibernate_minutes: 0,
+            remote_paths: RemotePaths::Confined,
+            transfers_max_mb: 8192,
         }
     }
 }

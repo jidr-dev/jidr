@@ -830,6 +830,8 @@ async fn dispatch(c: &Client, cmd: Cmd, out: Out) -> JidrResult<()> {
                     quick_boot,
                     budget_percent,
                     auto_hibernate_minutes,
+                    remote_paths,
+                    transfers_max_mb,
                 } => {
                     let mut p = Map::new();
                     if let Some(r) = default_root {
@@ -844,12 +846,18 @@ async fn dispatch(c: &Client, cmd: Cmd, out: Out) -> JidrResult<()> {
                     if let Some(m) = auto_hibernate_minutes {
                         p.insert("auto_hibernate_minutes".into(), json!(m));
                     }
+                    if let Some(r) = remote_paths {
+                        p.insert("remote_paths".into(), json!(r.as_str()));
+                    }
+                    if let Some(m) = transfers_max_mb {
+                        p.insert("transfers_max_mb".into(), json!(m));
+                    }
                     c.call("settings.set", Value::Object(p)).await?
                 }
             };
             out.ok(&v, |v| {
                 format!(
-                    "Default root mode: {}\nQuick boot on stop: {}\nRAM budget: {}% of host RAM\nAuto-hibernate: {}",
+                    "Default root mode: {}\nQuick boot on stop: {}\nRAM budget: {}% of host RAM\nAuto-hibernate: {}\nRemote paths: {}\nLargest transfer: {} MB",
                     v["default_root_mode"].as_str().unwrap_or("?"),
                     if v["quick_boot"].as_bool().unwrap_or(true) {
                         "on"
@@ -860,7 +868,9 @@ async fn dispatch(c: &Client, cmd: Cmd, out: Out) -> JidrResult<()> {
                     match v["auto_hibernate_minutes"].as_u64() {
                         Some(0) | None => "off".to_string(),
                         Some(m) => format!("after {m} idle minutes"),
-                    }
+                    },
+                    v["remote_paths"].as_str().unwrap_or("confined"),
+                    v["transfers_max_mb"],
                 )
             });
         }

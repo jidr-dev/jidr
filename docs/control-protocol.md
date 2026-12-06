@@ -1375,6 +1375,8 @@ Change daemon-wide settings (only the fields given)
 | `quick_boot` | boolean |  | Save a quick-boot snapshot on stop (D29); from each device's next start. |
 | `budget_percent` | integer |  | Share of host RAM running devices may use, 10–100 percent (D42). |
 | `auto_hibernate_minutes` | integer |  | Hibernate running devices idle this many minutes; 0 = off. |
+| `remote_paths` | `confined` \| `trusted` |  | Which paths remote connections may name: `confined` (the transfers folder only, the default) or `trusted` (D53). |
+| `transfers_max_mb` | integer |  | Largest single transfer in MB, at least 1 (default 8192) (D53). |
 
 ### `simulator.*`
 
@@ -1936,3 +1938,4 @@ The UI hierarchy as uiautomator XML
 | 0.1 (additive) | #136 (D53), remote hosts R2a: new connection-scoped notification `dial {ssh_client?, ssh_connection?}`, accepted once, as the first line of a connection, before `hello`: it marks the connection remote. A second `dial`, one after any request, or one with an `id` closes the connection. `hello` params gain optional `protocol`; on a remote connection `hello` compares `protocol` instead of `version`, and a mismatch is `daemon_stale` with `details: {remote: true, daemon_protocol, client_protocol, ...}`. `daemon_stale` details gain `remote` (false locally). `hello`'s result gains optional `host: {id, name, os, arch, version}`. `daemon.shutdown` on a remote connection is `usage`. The daemon writes `<logs>/audit.log`: one JSON line per remote `hello` and per destructive command a remote connection runs. Local connections and every command are unchanged. |
 | 0.1 (additive) | #136 (D53), remote hosts R2b: `jidr daemon dial` (CLI only, no new command or method): writes the `dial` line, then copies bytes between stdin/stdout and the local endpoint, starting the daemon when none answers. `jidr daemon --server` (and `daemon run --server`) never exits when idle; it is a process flag, not a protocol change. |
 | 0.1 (additive) | #136 (D53), remote hosts R3a: `commands.list` rows gain optional `paths` (`{<param>: "in" \| "out"}`, omitted when empty) and `pathNote` (`local_folder` or `may_be_folder`, omitted when absent) on the 28 commands that take a file path. No behaviour changes; old clients ignore the fields, and a row without them reads as before. |
+| 0.1 (additive) | #136 (D53), remote hosts R3b: `settings.get` / `settings.set` gain `remote_paths` (`"confined"` default, or `"trusted"`) and `transfers_max_mb` (integer, default 8192, at least 1). An unknown `remote_paths` value or `transfers_max_mb: 0` is `usage`. Both are stored in `settings.json`; nothing reads them yet. Existing fields and local connections are unchanged. |

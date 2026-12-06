@@ -10,7 +10,9 @@ use jidr_adb::{Adb, InstallOptions};
 use jidr_core::provider::{
     CallCtx, CommandProvider, CommandSpec, DaemonContext, DeviceParams, NoParams, parse_params,
 };
-use jidr_core::{Device, ImageRef, JidrError, JidrResult, LaunchPrefs, RootMode, RootState};
+use jidr_core::{
+    Device, ImageRef, JidrError, JidrResult, LaunchPrefs, RemotePaths, RootMode, RootState,
+};
 use jidr_sdk::{
     AvdSpec, CatalogFilter, ConsentStore, Fetcher, Repository, Sdk, SdkSet, profiles, repo,
 };
@@ -88,6 +90,13 @@ pub struct SettingsParams {
     /// Hibernate running devices idle this many minutes; 0 = off.
     #[serde(default)]
     pub auto_hibernate_minutes: Option<u32>,
+    /// Which paths remote connections may name: `confined` (the transfers
+    /// folder only, the default) or `trusted` (D53).
+    #[serde(default)]
+    pub remote_paths: Option<RemotePaths>,
+    /// Largest single transfer in MB, at least 1 (default 8192) (D53).
+    #[serde(default)]
+    pub transfers_max_mb: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1086,6 +1095,9 @@ impl CommandProvider for CoreProvider {
                 {
                     return Err(JidrError::usage("budget_percent must be 10–100"));
                 }
+                if p.transfers_max_mb == Some(0) {
+                    return Err(JidrError::usage("transfers_max_mb must be at least 1"));
+                }
                 json(self.state.update_settings(|s| {
                     if let Some(b) = p.budget_percent {
                         s.budget_percent = b;
@@ -1098,6 +1110,12 @@ impl CommandProvider for CoreProvider {
                     }
                     if let Some(q) = p.quick_boot {
                         s.quick_boot = q;
+                    }
+                    if let Some(r) = p.remote_paths {
+                        s.remote_paths = r;
+                    }
+                    if let Some(m) = p.transfers_max_mb {
+                        s.transfers_max_mb = m;
                     }
                 })?)
             }
