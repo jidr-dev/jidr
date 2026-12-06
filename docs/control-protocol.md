@@ -10,6 +10,7 @@ Frozen as **v0.1** at the git tag `protocol-v0.1`. A change after the tag needs 
 - **Windows (D54):** a named pipe `\\.\pipe\jidr-<h>`, where `<h>` is the first 16 hex digits of the SHA-256 of the lowercased data directory (`%LOCALAPPDATA%\Jidr\data`, or `$JIDR_HOME\data`). Only the user running the daemon can open it, and remote clients are refused. The framing below is the same.
 - **Framing:** [JSON-RPC 2.0](https://www.jsonrpc.org/specification), one JSON object per line (newline-delimited JSON, as in MCP's stdio transport). Lines are at most 4 MB.
 - **Concurrency:** requests on one connection run concurrently; match answers by `id`. Notifications from the daemon have no `id`.
+- **Remote (D53):** `jidr daemon dial` bridges a connection from another machine (over `ssh`) to this endpoint. Its first line is the connection-scoped [`dial`](#connection-scoped-methods) notification, which marks the connection remote; after that the bytes are the same framing. Remote connections are matched on `protocol`, not on the release (see [Handshake](#handshake)), and are recorded in the audit log (`<logs>/audit.log`, one JSON object per line: each remote `hello` and each destructive command a remote connection runs).
 - **Lifetime (D4):** clients start the daemon on demand (`jidr daemon`, detached). It exits after 10 minutes with no running device, no connected client, no active job and no pool lease. Emulators that outlive a daemon are re-adopted by the next one.
 
 ## Handshake
@@ -27,7 +28,16 @@ Clients ship with the daemon, so versions must be equal; there's no negotiation.
 ← {"jsonrpc":"2.0","id":1,"error":{"code":-32008,"message":"the running daemon is 0.1.0 but this client is 0.2.0; restart the daemon","data":{"code":"daemon_stale","exit_code":8,"details":{"daemon_version":"0.1.0","client_version":"0.2.0"}}}}
 ```
 
-`daemon.shutdown` is the one method allowed before `hello`: it lets a newer client replace a stale daemon. Running emulators keep running and are re-adopted.
+`daemon.shutdown` is the one method allowed before `hello`: it lets a newer client replace a stale daemon. Running emulators keep running and are re-adopted. It is refused on a remote connection with `usage`.
+
+On a **remote** connection (one that began with `dial`) the release does not have to match. The client sends `protocol` in `hello`, and the daemon compares it with its own; a mismatch is `daemon_stale` with `details.remote: true` (and `daemon_protocol`, `client_protocol`). A remote `hello` without `protocol` is held to the release rule above. Local connections are unchanged.
+
+`hello`'s result also has an optional `host: {id, name, os, arch, version}`: `id` is a UUID the daemon generates on its first start and keeps in its data directory (`host.json`), `name` is the machine's host name, `os` and `arch` are `macos`/`linux`/`windows` and `aarch64`/`x86_64`.
+
+```json
+→ {"jsonrpc":"2.0","id":1,"method":"hello","params":{"version":"0.2.0","protocol":"0.1","client":"cli"}}
+← {"jsonrpc":"2.0","id":1,"result":{"version":"0.1.0","protocol":"0.1","pid":4242,"host":{"id":"7c1f0f0e-5d63-4e0c-9f0a-2b0f6c1d9a11","name":"build-mac","os":"macos","arch":"aarch64","version":"0.1.0"}}}
+```
 
 ## Errors
 
@@ -121,11 +131,12 @@ These act on the calling connection and aren't in `commands.list`:
 
 | Method | Params | Effect |
 |---|---|---|
-| `hello` | `{version, client?}` | Handshake (above) |
+| `dial` | `{ssh_client?, ssh_connection?}` | A notification (no `id`, no answer), allowed only as the first line of a connection: marks it remote (D53) and records the SSH source for the audit log. A second `dial`, one after any other request, or one with an `id` closes the connection |
+| `hello` | `{version, protocol?, client?}` | Handshake (above) |
 | `commands.list` | — | Every command below, with its params schema |
 | `events.subscribe` | `{topics?: string[]}` | Push matching events to this connection |
 | `logcat.follow` | `{device, filter?: string[]}` | Push `logcat` events for a running device, or a ready phone by serial, until the connection closes |
-| `daemon.shutdown` | — | Stop the daemon (allowed before `hello`) |
+| `daemon.shutdown` | — | Stop the daemon (allowed before `hello`; `usage` on a remote connection) |
 
 ## Commands
 
@@ -1866,3 +1877,4 @@ The UI hierarchy as uiautomator XML
 | 0.1 (additive) | #50 (D55): `input.gamepad.list` and `input.gamepad.connect` read the host's controllers on Linux too (evdev through `gilrs`), not only on macOS. Other hosts still answer `usage`. No params or results changed. |
 | 0.1 (additive) | #50 (D55): `media.record` works off macOS. There the emulator records WebM itself (console `screenrecord`: VP9 video, Vorbis audio, the device's resolution): the default path is `~/Videos/Jidr/<device> <time>.webm`, a given `path` must end in `.webm` (`usage` otherwise), recordings stop at 180 s, the emulator's limit, whatever `max_seconds` asks, and `audio` has no effect. The off-macOS result is `{path, format: "webm", fps, duration_s, width, height, audio: true, max_seconds}` (no `frames`). The macOS result gains `format: "mp4"`. Off macOS `media.record` used to fail with `sdk`. |
 | 0.1 (additive) | #50 (D54): `sdk.status` gains `hypervisor_problem` (string or null): why the emulator can't use hardware virtualization and how to fix it, for `/dev/kvm` on Linux and the Windows Hypervisor Platform on Windows; null when it works, and always on macOS. On Windows, `hypervisor` and `hypervisor_problem` come from `emulator -accel-check`, run once per daemon. No existing field changed meaning. |
+| 0.1 (additive) | #136 (D53), remote hosts R2a: new connection-scoped notification `dial {ssh_client?, ssh_connection?}`, accepted once, as the first line of a connection, before `hello`: it marks the connection remote. A second `dial`, one after any request, or one with an `id` closes the connection. `hello` params gain optional `protocol`; on a remote connection `hello` compares `protocol` instead of `version`, and a mismatch is `daemon_stale` with `details: {remote: true, daemon_protocol, client_protocol, ...}`. `daemon_stale` details gain `remote` (false locally). `hello`'s result gains optional `host: {id, name, os, arch, version}`. `daemon.shutdown` on a remote connection is `usage`. The daemon writes `<logs>/audit.log`: one JSON line per remote `hello` and per destructive command a remote connection runs. Local connections and every command are unchanged. |

@@ -3109,6 +3109,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "sysinfo",
  "tempfile",
  "tokio",
  "tracing",

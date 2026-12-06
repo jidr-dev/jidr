@@ -103,6 +103,8 @@ pub struct CallCtx {
     /// The client connection the call came on (`None` for the daemon's own
     /// calls). Pool leases are tied to it (D42).
     pub connection: Option<u64>,
+    /// The call came on a remote connection (after `dial`, D53).
+    pub remote: bool,
 }
 
 impl std::fmt::Debug for CallCtx {
@@ -121,12 +123,19 @@ impl CallCtx {
             bytes: Arc::new(|_, _, _, _| {}),
             cancel: Cancel::new(),
             connection: None,
+            remote: false,
         }
     }
 
     /// The same context, for a call made on client connection `id`.
     pub fn on_connection(mut self, id: u64) -> Self {
         self.connection = Some(id);
+        self
+    }
+
+    /// The same context, for a call on a remote connection (or not).
+    pub fn remote(mut self, remote: bool) -> Self {
+        self.remote = remote;
         self
     }
 

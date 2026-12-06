@@ -156,6 +156,7 @@ impl Client {
                 version: String::new(),
                 protocol: String::new(),
                 pid: 0,
+                host: None,
             },
         };
         let hello = c

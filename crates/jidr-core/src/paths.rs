@@ -130,6 +130,16 @@ impl JidrPaths {
         self.data.join("settings.json")
     }
 
+    /// The daemon's host identity (`hello.host.id`, D53).
+    pub fn host_file(&self) -> PathBuf {
+        self.data.join("host.json")
+    }
+
+    /// The audit log of remote connections (D53).
+    pub fn audit_log(&self) -> PathBuf {
+        self.logs.join("audit.log")
+    }
+
     /// License consent records (D8).
     pub fn consent_file(&self) -> PathBuf {
         self.data.join("consent.json")

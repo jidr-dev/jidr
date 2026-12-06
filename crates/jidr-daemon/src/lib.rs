@@ -2,6 +2,7 @@
 //! per-device locks. Registers the core provider plus any provider handed to
 //! the builder (`jidr-widgets`, `jidr-root`).
 
+pub mod audit;
 pub mod budget;
 pub mod bundle;
 pub mod core_provider;
@@ -53,6 +54,10 @@ pub struct Daemon {
     pub(crate) registry: Registry,
     pub(crate) version: String,
     clients: AtomicUsize,
+    /// Open connections that sent `dial` (D53).
+    remote_clients: AtomicUsize,
+    pub(crate) audit: audit::AuditLog,
+    pub(crate) host: jidr_core::rpc::HostInfo,
     next_conn: AtomicU64,
 }
 
@@ -96,6 +101,18 @@ impl DaemonBuilder {
         let idle_timeout = self.config.idle_timeout;
         let state = State::new(self.config, self.backend, self.host_memory)?;
         let jobs = Arc::new(jobs::JobManager::new());
+        let version = self.version.unwrap_or_else(|| VERSION.to_string());
+        let host = jidr_core::rpc::HostInfo {
+            id: host_id(&state.paths.host_file()),
+            name: sysinfo::System::host_name()
+                .ok()
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| "unknown".into()),
+            os: std::env::consts::OS.into(),
+            arch: std::env::consts::ARCH.into(),
+            version: version.clone(),
+        };
+        let audit = audit::AuditLog::new(state.paths.audit_log());
         let mut registry = Registry::new();
         let core: Arc<dyn CommandProvider> =
             Arc::new(core_provider::CoreProvider::new(state.clone()));
@@ -116,8 +133,11 @@ impl DaemonBuilder {
             stop: tokio::sync::Notify::new(),
             closing: tokio::sync::watch::channel(false).0,
             registry,
-            version: self.version.unwrap_or_else(|| VERSION.to_string()),
+            version,
             clients: AtomicUsize::new(0),
+            remote_clients: AtomicUsize::new(0),
+            audit,
+            host,
             next_conn: AtomicU64::new(0),
         }))
     }
@@ -152,6 +172,20 @@ impl Daemon {
     pub(crate) fn client_disconnected(&self, conn: u64) {
         self.clients.fetch_sub(1, Ordering::Relaxed);
         self.state.connection_closed(conn);
+    }
+
+    /// A connection sent `dial`; counted until it closes.
+    pub(crate) fn remote_connected(&self) {
+        self.remote_clients.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn remote_disconnected(&self) {
+        self.remote_clients.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// Open remote connections (after `dial`).
+    pub fn remote_count(&self) -> usize {
+        self.remote_clients.load(Ordering::Relaxed)
     }
 
     pub fn client_count(&self) -> usize {
@@ -253,4 +287,38 @@ impl Daemon {
         self.closing.send_replace(true);
         Ok(())
     }
+}
+
+/// This host's id: read from `path`, or generated and stored on first start.
+/// An unwritable data directory only costs a new id on the next start.
+fn host_id(path: &std::path::Path) -> uuid::Uuid {
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct HostFile {
+        id: uuid::Uuid,
+    }
+    if let Some(f) = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<HostFile>(&t).ok())
+    {
+        return f.id;
+    }
+    let id = uuid::Uuid::new_v4();
+    let saved = serde_json::to_string_pretty(&HostFile { id })
+        .map_err(|e| e.to_string())
+        .and_then(|text| {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            }
+            let tmp = path.with_extension("json.tmp");
+            std::fs::write(&tmp, text)
+                .and_then(|()| std::fs::rename(&tmp, path))
+                .map_err(|e| e.to_string())
+        });
+    if let Err(e) = saved {
+        tracing::warn!(
+            "{}: {e}; the host id will change on restart",
+            path.display()
+        );
+    }
+    id
 }

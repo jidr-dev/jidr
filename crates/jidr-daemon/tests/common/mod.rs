@@ -110,6 +110,17 @@ impl Conn {
         serde_json::from_str(&l).unwrap()
     }
 
+    /// The next line, or `None` once the daemon has closed the connection.
+    /// Panics if neither happens within the read timeout.
+    pub async fn try_read(&mut self) -> Option<Value> {
+        let mut l = String::new();
+        let n = tokio::time::timeout(self.read_timeout, self.reader.read_line(&mut l))
+            .await
+            .expect("the connection stayed open")
+            .unwrap_or(0);
+        (n > 0).then(|| serde_json::from_str(&l).unwrap())
+    }
+
     /// Sends a request and returns the full response object.
     pub async fn call(&mut self, method: &str, params: Value) -> Value {
         let id = self.next;
