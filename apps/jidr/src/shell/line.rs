@@ -4,11 +4,23 @@
 use clap::{Arg, Command};
 use serde_json::{Value, json};
 
-/// Splits a line into words like a POSIX shell, without expansion: `'…'` is
-/// literal, `"…"` honours `\"` and `\\`, a backslash outside quotes escapes
-/// the next character, and an unquoted `#` at the start of a word begins a
-/// comment.
+/// Splits a line into words like a POSIX shell on Unix and with literal
+/// backslashes on Windows, where they separate path components ([`split_with`]).
 pub fn split(line: &str) -> Result<Vec<String>, String> {
+    split_with(line, !cfg!(windows))
+}
+
+/// Splits a line into words, without expansion. `'…'` is always literal and
+/// an unquoted `#` at the start of a word begins a comment. The backslash
+/// depends on `backslash_escapes`:
+///
+/// - `true` (POSIX): outside quotes it escapes the next character, and `"…"`
+///   honours `\"` and `\\`.
+/// - `false` (Windows): outside quotes it is a plain character, so
+///   `C:\Users\me` and `\\server\share` pass through unchanged; inside `"…"`
+///   only `\"` is an escape (a quote) and every other backslash, `\\`
+///   included, is kept as typed.
+pub fn split_with(line: &str, backslash_escapes: bool) -> Result<Vec<String>, String> {
     let mut words = Vec::new();
     let mut cur = String::new();
     // A word has started (so `''` gives an empty word).
@@ -39,7 +51,8 @@ pub fn split(line: &str) -> Result<Vec<String>, String> {
                     match chars.next() {
                         Some('"') => break,
                         Some('\\') => match chars.next() {
-                            Some(c @ ('"' | '\\')) => cur.push(c),
+                            Some(c @ '"') => cur.push(c),
+                            Some(c @ '\\') if backslash_escapes => cur.push(c),
                             Some(c) => {
                                 cur.push('\\');
                                 cur.push(c);
@@ -51,7 +64,7 @@ pub fn split(line: &str) -> Result<Vec<String>, String> {
                     }
                 }
             }
-            '\\' => {
+            '\\' if backslash_escapes => {
                 in_word = true;
                 match chars.next() {
                     Some(c) => cur.push(c),
@@ -269,6 +282,29 @@ mod tests {
         for bad in ["call x '{", r#"call x "{"#, "x \\"] {
             assert!(split(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn splits_windows_paths() {
+        let win = |l: &str| split_with(l, false).unwrap();
+        assert_eq!(win(r"source C:\a\b.jidr"), w(&["source", r"C:\a\b.jidr"]));
+        assert_eq!(
+            win(r"x C:\Users\me\x.jidr \\server\share\y"),
+            w(&["x", r"C:\Users\me\x.jidr", r"\\server\share\y"])
+        );
+        assert_eq!(
+            win(r#"x "C:\Program Files\z" "\\server\my share""#),
+            w(&["x", r"C:\Program Files\z", r"\\server\my share"])
+        );
+        assert_eq!(win(r"x 'C:\a b'"), w(&["x", r"C:\a b"]));
+        // A trailing backslash is fine, and `\"` still escapes a quote.
+        assert_eq!(win(r"cd C:\dir\"), w(&["cd", r"C:\dir\"]));
+        assert_eq!(win(r#"x "a\"b""#), w(&["x", r#"a"b"#]));
+        // POSIX mode is unchanged.
+        let posix = |l: &str| split_with(l, true).unwrap();
+        assert_eq!(posix(r"x C:\a\b"), w(&["x", "C:ab"]));
+        assert_eq!(posix(r#"x "C:\\a""#), w(&["x", r"C:\a"]));
+        assert!(split_with(r"x \", true).is_err());
     }
 
     #[test]
