@@ -3050,6 +3050,7 @@ dependencies = [
 name = "jidr-client"
 version = "0.11.0"
 dependencies = [
+ "chrono",
  "jidr-backend",
  "jidr-core",
  "jidr-daemon",

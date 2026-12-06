@@ -26,12 +26,41 @@ use tokio::sync::{Mutex, broadcast, oneshot};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+pub mod hosts;
+pub mod resolve;
 pub mod transport;
 
 /// The client version sent in `hello`; must equal the daemon's.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// How long to wait for a freshly spawned daemon's endpoint.
 const SPAWN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The first release that has each command a remote server may lack, for
+/// [`Client::require_command`]. Commands older than D53 are not listed.
+/// `transfer.*` and `simulator.renew` landed after v0.11.0, so they name the
+/// release after it.
+const FIRST_RELEASE: &[(&str, &str)] = &[
+    ("input.tap", "0.11.0"),
+    ("input.swipe", "0.11.0"),
+    ("input.text", "0.11.0"),
+    ("input.screen", "0.11.0"),
+    ("ui.dump", "0.11.0"),
+    ("simulator.renew", "0.12.0"),
+    ("transfer.upload", "0.12.0"),
+    ("transfer.write", "0.12.0"),
+    ("transfer.finish", "0.12.0"),
+    ("transfer.read", "0.12.0"),
+    ("transfer.list", "0.12.0"),
+    ("transfer.delete", "0.12.0"),
+];
+
+/// The release that first had `command`, when the table knows it.
+pub fn first_release(command: &str) -> Option<&'static str> {
+    FIRST_RELEASE
+        .iter()
+        .find(|(c, _)| *c == command)
+        .map(|(_, v)| *v)
+}
 
 type Pending = Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Response>>>>;
 
@@ -239,6 +268,36 @@ impl Client {
             (Some(v), None) => Ok(v),
             (None, None) => Ok(Value::Null),
         }
+    }
+
+    /// Checks that the daemon has `command` (from `commands.list`). A
+    /// remote server may be older than this client: the error is
+    /// `daemon_stale` with `details.remote` and says which release adds the
+    /// command.
+    pub async fn require_command(&self, command: &str) -> JidrResult<()> {
+        let list = self.call("commands.list", json!({})).await?;
+        let has = list
+            .as_array()
+            .is_some_and(|l| l.iter().any(|c| c["id"] == command));
+        if has {
+            return Ok(());
+        }
+        let server = &self.hello.version;
+        let needs = first_release(command);
+        let message = match needs {
+            Some(v) => format!(
+                "the server runs jidr {server} and has no '{command}'; it needs jidr {v} or later"
+            ),
+            None => format!("the server runs jidr {server} and has no command '{command}'"),
+        };
+        Err(
+            JidrError::new(ErrorCode::DaemonStale, message).with_data(json!({
+                "remote": true,
+                "command": command,
+                "server_version": server,
+                "needs_version": needs,
+            })),
+        )
     }
 
     /// Typed call.
