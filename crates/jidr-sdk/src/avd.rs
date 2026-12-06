@@ -1004,8 +1004,13 @@ other.src.avd.like = /h/avd/src.avd.bak/x
             assert!(!d.join(gone).exists(), "{gone} should be gone");
         }
         let hw = std::fs::read_to_string(d.join("hardware-qemu.ini")).unwrap();
+        // Built like the fixture: `display()` keeps `\` before `dst.avd` on Windows.
+        let moved = format!(
+            "disk.dataPartition.path = {}/userdata-qemu.img",
+            m.dir("dst").display()
+        );
         assert!(
-            hw.contains("avd.name = dst") && hw.contains("/dst.avd/userdata-qemu.img"),
+            hw.contains("avd.name = dst") && hw.contains(&moved) && !hw.contains("src.avd"),
             "{hw}"
         );
         let snap_hw = std::fs::read_to_string(d.join("snapshots/base/hardware.ini")).unwrap();
