@@ -39,6 +39,12 @@ impl Env {
         self.envs.push((key.to_owned(), value.into()));
     }
 
+    /// The fake Android Studio SDK of this daemon: its `platform-tools/adb` is
+    /// a fake tool whose rules a test can replace (`set_rules`).
+    pub fn studio(&self) -> &Path {
+        &self.daemon.as_ref().unwrap().studio
+    }
+
     pub fn backend(&self) -> &jidr_backend::fake::FakeBackend {
         &self.daemon.as_ref().unwrap().backend
     }

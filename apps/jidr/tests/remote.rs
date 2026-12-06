@@ -403,3 +403,123 @@ fn the_shell_uses_a_device_of_a_host() {
     assert_eq!(lines[2]["error"]["code"], "not_found", "{stdout}");
     assert_eq!(out.status.code(), Some(3), "{stdout}");
 }
+
+/// Replaces `env`'s fake `adb` rules with one that logs its arguments and
+/// answers `Success`; returns the log.
+fn logging_adb(env: &Env, dir: &std::path::Path) -> PathBuf {
+    let log = dir.join("adb.log");
+    let adb = env
+        .studio()
+        .join("platform-tools")
+        .join(format!("adb{}", std::env::consts::EXE_SUFFIX));
+    set_rules(
+        &adb,
+        &json!([{ "log_args_to": log, "stdout": "Success\n" }]),
+    )
+    .unwrap();
+    log
+}
+
+/// Every file under `dir`.
+fn files_under(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![dir.to_owned()];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                found.push(p);
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn install_on_a_host_uploads_the_apk_and_deletes_it_afterwards() {
+    let h = hosted_with_mini();
+    let tmp = tempfile::tempdir().unwrap();
+    h.server.ok(&["device", "create", "Pixel", "--image", "35"]);
+    h.server.ok(&["device", "start", "Pixel"]);
+    let server_log = logging_adb(&h.server, tmp.path());
+    let apk = tmp.path().join("app.apk");
+    std::fs::write(&apk, b"apk bytes").unwrap();
+    let apk_arg = apk.to_str().unwrap();
+
+    h.client
+        .ok(&["--host", "mini", "install", "Pixel", apk_arg]);
+    let logged = std::fs::read_to_string(&server_log).unwrap();
+    let transfers = JidrPaths::under(&h.server.home).transfers_dir();
+    assert!(
+        logged.contains(transfers.to_str().unwrap()) && !logged.contains(apk_arg),
+        "adb on the server got {logged:?}, wanted a path in {}",
+        transfers.display()
+    );
+    // The upload is gone once the command has ended.
+    assert_eq!(files_under(&transfers), Vec::<PathBuf>::new());
+
+    // The same command on this machine's own daemon moves nothing.
+    let local_log_dir = tempfile::tempdir().unwrap();
+    h.client.ok(&["device", "create", "Phone", "--image", "35"]);
+    h.client.ok(&["device", "start", "Phone"]);
+    let client_log = logging_adb(&h.client, local_log_dir.path());
+    h.client.ok(&["install", "Phone", apk_arg]);
+    let logged = std::fs::read_to_string(&client_log).unwrap();
+    assert!(logged.contains(apk_arg), "{logged:?}");
+    assert!(!logged.contains("transfers"), "{logged:?}");
+    assert_eq!(
+        files_under(&JidrPaths::under(&h.client.home).transfers_dir()),
+        Vec::<PathBuf>::new()
+    );
+}
+
+#[test]
+fn a_file_a_command_writes_on_a_host_is_downloaded_to_the_local_path() {
+    let h = hosted_with_mini();
+    let tmp = tempfile::tempdir().unwrap();
+    h.server.ok(&["device", "create", "Pixel", "--image", "35"]);
+    let zip = tmp.path().join("logs.zip");
+
+    let done = h.client.ok(&[
+        "--host",
+        "mini",
+        "device",
+        "logs",
+        "Pixel",
+        "--zip",
+        zip.to_str().unwrap(),
+    ]);
+    assert_eq!(done["path"], zip.to_str().unwrap(), "{done}");
+    assert!(std::fs::metadata(&zip).unwrap().len() > 0);
+    // The server's copy was deleted after the download.
+    assert_eq!(
+        files_under(&JidrPaths::under(&h.server.home).transfers_dir()),
+        Vec::<PathBuf>::new()
+    );
+}
+
+#[test]
+fn sync_and_an_interactive_phone_shell_are_not_available_on_a_host() {
+    let h = hosted_with_mini();
+    let dir = tempfile::tempdir().unwrap();
+    for args in [
+        vec!["sync", "start", "Pixel", dir.path().to_str().unwrap()],
+        vec!["sync", "list"],
+        vec!["sync", "stop", "abc"],
+        vec!["phone", "shell", "P1"],
+    ] {
+        let mut all = vec!["--host", "mini"];
+        all.extend(args);
+        let err = h.client.fail(&all, 2);
+        assert_eq!(err["code"], "usage", "{all:?}: {err}");
+        assert!(
+            err["message"]
+                .as_str()
+                .unwrap()
+                .contains("not available on remote hosts yet"),
+            "{all:?}: {err}"
+        );
+    }
+}

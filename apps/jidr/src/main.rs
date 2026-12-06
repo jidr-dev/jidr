@@ -247,12 +247,60 @@ async fn input(c: &Client, out: Out, cmd: InputCmd) -> JidrResult<()> {
 }
 
 /// Calls a method and follows its job if it starts one.
+///
+/// Goes through [`Client::run_with_files`]: on a remote host the files named
+/// in `params` move with the command (D53); on this machine it is a plain call.
 async fn exec(client: &Client, out: Out, method: &str, params: Value) -> JidrResult<Value> {
-    let v = client
-        .call(method, params)
+    let shown = std::cell::Cell::new(false);
+    let result = client
+        .run_with_files(method, params, |j| {
+            shown.set(true);
+            out.progress(j);
+        })
         .await
-        .map_err(|e| missing_provider(method, e))?;
-    follow(client, out, v, None).await
+        .map_err(|e| missing_provider(method, e));
+    if shown.get() {
+        out.progress_done();
+    }
+    result
+}
+
+/// A `record` command (`media.record`, `physical.record`, `simulator.record`):
+/// starts it, stops it on Ctrl-C and returns the finished job's result, with
+/// the recording on this machine (fetched first when the host is remote).
+async fn record(
+    c: &Client,
+    out: Out,
+    method: &str,
+    stop: &str,
+    device: &str,
+    params: Value,
+) -> JidrResult<Value> {
+    let prepared = c.prepare_files(method, params).await?;
+    let started = match c.call(method, prepared.params().clone()).await {
+        Ok(v) => v,
+        Err(e) => {
+            prepared.discard(c).await;
+            return Err(e);
+        }
+    };
+    if !out.json && !out.quiet {
+        eprintln!("Recording {device}; press Ctrl-C to stop and save.");
+    }
+    let ended = tokio::select! {
+        r = follow(c, out, started.clone(), None) => r,
+        _ = tokio::signal::ctrl_c() => match c.call(stop, json!({ "device": device })).await {
+            Ok(_) => follow(c, out, started, None).await,
+            Err(e) => Err(e),
+        },
+    };
+    match ended {
+        Ok(v) => prepared.finish(c, v).await,
+        Err(e) => {
+            prepared.discard(c).await;
+            Err(e)
+        }
+    }
 }
 
 /// Commands whose provider isn't registered (the CLI's in-process test
@@ -526,6 +574,11 @@ async fn before_connect(paths: &JidrPaths, cmd: &Cmd, out: Out) -> JidrResult<bo
 
 /// `jidr sync …` (#27).
 async fn sync(c: &Client, out: Out, cmd: SyncCmd) -> JidrResult<()> {
+    if c.is_remote() {
+        return Err(JidrError::usage(
+            "`sync` is not available on remote hosts yet",
+        ));
+    }
     match cmd {
         SyncCmd::Start {
             device,
@@ -926,7 +979,11 @@ async fn dispatch(c: &Client, cmd: Cmd, out: Out) -> JidrResult<()> {
         } => {
             let path = std::path::absolute(&path).unwrap_or(path);
             let v = c
-                .call("cache.import", json!({ "path": path, "sha256": sha256 }))
+                .run_with_files(
+                    "cache.import",
+                    json!({ "path": path, "sha256": sha256 }),
+                    |_| {},
+                )
                 .await?;
             out.ok(&v, |v| {
                 format!(
@@ -960,7 +1017,9 @@ async fn dispatch(c: &Client, cmd: Cmd, out: Out) -> JidrResult<()> {
                     let mut p = json!({ "device": device, "mode": mode.as_str() });
                     if let Some(apk) = magisk {
                         let apk = std::path::absolute(&apk).unwrap_or(apk);
-                        let entry = c.call("cache.import", json!({ "path": apk })).await?;
+                        let entry = c
+                            .run_with_files("cache.import", json!({ "path": apk }), |_| {})
+                            .await?;
                         p["magisk_sha256"] = entry["sha256"].clone();
                     }
                     ("root.set", p)
@@ -1128,17 +1187,7 @@ async fn dispatch(c: &Client, cmd: Cmd, out: Out) -> JidrResult<()> {
             if let Some(f) = fps {
                 p["fps"] = json!(f);
             }
-            let v = c.call("media.record", p).await?;
-            if !out.json && !out.quiet {
-                eprintln!("Recording {device}; press Ctrl-C to stop and save.");
-            }
-            let v = tokio::select! {
-                r = follow(c, out, v.clone(), None) => r?,
-                _ = tokio::signal::ctrl_c() => {
-                    c.call("media.record_stop", json!({ "device": device })).await?;
-                    follow(c, out, v, None).await?
-                }
-            };
+            let v = record(c, out, "media.record", "media.record_stop", &device, p).await?;
             out.ok(&v, output::recording);
         }
         Cmd::Audio {
@@ -1160,11 +1209,17 @@ async fn dispatch(c: &Client, cmd: Cmd, out: Out) -> JidrResult<()> {
             if let Some(ch) = channels {
                 p["channels"] = json!(ch);
             }
-            let v = c
-                .call("audio.inject", p)
-                .await
-                .map_err(|e| missing_provider("audio.inject", e))?;
+            let prepared = c.prepare_files("audio.inject", p).await?;
+            let v = match c.call("audio.inject", prepared.params().clone()).await {
+                Ok(v) => v,
+                Err(e) => {
+                    prepared.discard(c).await;
+                    return Err(missing_provider("audio.inject", e));
+                }
+            };
             if no_wait {
+                // The job is still reading the file: on a remote host the
+                // upload stays in the server's transfers folder until it expires.
                 out.ok(&v, |v| {
                     format!(
                         "Audio job {}; stop it with `jidr audio stop {device}`",
@@ -1172,7 +1227,13 @@ async fn dispatch(c: &Client, cmd: Cmd, out: Out) -> JidrResult<()> {
                     )
                 });
             } else {
-                let v = follow(c, out, v, None).await?;
+                let v = match follow(c, out, v, None).await {
+                    Ok(v) => prepared.finish(c, v).await?,
+                    Err(e) => {
+                        prepared.discard(c).await;
+                        return Err(e);
+                    }
+                };
                 out.ok(&v, output::audio);
             }
         }

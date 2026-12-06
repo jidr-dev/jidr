@@ -86,6 +86,13 @@ impl Prepared {
                 match client.download(&server, &local).await {
                     Ok(()) => {
                         if let Some(fields) = result.as_object_mut() {
+                            // The result may name the file under another key
+                            // than the param (`device.logs`: `output` / `path`).
+                            for field in fields.values_mut() {
+                                if field.as_str() == Some(server.as_str()) {
+                                    *field = json!(local);
+                                }
+                            }
                             fields.insert(key, json!(local));
                         }
                     }
