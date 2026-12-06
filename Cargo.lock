@@ -3051,12 +3051,14 @@ name = "jidr-client"
 version = "0.11.0"
 dependencies = [
  "chrono",
+ "hex",
  "jidr-backend",
  "jidr-core",
  "jidr-daemon",
  "jidr-testkit",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "uuid",

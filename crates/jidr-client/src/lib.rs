@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use jidr_core::rpc::{EVENT_METHOD, Event, HelloResult, Response, RpcError};
+use jidr_core::rpc::{EVENT_METHOD, Event, HelloResult, PROTOCOL_VERSION, Response, RpcError};
 use jidr_core::{Endpoint, ErrorCode, JidrError, JidrPaths, JidrResult, Job, JobState, ResultExt};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -28,6 +28,7 @@ use uuid::Uuid;
 
 pub mod hosts;
 pub mod resolve;
+pub mod ssh;
 pub mod transport;
 
 /// The client version sent in `hello`; must equal the daemon's.
@@ -127,6 +128,8 @@ pub struct Client {
     next: AtomicU64,
     reader: JoinHandle<()>,
     hello: HelloResult,
+    /// The `ssh` of a remote connection; killed when the client drops.
+    ssh: Option<ssh::Ssh>,
 }
 
 impl std::fmt::Debug for Client {
@@ -160,13 +163,44 @@ impl Client {
             )
             .with_data(json!({ "unavailable": is_unavailable(&e) }))
         })?;
-        Self::handshake(r, w, client).await
+        Self::handshake(r, w, client, false).await
+    }
+
+    /// Connects to the host `name` from `hosts.json` through `ssh ... jidr
+    /// daemon dial` (D53). The server may run another release: the client
+    /// sends its `protocol` in `hello`. Failures of `ssh` are `unexpected`
+    /// with `details.ssh` of `host_key`, `auth`, `no_jidr` or `unreachable`.
+    pub async fn connect_host(paths: &JidrPaths, name: &str, client: &str) -> JidrResult<Self> {
+        Self::connect_host_with(paths, name, client, &ssh::SshOptions::default()).await
+    }
+
+    /// [`connect_host`](Self::connect_host) with an explicit `ssh` program.
+    pub async fn connect_host_with(
+        paths: &JidrPaths,
+        name: &str,
+        client: &str,
+        opts: &ssh::SshOptions,
+    ) -> JidrResult<Self> {
+        let hosts = hosts::Hosts::load(paths)?;
+        let host = hosts
+            .get(name)
+            .ok_or_else(|| JidrError::not_found(format!("no host named '{name}'")))?;
+        let target = hosts::SshTarget::parse(&host.url)?;
+        let (ssh, r, w) = ssh::Ssh::spawn(paths, name, &target, opts)?;
+        match Self::handshake(r, w, client, true).await {
+            Ok(mut c) => {
+                c.ssh = Some(ssh);
+                Ok(c)
+            }
+            Err(e) => Err(ssh.explain(e).await),
+        }
     }
 
     async fn handshake(
         r: transport::Reader,
         w: transport::Writer,
         client: &str,
+        remote: bool,
     ) -> JidrResult<Self> {
         let pending: Pending = Arc::default();
         let (events, _) = broadcast::channel(1024);
@@ -187,10 +221,13 @@ impl Client {
                 pid: 0,
                 host: None,
             },
+            ssh: None,
         };
-        let hello = c
-            .call("hello", json!({ "version": VERSION, "client": client }))
-            .await?;
+        let mut params = json!({ "version": VERSION, "client": client });
+        if remote {
+            params["protocol"] = json!(PROTOCOL_VERSION);
+        }
+        let hello = c.call("hello", params).await?;
         c.hello = serde_json::from_value(hello).ctx(ErrorCode::Unexpected, "bad hello reply")?;
         Ok(c)
     }
