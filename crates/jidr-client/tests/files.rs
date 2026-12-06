@@ -3,14 +3,13 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![cfg(unix)]
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use jidr_client::Client;
 use jidr_client::hosts::Hosts;
 use jidr_client::ssh::SshOptions;
-use jidr_core::{Endpoint, JidrPaths};
+use jidr_core::{Endpoint, ErrorCode, JidrPaths};
 use jidr_daemon::testing::TestDaemon;
 use jidr_testkit::{FakeSsh, install_fake_fn, install_fake_ssh};
 use serde_json::json;
@@ -161,7 +160,9 @@ async fn a_file_the_server_already_holds_is_not_sent_again() {
     c.run_with_files("file.install", json!({ "device": "P", "apk": apk }), |_| {})
         .await
         .unwrap();
-    assert_eq!(stored(&c).await, 0);
+    // Regression: a file the server already held may be in use by another
+    // client's command, so it is left to the server's expiry.
+    assert_eq!(stored(&c).await, 1);
     drop(c);
     d.stop().await;
 }
@@ -200,48 +201,114 @@ async fn an_out_file_lands_at_the_local_path_and_is_gone_from_the_server() {
     d.stop().await;
 }
 
+/// Regression: a folder given to `push` used to arrive on the device as a
+/// zip. Only a command that takes a folder (`simulator.install`, its
+/// `pathNote` is `may_be_folder`) gets one zipped; the zip itself is covered
+/// by the unit tests of `files.rs`.
 #[tokio::test]
-async fn a_folder_is_zipped_before_it_is_uploaded() {
+async fn a_folder_given_to_push_is_refused_not_zipped() {
     let tmp = tempfile::tempdir().unwrap();
     let (d, adb) = daemon(tmp.path(), Vec::new()).await;
     let c = remote(tmp.path(), &d).await;
     let app = tmp.path().join("Foo.app");
     std::fs::create_dir_all(app.join("sub")).unwrap();
     std::fs::write(app.join("a.txt"), b"alpha").unwrap();
-    std::fs::write(app.join("sub/b.txt"), b"beta").unwrap();
+
+    let e = c
+        .run_with_files(
+            "file.push",
+            json!({ "device": "P", "local": app, "remote": "/sdcard/Download/" }),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(e.code, ErrorCode::Usage);
+    assert!(e.message.contains("not supported yet"), "{}", e.message);
+    assert!(!adb.log().contains("push"), "{}", adb.log());
+    assert_eq!(stored(&c).await, 0);
+    drop(c);
+    d.stop().await;
+}
+
+/// Regression: `pull` into an existing folder failed on a host (and then
+/// deleted the file it had pulled).
+#[tokio::test]
+async fn pull_into_a_folder_saves_the_device_files_name_there() {
+    let tmp = tempfile::tempdir().unwrap();
+    let content = bytes(3000);
+    let (d, _adb) = daemon(tmp.path(), content.clone()).await;
+    let c = remote(tmp.path(), &d).await;
+    let folder = tmp.path().join("out");
+    std::fs::create_dir(&folder).unwrap();
 
     c.run_with_files(
-        "file.push",
-        json!({ "device": "P", "local": app, "remote": "/sdcard/Download/" }),
+        "file.pull",
+        json!({ "device": "P", "remote": "/sdcard/x.bin", "local": folder }),
         |_| {},
     )
     .await
     .unwrap();
 
-    let log = adb.log();
-    assert!(log.lines().any(|l| l.contains("Foo.app.zip")), "{log}");
-    let pushed = adb.pushed.lock().unwrap().clone();
-    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(pushed)).unwrap();
-    let mut names: Vec<String> = (0..zip.len())
-        .map(|i| zip.by_index(i).unwrap().name().unwrap().into_owned())
-        .collect();
-    names.sort();
-    assert_eq!(
-        names,
-        [
-            "Foo.app/",
-            "Foo.app/a.txt",
-            "Foo.app/sub/",
-            "Foo.app/sub/b.txt"
-        ]
-    );
-    let mut text = String::new();
-    zip.by_name("Foo.app/sub/b.txt")
-        .unwrap()
-        .read_to_string(&mut text)
-        .unwrap();
-    assert_eq!(text, "beta");
+    assert_eq!(std::fs::read(folder.join("x.bin")).unwrap(), content);
     assert_eq!(stored(&c).await, 0);
+    drop(c);
+    d.stop().await;
+}
+
+#[tokio::test]
+async fn pulling_a_device_folder_is_refused_before_it_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (d, adb) = daemon(tmp.path(), Vec::new()).await;
+    let c = remote(tmp.path(), &d).await;
+
+    let e = c
+        .run_with_files(
+            "file.pull",
+            json!({ "device": "P", "remote": "/sdcard/DCIM/", "local": tmp.path().join("o") }),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(e.code, ErrorCode::Usage);
+    assert!(!adb.log().contains("pull"), "{}", adb.log());
+    drop(c);
+    d.stop().await;
+}
+
+/// Regression: a download that failed deleted the server's only copy of the
+/// output (a recording that took minutes).
+#[tokio::test]
+async fn an_output_that_could_not_be_downloaded_stays_on_the_server() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (d, _adb) = daemon(tmp.path(), bytes(2000)).await;
+    let c = remote(tmp.path(), &d).await;
+    // A file where the folder of the output would have to be.
+    let blocker = tmp.path().join("blocker");
+    std::fs::write(&blocker, b"x").unwrap();
+
+    let e = c
+        .run_with_files(
+            "file.pull",
+            json!({ "device": "P", "remote": "/sdcard/x", "local": blocker.join("x.bin") }),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+
+    assert!(
+        e.message.contains("still on the server at"),
+        "{}",
+        e.message
+    );
+    assert!(
+        e.message
+            .contains(&*d.paths.transfers_dir().to_string_lossy()),
+        "{}",
+        e.message
+    );
+    assert_eq!(stored(&c).await, 1, "the pulled file was kept");
     drop(c);
     d.stop().await;
 }

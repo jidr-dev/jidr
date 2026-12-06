@@ -292,6 +292,31 @@ fn a_remote_protocol_mismatch_says_which_side_to_upgrade_and_never_restarts() {
     drop(server);
 }
 
+/// A server whose `jidr` has no `daemon dial` (its argument parser exits 2) is
+/// "too old": exit 8 and the upgrade advice, not an unknown ssh failure.
+#[test]
+fn an_old_jidr_on_the_server_says_to_upgrade_and_exits_8() {
+    let h = hosted_with_mini();
+    set_rules(
+        &h.ssh,
+        &json!([{
+            "stderr": "error: unrecognized subcommand 'dial'\n\nUsage: jidr daemon [OPTIONS]\n",
+            "exit": 2,
+        }]),
+    )
+    .unwrap();
+    let e = h.client.fail(&["--host", "mini", "device", "list"], 8);
+    assert_eq!(e["code"], "daemon_stale", "{e}");
+    assert_eq!(e["data"]["server_too_old"], true, "{e}");
+    assert!(
+        e["message"]
+            .as_str()
+            .unwrap()
+            .contains("upgrade jidr on the older side"),
+        "{e}"
+    );
+}
+
 #[test]
 fn the_shell_sends_a_line_to_the_host_it_names() {
     let h = hosted_with_mini();
@@ -312,12 +337,17 @@ fn the_shell_sends_a_line_to_the_host_it_names() {
 }
 
 /// Makes `host` fail like an unreachable machine while every other host
-/// still reaches the server: the fake's rules match the `ssh` arguments,
-/// whose ninth is the destination (eight `-o` words come first).
+/// still reaches the server: the fake's rules match the `ssh` arguments, in
+/// which the destination comes before the command (the `-o` words and the
+/// port come first).
 fn take_down(h: &Hosted, host: &str) {
     let home = h.server.home.to_str().unwrap();
     let ssh_home = h.server.home.with_file_name("home");
-    let mut down_args = vec!["*"; 8];
+    let shape = jidr_client::ssh::ssh_args(
+        &jidr_client::hosts::SshTarget::parse("ssh://x").unwrap(),
+        Some(std::path::Path::new("/x")),
+    );
+    let mut down_args = vec!["*"; shape.len() - 2];
     down_args.push(host);
     set_rules(
         &h.ssh,

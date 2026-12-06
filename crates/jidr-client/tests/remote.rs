@@ -8,9 +8,9 @@ use std::time::Duration;
 use jidr_client::Client;
 use jidr_client::hosts::Hosts;
 use jidr_client::ssh::SshOptions;
-use jidr_core::{Endpoint, ErrorCode, JidrPaths};
+use jidr_core::{Endpoint, ErrorCode, JidrError, JidrPaths};
 use jidr_daemon::testing::TestDaemon;
-use jidr_testkit::{FakeSsh, install_fake, install_fake_ssh};
+use jidr_testkit::{FakeSsh, install_fake, install_fake_ssh, set_rules};
 use serde_json::json;
 
 const DIAL: &str = r#"{"jsonrpc":"2.0","method":"dial","params":{"ssh_client":"10.0.0.2 5000 22","ssh_connection":"10.0.0.2 5000 10.0.0.1 22"}}"#;
@@ -25,16 +25,32 @@ fn client_paths(tmp: &Path) -> JidrPaths {
 }
 
 fn opts(ssh: PathBuf) -> SshOptions {
+    opts_waiting(ssh, Duration::from_secs(60))
+}
+
+/// Short reconnect backoff; a call waits `wait` for a reconnect.
+fn opts_waiting(ssh: PathBuf, wait: Duration) -> SshOptions {
     SshOptions {
         program: Some(ssh),
         reconnect_start: Some(Duration::from_millis(50)),
         reconnect_max: Some(Duration::from_millis(200)),
+        reconnect_wait: Some(wait),
     }
 }
 
 /// A daemon, and a client of host `mini` whose fake `ssh` dies when the
 /// returned stop file is created.
 async fn remote_client(tmp: &Path) -> (TestDaemon, Client, PathBuf) {
+    let (d, c, stop, _ssh) = remote_client_waiting(tmp, Duration::from_secs(60)).await;
+    (d, c, stop)
+}
+
+/// [`remote_client`] with the wait of a call for a reconnect, and the fake
+/// `ssh` too (its rules can be replaced).
+async fn remote_client_waiting(
+    tmp: &Path,
+    wait: Duration,
+) -> (TestDaemon, Client, PathBuf, PathBuf) {
     let d = TestDaemon::start(tmp).await.unwrap();
     let Endpoint::Unix(socket) = d.paths.endpoint() else {
         panic!("a Unix socket");
@@ -49,10 +65,83 @@ async fn remote_client(tmp: &Path) -> (TestDaemon, Client, PathBuf) {
         },
     )
     .unwrap();
-    let c = Client::connect_host_with(&client_paths(tmp), "mini", "test", &opts(ssh))
+    let c = Client::connect_host_with(
+        &client_paths(tmp),
+        "mini",
+        "test",
+        &opts_waiting(ssh.clone(), wait),
+    )
+    .await
+    .unwrap();
+    (d, c, stop, ssh)
+}
+
+/// Follows a job with `run`, breaks the connection and makes every later
+/// `ssh` fail with `stderr` (exit 255); returns what the follower gets.
+async fn follower_after_a_break(stderr: &str, wait: Duration) -> (JidrError, JidrError) {
+    let tmp = tempfile::tempdir().unwrap();
+    let (d, c, stop, ssh) = remote_client_waiting(tmp.path(), wait).await;
+    let c = std::sync::Arc::new(c);
+    c.call("device.create", json!({ "name": "P", "image": "35" }))
         .await
         .unwrap();
-    (d, c, stop)
+    let gate = d.backend.gate_starts();
+    let follower = {
+        let c = c.clone();
+        tokio::spawn(async move {
+            c.run("device.start", json!({ "device": "P" }), |_| {})
+                .await
+        })
+    };
+    loop {
+        let jobs = c.call("jobs.list", json!({})).await.unwrap();
+        if jobs.as_array().is_some_and(|l| !l.is_empty()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    set_rules(&ssh, &json!([{ "stderr": stderr, "exit": 255 }])).unwrap();
+    std::fs::write(&stop, b"").unwrap();
+
+    let got = tokio::time::timeout(Duration::from_secs(20), follower)
+        .await
+        .expect("the follower must not wait for ever")
+        .unwrap()
+        .unwrap_err();
+    let later = c.call("device.list", json!({})).await.unwrap_err();
+    gate.add_permits(1);
+    drop(c);
+    d.stop().await;
+    (got, later)
+}
+
+fn ssh_kind(e: &JidrError) -> Option<&str> {
+    e.data.as_ref().and_then(|d| d["ssh"].as_str())
+}
+
+/// Regression: after the key was refused (or the host key changed, or the
+/// server was upgraded) the client redialled for ever and a followed job
+/// never returned.
+#[tokio::test]
+async fn a_refused_key_ends_the_reconnecting_and_the_waiting_call_gets_the_error() {
+    let (got, later) = follower_after_a_break(
+        "me@mini.local: Permission denied (publickey).\n",
+        Duration::from_secs(60),
+    )
+    .await;
+    assert_eq!(ssh_kind(&got), Some("auth"), "{got:?}");
+    assert_eq!(ssh_kind(&later), Some("auth"), "later calls fail alike");
+}
+
+/// A host that stays unreachable is waited for, but not for ever.
+#[tokio::test]
+async fn an_unreachable_host_is_waited_for_only_so_long() {
+    let (got, _later) = follower_after_a_break(
+        "ssh: connect to host mini.local port 2222: Connection refused\n",
+        Duration::from_millis(600),
+    )
+    .await;
+    assert_eq!(ssh_kind(&got), Some("unreachable"), "{got:?}");
 }
 
 /// Kills the fake `ssh` and waits for the client to be connected again.
@@ -294,6 +383,30 @@ async fn ssh_failures_become_typed_errors() {
         "{}",
         e.message
     );
+}
+
+/// A `jidr` from before `daemon dial` fails in its argument parser: `ssh`
+/// exits 2. That is "server too old", not an unknown ssh failure.
+#[tokio::test]
+async fn an_old_jidr_on_the_server_is_a_stale_server_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = client_paths(tmp.path());
+    let ssh = install_fake(
+        &tmp.path().join("bin"),
+        "ssh",
+        &json!([{
+            "stderr": "error: unrecognized subcommand 'dial'\n\nUsage: jidr daemon [OPTIONS]\n",
+            "exit": 2,
+        }]),
+    )
+    .unwrap();
+    let e = Client::connect_host_with(&paths, "mini", "test", &opts(ssh))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::DaemonStale, "{e:?}");
+    let data = e.data.unwrap();
+    assert_eq!(data["remote"], true);
+    assert_eq!(data["server_too_old"], true);
 }
 
 #[tokio::test]

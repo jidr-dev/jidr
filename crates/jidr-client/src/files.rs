@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use jidr_core::provider::{CommandSpec, PathDir, PathNote};
+use jidr_core::provider::{PathDir, PathNote};
 use jidr_core::{ErrorCode, JidrError, JidrResult, Job, ResultExt};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -29,9 +29,55 @@ const ATTEMPTS: usize = 5;
 /// What a client remembers about its server between calls.
 #[derive(Debug, Default)]
 pub(crate) struct FileState {
-    specs: OnceCell<BTreeMap<String, CommandSpec>>,
+    specs: OnceCell<BTreeMap<String, PathSpec>>,
     checked: OnceCell<()>,
-    dir: OnceCell<PathBuf>,
+    /// The server's transfers folder. A server path, so a `String` joined
+    /// with `/` whatever this client's OS is.
+    dir: OnceCell<String>,
+}
+
+/// What `commands.list` says about a command's paths. Read leniently: a
+/// newer server may add a direction or a note this client doesn't know, and
+/// that must not break the commands that have none of it.
+#[derive(Debug, Clone, Default)]
+struct PathSpec {
+    paths: BTreeMap<String, PathDir>,
+    note: Option<PathNote>,
+}
+
+impl PathSpec {
+    /// The `paths` and `pathNote` of every command in a `commands.list`
+    /// result. A direction that isn't known makes that param "not a file"; a
+    /// note that isn't known is ignored.
+    fn decode(list: &Value) -> BTreeMap<String, PathSpec> {
+        let direction = |v: &Value| match v.as_str() {
+            Some("in") => Some(PathDir::In),
+            Some("out") => Some(PathDir::Out),
+            _ => None,
+        };
+        list.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| {
+                let id = c.get("id")?.as_str()?.to_owned();
+                let paths = c
+                    .get("paths")
+                    .and_then(Value::as_object)
+                    .map(|o| {
+                        o.iter()
+                            .filter_map(|(k, v)| Some((k.clone(), direction(v)?)))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let note = match c.get("pathNote").and_then(Value::as_str) {
+                    Some("local_folder") => Some(PathNote::LocalFolder),
+                    Some("may_be_folder") => Some(PathNote::MayBeFolder),
+                    _ => None,
+                };
+                Some((id, PathSpec { paths, note }))
+            })
+            .collect()
+    }
 }
 
 /// A command's params once its `in` files are on the server, and what is left
@@ -47,11 +93,7 @@ pub struct Prepared {
 #[derive(Debug)]
 enum Output {
     /// The caller named a local file: the command wrote `server`.
-    Given {
-        key: String,
-        server: String,
-        local: PathBuf,
-    },
+    Given { server: String, local: PathBuf },
     /// The caller named none: the server picked a file, named in the result.
     Omitted { key: String },
 }
@@ -65,43 +107,60 @@ impl Prepared {
 
     /// Fetches the `out` files to the local paths the caller gave (or, for an
     /// output the caller left out, into the client's own capture folder under
-    /// the server's file name), deletes the server's copies, `in` uploads
-    /// included, and returns `result` with those paths made local.
+    /// the server's file name), deletes the server's copies that were sent or
+    /// fetched, and returns `result` with those paths made local. An output
+    /// that could not be fetched stays on the server (its expiry removes it
+    /// later): the error names its server path.
     pub async fn finish(self, client: &Client, mut result: Value) -> JidrResult<Value> {
         let mut stale = self.uploads;
-        let mut outcome = Ok(());
+        let mut kept = Vec::new();
+        let mut failure = None;
         for output in self.outputs {
-            let (key, server, local) = match output {
-                Output::Given { key, server, local } => (key, server, local),
+            let (server, local) = match output {
+                Output::Given { server, local } => (server, local),
                 Output::Omitted { key } => {
-                    let Some((key, server)) = result_path(&result, &key) else {
+                    let Some((_, server)) = result_path(&result, &key) else {
                         continue;
                     };
                     let local = capture_local(&server);
-                    (key, server, local)
+                    (server, local)
                 }
             };
-            stale.push(server.clone());
-            if outcome.is_ok() {
-                match client.download(&server, &local).await {
-                    Ok(()) => {
-                        if let Some(fields) = result.as_object_mut() {
-                            // The result may name the file under another key
-                            // than the param (`device.logs`: `output` / `path`).
-                            for field in fields.values_mut() {
-                                if field.as_str() == Some(server.as_str()) {
-                                    *field = json!(local);
-                                }
+            if failure.is_some() {
+                kept.push(server);
+                continue;
+            }
+            match client.download(&server, &local).await {
+                Ok(()) => {
+                    if let Some(fields) = result.as_object_mut() {
+                        // The result may name the file under another key
+                        // than the param (`device.logs`: `output` / `path`).
+                        for field in fields.values_mut() {
+                            if field.as_str() == Some(server.as_str()) {
+                                *field = json!(local);
                             }
-                            fields.insert(key, json!(local));
                         }
                     }
-                    Err(e) => outcome = Err(e),
+                    stale.push(server);
+                }
+                Err(e) => {
+                    kept.push(server);
+                    failure = Some(e);
                 }
             }
         }
         client.delete_all(&stale).await;
-        outcome.map(|()| result)
+        match failure {
+            None => Ok(result),
+            Some(mut e) => {
+                e.message = format!(
+                    "{}; the file is still on the server at {} (it is removed after 24 hours)",
+                    e.message,
+                    kept.join(", ")
+                );
+                Err(e)
+            }
+        }
     }
 
     /// Removes the server's copies when the command failed or never ran.
@@ -155,7 +214,7 @@ impl Client {
             self.command_specs()
                 .await?
                 .get(method)
-                .filter(|s| !s.paths.is_empty() && s.path_note != Some(PathNote::LocalFolder))
+                .filter(|s| !s.paths.is_empty() && s.note != Some(PathNote::LocalFolder))
                 .cloned()
         } else {
             None
@@ -165,7 +224,9 @@ impl Client {
             return Ok(prepared);
         };
         let mut params = params;
-        let moved = self.move_in(&spec, &mut params, &mut prepared).await;
+        let moved = self
+            .move_in(method, &spec, &mut params, &mut prepared)
+            .await;
         prepared.params = params;
         match moved {
             Ok(()) => Ok(prepared),
@@ -177,14 +238,12 @@ impl Client {
     }
 
     /// `commands.list`, read once per client.
-    async fn command_specs(&self) -> JidrResult<&BTreeMap<String, CommandSpec>> {
+    async fn command_specs(&self) -> JidrResult<&BTreeMap<String, PathSpec>> {
         self.files
             .specs
             .get_or_try_init(|| async {
                 let list = self.call("commands.list", json!({})).await?;
-                let list: Vec<CommandSpec> =
-                    serde_json::from_value(list).ctx(ErrorCode::Unexpected, "decoding commands")?;
-                Ok(list.into_iter().map(|s| (s.id.clone(), s)).collect())
+                Ok(PathSpec::decode(&list))
             })
             .await
     }
@@ -193,10 +252,24 @@ impl Client {
     /// transfers folder.
     async fn move_in(
         &self,
-        spec: &CommandSpec,
+        method: &str,
+        spec: &PathSpec,
         params: &mut Value,
         prepared: &mut Prepared,
     ) -> JidrResult<()> {
+        // A folder on the device comes back from `adb pull` as a folder,
+        // which `transfer.read` can't send.
+        if method == "file.pull"
+            && params
+                .get("remote")
+                .and_then(Value::as_str)
+                .is_some_and(|r| r.ends_with('/'))
+        {
+            return Err(JidrError::usage(
+                "pulling a folder from a device to a remote host is not supported yet",
+            ));
+        }
+        let folders = spec.note == Some(PathNote::MayBeFolder);
         let given = |params: &Value, param: &str| {
             params
                 .get(param)
@@ -219,23 +292,25 @@ impl Client {
         for (param, dir) in &spec.paths {
             match (dir, given(params, param)) {
                 (PathDir::In, Some((_, value))) => {
-                    params[param.as_str()] = self.send_value(value, prepared).await?;
+                    params[param.as_str()] = self.send_value(value, folders, prepared).await?;
                 }
                 (PathDir::Out, Some((_, Value::String(local)))) => {
                     let dir = self.transfers_dir().await?;
-                    let name = Path::new(&local)
+                    // Into a folder: as locally, `<folder>/<the device file's name>`.
+                    let mut local = PathBuf::from(local);
+                    if local.is_dir() {
+                        local.push(device_file_name(params));
+                    }
+                    let name = local
                         .file_name()
                         .map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned());
-                    let server = dir
-                        .join(format!("{}-{name}", Uuid::new_v4().simple()))
-                        .to_string_lossy()
-                        .into_owned();
+                    let server = format!(
+                        "{}/{}-{name}",
+                        dir.trim_end_matches('/'),
+                        Uuid::new_v4().simple()
+                    );
                     params[param.as_str()] = json!(server);
-                    prepared.outputs.push(Output::Given {
-                        key: param.clone(),
-                        server,
-                        local: PathBuf::from(local),
-                    });
+                    prepared.outputs.push(Output::Given { server, local });
                 }
                 (PathDir::Out, None) => prepared
                     .outputs
@@ -248,15 +323,22 @@ impl Client {
 
     /// A path param's value with every local path replaced by its server
     /// path (an array is handled per entry).
-    async fn send_value(&self, value: Value, prepared: &mut Prepared) -> JidrResult<Value> {
+    async fn send_value(
+        &self,
+        value: Value,
+        folders: bool,
+        prepared: &mut Prepared,
+    ) -> JidrResult<Value> {
         match value {
-            Value::String(local) => Ok(json!(self.send_path(Path::new(&local), prepared).await?)),
+            Value::String(local) => Ok(json!(
+                self.send_path(Path::new(&local), folders, prepared).await?
+            )),
             Value::Array(entries) => {
                 let mut sent = Vec::with_capacity(entries.len());
                 for entry in entries {
                     sent.push(match entry {
                         Value::String(local) => {
-                            json!(self.send_path(Path::new(&local), prepared).await?)
+                            json!(self.send_path(Path::new(&local), folders, prepared).await?)
                         }
                         other => other,
                     });
@@ -267,10 +349,22 @@ impl Client {
         }
     }
 
-    /// Uploads a file, or a folder zipped first, and returns its server path.
-    async fn send_path(&self, local: &Path, prepared: &mut Prepared) -> JidrResult<String> {
+    /// Uploads a file, or a folder zipped first when the command takes one
+    /// (`folders`), and returns its server path.
+    async fn send_path(
+        &self,
+        local: &Path,
+        folders: bool,
+        prepared: &mut Prepared,
+    ) -> JidrResult<String> {
         let meta = std::fs::metadata(local).map_err(|e| open_error(local, &e))?;
         let (file, _zip) = if meta.is_dir() {
+            if !folders {
+                return Err(JidrError::usage(format!(
+                    "{} is a folder: pushing a folder to a remote host is not supported yet",
+                    local.display()
+                )));
+            }
             let local = local.to_owned();
             let zipped = tokio::task::spawn_blocking(move || zip_folder(&local))
                 .await
@@ -279,14 +373,20 @@ impl Client {
         } else {
             (local.to_owned(), None)
         };
-        let server = self.upload(&file).await?;
-        prepared.uploads.push(server.clone());
+        let (server, shared) = self.upload(&file).await?;
+        // A file the server already held may be in use by another command
+        // of another client: it is left to the server's expiry.
+        if !shared {
+            prepared.uploads.push(server.clone());
+        }
         Ok(server)
     }
 
     /// `transfer.upload`, `write`s from the offset the server holds, `finish`.
     /// A connection that breaks meanwhile resumes where the server stopped.
-    async fn upload(&self, file: &Path) -> JidrResult<String> {
+    /// Returns the server path, and whether the server held the whole file
+    /// before this client wrote anything.
+    async fn upload(&self, file: &Path) -> JidrResult<(String, bool)> {
         let name = upload_name(file);
         let path = file.to_owned();
         let (size, sha256) = tokio::task::spawn_blocking(move || hash_file(&path))
@@ -297,9 +397,11 @@ impl Client {
             match self.upload_once(file, &name, size, &sha256).await {
                 Err(e) if is_lost(&e) && attempt < ATTEMPTS => {
                     attempt += 1;
-                    self.wait_connected().await;
+                    self.wait_connected().await?;
                 }
-                done => return done,
+                // Only the first attempt tells what the server held: after a
+                // break, the bytes on the server are this client's own.
+                done => return done.map(|up| (up.path, attempt == 1 && up.held)),
             }
         }
     }
@@ -310,7 +412,7 @@ impl Client {
         name: &str,
         size: u64,
         sha256: &str,
-    ) -> JidrResult<String> {
+    ) -> JidrResult<Uploaded> {
         let up = self
             .call(
                 "transfer.upload",
@@ -322,11 +424,12 @@ impl Client {
         else {
             return Err(JidrError::unexpected("bad transfer.upload reply"));
         };
-        if let Some(dir) = Path::new(path).parent().and_then(Path::parent) {
-            let _ = self.files.dir.set(dir.to_owned());
+        if let Some(dir) = transfers_of(path) {
+            let _ = self.files.dir.set(dir);
         }
         let chunk = field("chunk_size").as_u64().unwrap_or(1 << 20).max(1);
         let mut offset = field("offset").as_u64().unwrap_or(0);
+        let held = offset >= size;
         // Nothing to read (and no file) when the server already has it all.
         let mut open = None;
         if offset < size {
@@ -368,28 +471,27 @@ impl Client {
             };
         }
         let done = self.call("transfer.finish", json!({ "id": id })).await?;
-        Ok(done["path"].as_str().unwrap_or(path).to_owned())
+        Ok(Uploaded {
+            path: done["path"].as_str().unwrap_or(path).to_owned(),
+            held,
+        })
     }
 
     /// The server's transfers folder: from an upload's path, else found with
-    /// an upload of no bytes (removed again).
-    async fn transfers_dir(&self) -> JidrResult<PathBuf> {
+    /// an upload of no bytes (its file removed again).
+    async fn transfers_dir(&self) -> JidrResult<String> {
         self.files
             .dir
             .get_or_try_init(|| async {
                 let probe = self
                     .upload_once(Path::new(""), "probe", 0, EMPTY_SHA256)
-                    .await?;
-                let folder = Path::new(&probe).parent().map(Path::to_owned);
-                let dir = folder
-                    .as_deref()
-                    .and_then(Path::parent)
-                    .map(Path::to_owned)
+                    .await?
+                    .path;
+                let dir = transfers_of(&probe)
                     .ok_or_else(|| JidrError::unexpected("bad transfer.finish reply"))?;
-                if let Some(folder) = folder {
-                    self.delete_all(&[folder.to_string_lossy().into_owned()])
-                        .await;
-                }
+                // Only the probe's own file: the folder of the empty hash
+                // may hold another client's zero-byte upload.
+                self.delete_all(&[probe]).await;
                 Ok(dir)
             })
             .await
@@ -427,7 +529,7 @@ impl Client {
                 Ok(v) => v,
                 Err(e) if is_lost(&e) && attempt < ATTEMPTS => {
                     attempt += 1;
-                    self.wait_connected().await;
+                    self.wait_connected().await?;
                     continue;
                 }
                 Err(e) => return Err(e),
@@ -462,6 +564,32 @@ impl Client {
             let _ = self.call("transfer.delete", json!({ "path": path })).await;
         }
     }
+}
+
+/// What `transfer.upload` and `transfer.finish` made of one file.
+struct Uploaded {
+    path: String,
+    /// The server held every byte before this client wrote any.
+    held: bool,
+}
+
+/// The transfers folder of an upload's server path, `<dir>/<hash>/<name>`.
+/// Server paths always use `/`, whatever this client's OS is.
+fn transfers_of(path: &str) -> Option<String> {
+    let (hash_dir, _) = path.rsplit_once('/')?;
+    let (dir, _) = hash_dir.rsplit_once('/')?;
+    (!dir.is_empty()).then(|| dir.to_owned())
+}
+
+/// The file name of the device path a command acts on (`remote`), for an
+/// `out` path given as a folder; `file` when there is none.
+fn device_file_name(params: &Value) -> String {
+    params
+        .get("remote")
+        .and_then(Value::as_str)
+        .and_then(|r| r.rsplit('/').find(|s| !s.is_empty()))
+        .unwrap_or("file")
+        .to_owned()
 }
 
 /// The server path in `result` that an omitted output left, and its key: the
@@ -588,15 +716,15 @@ impl Drop for Zipped {
 /// Entries are sorted and carry no time, so the same folder zips to the same
 /// bytes and a second upload is skipped by its hash.
 fn zip_folder(folder: &Path) -> JidrResult<Zipped> {
+    // A folder given through a link (`Latest.app`) is zipped for what it
+    // points at, under the name it was given.
+    let root = folder.canonicalize().map_err(|e| open_error(folder, &e))?;
     let top = folder
-        .canonicalize()
-        .ok()
-        .as_deref()
-        .and_then(Path::file_name)
-        .or_else(|| folder.file_name())
+        .file_name()
+        .or_else(|| root.file_name())
         .map_or_else(|| "folder".into(), |n| n.to_string_lossy().into_owned());
     let dir = std::env::temp_dir().join(format!("jidr-upload-{}", Uuid::new_v4().simple()));
-    std::fs::create_dir_all(&dir).ctx(ErrorCode::Unexpected, "creating a temporary folder")?;
+    create_private_dir(&dir).ctx(ErrorCode::Unexpected, "creating a temporary folder")?;
     let file = dir.join(format!("{}.zip", upload_name(Path::new(&top))));
     let zipped = Zipped {
         file: file.clone(),
@@ -604,9 +732,23 @@ fn zip_folder(folder: &Path) -> JidrResult<Zipped> {
     };
     let out = std::fs::File::create(&file).ctx(ErrorCode::Unexpected, "creating the zip")?;
     let mut zip = zip::ZipWriter::new(out);
-    zip_entry(&mut zip, folder, &top)?;
+    zip_entry(&mut zip, &root, &top)?;
     zip.finish().ctx(ErrorCode::Unexpected, "writing the zip")?;
     Ok(zipped)
+}
+
+/// Creates `dir` readable by this user only (mode `0700` on Unix).
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(dir)
 }
 
 fn zip_entry(zip: &mut zip::ZipWriter<std::fs::File>, path: &Path, name: &str) -> JidrResult<()> {
@@ -638,11 +780,17 @@ fn zip_entry(zip: &mut zip::ZipWriter<std::fs::File>, path: &Path, name: &str) -
             let child_name = format!("{name}/{}", child.to_string_lossy());
             zip_entry(zip, &path.join(&child), &child_name)?;
         }
-    } else {
+    } else if meta.is_file() {
         zip.start_file(name, opts)
             .map_err(|e| JidrError::unexpected(what(&e)))?;
         let mut f = std::fs::File::open(path).map_err(|e| open_error(path, &e))?;
         std::io::copy(&mut f, zip).map_err(|e| JidrError::unexpected(what(&e)))?;
+    } else {
+        // A pipe would block the zip for ever; a socket or device has no bytes to send.
+        return Err(JidrError::usage(format!(
+            "{} is not a file, folder or link (a pipe, socket or device?), so it can't be sent to a remote host",
+            path.display()
+        )));
     }
     Ok(())
 }
@@ -685,5 +833,96 @@ mod tests {
     fn upload_names_are_one_safe_component() {
         assert_eq!(upload_name(Path::new("/a/b:c?.apk")), "b-c-.apk");
         assert_eq!(upload_name(Path::new("..")), "file");
+    }
+
+    #[test]
+    fn server_paths_split_on_slashes_only() {
+        assert_eq!(
+            transfers_of("/data/transfers/ab12/app.apk").as_deref(),
+            Some("/data/transfers")
+        );
+        assert_eq!(transfers_of("transfers\\ab12\\app.apk"), None);
+        assert_eq!(transfers_of("/ab12/app.apk"), None);
+    }
+
+    #[test]
+    fn an_out_folder_is_named_after_the_device_file() {
+        let name = |remote: &str| device_file_name(&json!({ "remote": remote }));
+        assert_eq!(name("/sdcard/Download/a.txt"), "a.txt");
+        assert_eq!(name("/sdcard/DCIM/"), "DCIM");
+        assert_eq!(device_file_name(&json!({})), "file");
+    }
+
+    /// Regression: a newer server's unknown direction or note broke every
+    /// remote command.
+    #[test]
+    fn commands_with_an_unknown_direction_or_note_are_read_anyway() {
+        let list = json!([
+            { "id": "input.tap", "label": "Tap" },
+            { "id": "file.pull", "paths": { "local": "out", "remote": "sideways" }, "pathNote": "may_be_url" },
+            { "id": "simulator.install", "paths": { "app": "in" }, "pathNote": "may_be_folder" },
+            { "id": "sync.start", "paths": { "folder": "in" }, "pathNote": "local_folder" },
+            { "label": "no id" },
+        ]);
+        let specs = PathSpec::decode(&list);
+        assert_eq!(specs.len(), 4);
+        assert!(specs["input.tap"].paths.is_empty());
+        let pull = &specs["file.pull"];
+        assert_eq!(pull.paths.len(), 1, "the unknown direction is not a file");
+        assert_eq!(pull.paths["local"], PathDir::Out);
+        assert_eq!(pull.note, None);
+        assert_eq!(specs["simulator.install"].note, Some(PathNote::MayBeFolder));
+        assert_eq!(specs["sync.start"].note, Some(PathNote::LocalFolder));
+    }
+
+    #[cfg(unix)]
+    fn names_in(zip: &Zipped) -> Vec<String> {
+        let mut z = zip::ZipArchive::new(std::fs::File::open(&zip.file).unwrap()).unwrap();
+        let mut names: Vec<String> = (0..z.len())
+            .map(|i| z.by_index(i).unwrap().name().unwrap().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Regression: a folder given as a link (`Latest.app`) zipped as one
+    /// symlink entry.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_given_through_a_link_is_zipped_under_the_given_name() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("Build-42.app");
+        std::fs::create_dir_all(real.join("sub")).unwrap();
+        std::fs::write(real.join("sub/a.txt"), b"a").unwrap();
+        let link = tmp.path().join("Latest.app");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let zipped = zip_folder(&link).unwrap();
+        assert_eq!(
+            names_in(&zipped),
+            ["Latest.app/", "Latest.app/sub/", "Latest.app/sub/a.txt"]
+        );
+        let mode = std::fs::metadata(&zipped.dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "the staging folder is private");
+        let dir = zipped.dir.clone();
+        drop(zipped);
+        assert!(!dir.exists(), "the staging folder is removed on drop");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_in_a_folder_is_refused_not_zipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("F");
+        std::fs::create_dir(&folder).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(folder.join("s")).unwrap();
+        let e = zip_folder(&folder).unwrap_err();
+        assert_eq!(e.code, ErrorCode::Usage);
+        assert!(
+            e.message.contains("not a file, folder or link"),
+            "{}",
+            e.message
+        );
     }
 }

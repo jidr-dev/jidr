@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use jidr_core::process::NoConsole;
 use jidr_core::{ErrorCode, JidrError, JidrPaths, JidrResult};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -33,6 +34,9 @@ const EXIT_WAIT: Duration = Duration::from_secs(2);
 /// The reconnect backoff of a broken connection: 1, 2, 4 ... up to 30 s.
 const RECONNECT_START: Duration = Duration::from_secs(1);
 const RECONNECT_MAX: Duration = Duration::from_secs(30);
+/// How long a call waits for a broken connection to come back before it gets
+/// the last connection error.
+const RECONNECT_WAIT: Duration = Duration::from_secs(120);
 /// How much of `ssh`'s stderr is kept.
 const STDERR_CAP: usize = 8 * 1024;
 
@@ -46,9 +50,17 @@ pub struct SshOptions {
     pub reconnect_start: Option<Duration>,
     /// The longest wait between reconnect attempts (default 30 s).
     pub reconnect_max: Option<Duration>,
+    /// How long a call waits for a broken connection to come back (default
+    /// 2 minutes); then it fails with the last connection error.
+    pub reconnect_wait: Option<Duration>,
 }
 
 impl SshOptions {
+    /// How long a call waits for a reconnect.
+    pub(crate) fn wait(&self) -> Duration {
+        self.reconnect_wait.unwrap_or(RECONNECT_WAIT)
+    }
+
     /// The reconnect backoff: first wait and cap.
     pub(crate) fn backoff(&self) -> (Duration, Duration) {
         (
@@ -68,12 +80,18 @@ impl SshOptions {
 
 /// The folder for `ssh`'s control sockets: `<data>/ssh`, or
 /// `/tmp/jidr-<8 hex of the SHA-256 of the data folder>` when
-/// `<folder>/<%C>` would pass the socket path limit. A pure function; the
-/// folder is created by [`ensure_control_dir`].
+/// `<folder>/<%C>` would pass the socket path limit, or when the data folder's
+/// path has whitespace, `"` or `%` (`ssh` splits an `-o` value on whitespace
+/// and expands `%`). A pure function; the folder is created by
+/// [`ensure_control_dir`].
 pub fn control_dir(paths: &JidrPaths) -> PathBuf {
     let dir = paths.data.join("ssh");
     let longest = dir.as_os_str().len() + 1 + CONTROL_NAME_LEN;
-    if longest <= MAX_CONTROL_PATH {
+    let plain = !dir
+        .to_string_lossy()
+        .chars()
+        .any(|c| c.is_whitespace() || c == '"' || c == '%');
+    if plain && longest <= MAX_CONTROL_PATH {
         return dir;
     }
     let digest = Sha256::digest(paths.data.as_os_str().as_encoded_bytes());
@@ -91,12 +109,24 @@ fn ensure_control_dir(paths: &JidrPaths) -> JidrResult<PathBuf> {
     };
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&dir)
             .map_err(fail)?;
+        // The folder under `/tmp` has a name anyone can predict: it must be a
+        // real folder (not a link somewhere else) of the data folder's owner.
+        let meta = std::fs::symlink_metadata(&dir).map_err(fail)?;
+        let foreign = std::fs::metadata(&paths.data)
+            .map(|data| data.uid() != meta.uid())
+            .unwrap_or(false);
+        if !meta.is_dir() || foreign {
+            return Err(JidrError::unexpected(format!(
+                "the ssh control folder {} is a link or belongs to another user; remove it and try again",
+                dir.display()
+            )));
+        }
         // A folder that already existed may have looser rights.
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(fail)?;
     }
@@ -108,7 +138,18 @@ fn ensure_control_dir(paths: &JidrPaths) -> JidrResult<PathBuf> {
 /// The arguments of `ssh` for `target`. `control` is the control socket
 /// folder; without it (Windows, D10) no `Control*` option is given.
 pub fn ssh_args(target: &SshTarget, control: Option<&Path>) -> Vec<OsString> {
-    let mut args: Vec<OsString> = vec!["-o".into(), "BatchMode=yes".into()];
+    // The keepalive and connect timeout make a dead link end the `ssh`
+    // (and so start the reconnect) instead of hanging for hours.
+    let mut args: Vec<OsString> = Vec::new();
+    for opt in [
+        "BatchMode=yes",
+        "ServerAliveInterval=15",
+        "ServerAliveCountMax=3",
+        "ConnectTimeout=10",
+    ] {
+        args.push("-o".into());
+        args.push(opt.into());
+    }
     if let Some(dir) = control {
         let mut path = OsString::from("ControlPath=");
         path.push(dir.join("%C"));
@@ -155,6 +196,7 @@ impl Ssh {
         };
         let program = opts.program();
         let mut child = Command::new(&program)
+            .no_console()
             .args(ssh_args(target, control.as_deref()))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -218,6 +260,34 @@ impl Ssh {
     }
 }
 
+/// The error for a server whose `jidr` or daemon predates remote support
+/// (D53): `daemon_stale` with `details {remote: true, server_too_old: true}`.
+pub(crate) fn server_too_old(host: &str) -> JidrError {
+    JidrError::new(
+        ErrorCode::DaemonStale,
+        format!(
+            "jidr on '{host}' is older than remote support; upgrade it (or restart its daemon)"
+        ),
+    )
+    .with_data(json!({ "remote": true, "server_too_old": true, "host": host }))
+}
+
+/// Whether `e` is what a daemon older than D53 answers to a `hello` that
+/// carries `protocol`: `usage`, "unknown field `protocol`".
+pub(crate) fn is_old_hello(e: &JidrError) -> bool {
+    e.code == ErrorCode::Usage && e.message.contains("protocol")
+}
+
+/// Whether reconnecting can't fix `e`: a refused key, an untrusted host key,
+/// no `jidr` on the server, or a server that is too old or another release.
+pub(crate) fn is_permanent(e: &JidrError) -> bool {
+    e.code == ErrorCode::DaemonStale
+        || e.data
+            .as_ref()
+            .and_then(|d| d["ssh"].as_str())
+            .is_some_and(|k| matches!(k, "auth" | "host_key" | "no_jidr"))
+}
+
 /// Who `ssh` was talking to, for the messages.
 struct Failure<'a> {
     host: &'a str,
@@ -235,6 +305,10 @@ fn classify(f: &Failure<'_>, exit: Option<i32>, stderr: &str) -> JidrError {
         Some(p) => format!("ssh -p {p} {}", f.destination),
         None => format!("ssh {}", f.destination),
     };
+    // A `jidr` from before `daemon dial` fails in its argument parser.
+    if exit == Some(2) && has(&["unrecognized subcommand"]) {
+        return server_too_old(f.host);
+    }
     let (kind, message) = if has(&[
         "Host key verification failed",
         "REMOTE HOST IDENTIFICATION HAS CHANGED",
@@ -333,15 +407,25 @@ mod tests {
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
+        let control_path = format!(
+            "ControlPath={}",
+            Path::new("/d/ssh").join("%C").to_string_lossy()
+        );
         assert_eq!(
             args,
             [
                 "-o",
                 "BatchMode=yes",
                 "-o",
+                "ServerAliveInterval=15",
+                "-o",
+                "ServerAliveCountMax=3",
+                "-o",
+                "ConnectTimeout=10",
+                "-o",
                 "ControlMaster=auto",
                 "-o",
-                "ControlPath=/d/ssh/%C",
+                control_path.as_str(),
                 "-o",
                 "ControlPersist=60",
                 "-p",
@@ -352,6 +436,99 @@ mod tests {
         );
         let bare = SshTarget::parse("ssh://mini").unwrap();
         let args = ssh_args(&bare, None);
-        assert_eq!(args.len(), 4, "no Control options and no -p: {args:?}");
+        assert_eq!(
+            args.len(),
+            10,
+            "four -o options, no Control options and no -p: {args:?}"
+        );
+    }
+
+    #[test]
+    fn a_data_folder_ssh_would_split_or_expand_takes_the_tmp_fallback() {
+        for data in [
+            "/Volumes/My SSD/j",
+            "/home/a\"b/j",
+            "/home/100%/j",
+            "/h/a\tb",
+        ] {
+            let dir = control_dir(&paths(data));
+            assert_eq!(dir.parent().unwrap(), Path::new("/tmp"), "{data}");
+        }
+    }
+
+    #[test]
+    fn a_clap_error_from_an_old_jidr_is_a_server_too_old_error() {
+        let f = Failure {
+            host: "mini",
+            destination: "me@mini",
+            port: None,
+        };
+        let e = classify(
+            &f,
+            Some(2),
+            "error: unrecognized subcommand 'dial'\n\nUsage: jidr daemon [OPTIONS]\n",
+        );
+        assert_eq!(e.code, ErrorCode::DaemonStale);
+        let data = e.data.unwrap();
+        assert_eq!(data["remote"], true);
+        assert_eq!(data["server_too_old"], true);
+        let usage = JidrError::usage("invalid params: unknown field `protocol`");
+        assert!(is_old_hello(&usage));
+        assert!(!is_old_hello(&JidrError::usage("unknown field `name`")));
+    }
+
+    #[test]
+    fn only_errors_a_retry_cannot_fix_are_permanent() {
+        let f = Failure {
+            host: "mini",
+            destination: "me@mini",
+            port: None,
+        };
+        let auth = classify(&f, Some(255), "mini: Permission denied (publickey).\n");
+        assert!(is_permanent(&auth));
+        let down = classify(
+            &f,
+            Some(255),
+            "ssh: connect to host mini: Connection refused\n",
+        );
+        assert!(!is_permanent(&down));
+        assert!(is_permanent(&server_too_old("mini")));
+        assert!(!is_permanent(&JidrError::unexpected("connection lost")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_control_folder_is_made_private_and_a_planted_link_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Long enough that the folder falls back to `/tmp/jidr-<hash>`.
+        let data = tmp.path().join("d".repeat(90));
+        std::fs::create_dir_all(&data).unwrap();
+        let p = JidrPaths {
+            data,
+            cache: tmp.path().join("c"),
+            logs: tmp.path().join("l"),
+        };
+        let dir = control_dir(&p);
+        assert!(dir.starts_with("/tmp"), "{}", dir.display());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let made = ensure_control_dir(&p).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&made).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // Someone planted a link at the predictable name.
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &dir).unwrap();
+        let e = ensure_control_dir(&p).unwrap_err();
+        std::fs::remove_file(&dir).unwrap();
+        assert!(e.message.contains(&*dir.to_string_lossy()), "{}", e.message);
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&elsewhere).unwrap().permissions().mode();
+        assert_ne!(mode & 0o777, 0o700, "the link's target was not chmod'ed");
     }
 }

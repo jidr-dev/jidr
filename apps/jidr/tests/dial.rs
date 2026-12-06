@@ -64,6 +64,52 @@ fn a_hello_from_another_release_is_answered_so_the_connection_is_remote() {
     assert_eq!(exit_code(&mut child), 0);
 }
 
+/// Regression: the daemon `dial` starts inherited `JIDR_HOST` from the `ssh`
+/// session, `jidr daemon` took it for `--host` and refused to run, so a
+/// server that sets it could never start its daemon.
+#[test]
+fn a_jidr_host_in_the_environment_does_not_stop_the_daemon_dial_starts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("j");
+    // The one test that starts the real daemon, in its own home; it is
+    // stopped below.
+    let mut child = command(&home, false)
+        .env("JIDR_DAEMON_BIN", env!("CARGO_BIN_EXE_jidr"))
+        .env("JIDR_HOST", "mini")
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let hello = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "hello",
+        "params": { "version": "0.0.1-other", "client": "dial-test", "protocol": "0.1" },
+    });
+    writeln!(stdin, "{hello}").unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    let reply: Result<Value, _> = serde_json::from_str(&line);
+
+    let stopped = Command::new(env!("CARGO_BIN_EXE_jidr"))
+        .args(["daemon", "stop"])
+        .env("JIDR_HOME", &home)
+        .env_remove("JIDR_HOST")
+        .output()
+        .unwrap();
+    drop(stdin);
+    let code = exit_code(&mut child);
+    let out = child.wait_with_output().unwrap();
+    let reply = reply.unwrap_or_else(|e| {
+        panic!(
+            "no hello reply ({e}); stderr {}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    assert_eq!(reply["result"]["protocol"], "0.1", "{reply}");
+    assert!(stopped.status.success(), "{stopped:?}");
+    assert_eq!(code, 0);
+}
+
 #[test]
 fn closing_stdin_ends_the_process_with_exit_0() {
     let env = Env::new();
