@@ -56,7 +56,7 @@ The app uses your desktop's title bar and shortcuts with Ctrl. Screen recordings
 
 ### Windows (preview)
 
-On Windows 11 on x64, Jidr ships the CLI, the daemon and the MCP server as one `jidr.exe`. There is no desktop app, installer or winget package for Windows yet, and the zip is unsigned, so Windows SmartScreen may warn the first time you run it. It's a preview: the first release after this change carries it, and no Windows download exists before that. You need:
+On Windows 11 on x64, Jidr ships the CLI, the daemon and the MCP server as one `jidr.exe`. There is no desktop app, installer or winget package for Windows yet, and the zip is unsigned, so Windows SmartScreen may warn the first time you run it. It's a preview: GitHub releases carry the Windows zip from the first release after Windows support landed, so check the release's assets. You need:
 
 - Windows 11 on x64 (Windows 10 22H2 isn't blocked, but it's untested);
 - the Windows Hypervisor Platform turned on in Windows Features, and virtualization turned on in the BIOS/UEFI;
