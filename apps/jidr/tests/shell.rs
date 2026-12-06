@@ -118,7 +118,7 @@ fn source_runs_a_file_inside_the_shell() {
     std::fs::write(&inner, "device list\ndevice start nope\n").unwrap();
     let o = e.jidr_stdin(
         &["shell"],
-        &format!("device list\nsource {}\n", inner.display()),
+        &format!("device list\nsource '{}'\n", inner.display()),
     );
     assert_eq!(o.status.code(), Some(3));
     let err = stderr(&o);
