@@ -5,6 +5,7 @@ mod dial;
 mod doctor;
 mod output;
 mod phone;
+mod remote;
 mod shell;
 mod sim;
 mod uninstall;
@@ -32,6 +33,10 @@ fn main() -> ExitCode {
         json: cli.json,
         quiet: cli.quiet,
     };
+    // `daemon run` never reaches `run()`, which routes everything else.
+    if let Err(e) = remote::local_only(&cli.cmd, cli.host.as_deref()) {
+        return ExitCode::from(out.err(&e));
+    }
     let code = match &cli.cmd {
         Cmd::Completions { shell } => {
             clap_complete::generate(*shell, &mut Cli::command(), "jidr", &mut std::io::stdout());
@@ -95,14 +100,29 @@ fn confirm(out: Out, yes: bool, what: &str) -> JidrResult<()> {
     Err(JidrError::usage(format!("{what}: pass --yes to confirm")))
 }
 
-async fn connect(paths: &JidrPaths, restart_stale: bool, out: Out) -> JidrResult<Client> {
+/// Opens the connection a command runs on: the saved `host` over ssh, or this
+/// machine's daemon (started when needed).
+async fn connect(
+    paths: &JidrPaths,
+    host: Option<&str>,
+    restart_stale: bool,
+    out: Out,
+) -> JidrResult<Client> {
+    if let Some(host) = host {
+        // Never offers or honours a restart: that would stop the local daemon.
+        return remote::connect(paths, host).await;
+    }
     let mut opts = SpawnOptions {
         program: std::env::current_exe().ok(),
         restart_stale,
         timeout: None,
     };
     match Client::connect_or_spawn(paths, "cli", &opts).await {
-        Err(e) if e.code == ErrorCode::DaemonStale && interactive(out) => {
+        Err(e)
+            if e.code == ErrorCode::DaemonStale
+                && !remote::is_remote_stale(&e)
+                && interactive(out) =>
+        {
             eprintln!("{}", e.message);
             if !ask("Restart the daemon? Running devices keep running.", true) {
                 return Err(e);
@@ -424,12 +444,13 @@ fn flash_text(v: &Value, device: &str) -> String {
     text
 }
 
-async fn run(cli: Cli, out: Out) -> JidrResult<()> {
+async fn run(mut cli: Cli, out: Out) -> JidrResult<()> {
     let paths = JidrPaths::discover()?;
+    let host = remote::route(&mut cli.cmd, cli.host.as_deref(), &paths)?;
     if before_connect(&paths, &cli.cmd, out).await? {
         return Ok(());
     }
-    let client = connect(&paths, cli.restart_stale, out).await?;
+    let client = connect(&paths, host.as_deref(), cli.restart_stale, out).await?;
     if let Cmd::Mcp { allow_destructive } = cli.cmd {
         // MCP owns stdout from here on.
         let opts = jidr_mcp::McpOptions { allow_destructive };
@@ -455,6 +476,10 @@ async fn before_connect(paths: &JidrPaths, cmd: &Cmd, out: Out) -> JidrResult<bo
         }
         jidr_client::shutdown_daemon(&endpoint).await?;
         out.ok(&json!({ "stopped": true }), |_| "Daemon stopped.".into());
+        return Ok(true);
+    }
+    if let Cmd::Remote { cmd } = cmd {
+        remote::run(paths, cmd, out).await?;
         return Ok(true);
     }
     if let Cmd::Doctor = cmd {
@@ -619,6 +644,7 @@ async fn first_copy(
 async fn dispatch(c: &Client, cmd: Cmd, out: Out) -> JidrResult<()> {
     match cmd {
         Cmd::Completions { .. }
+        | Cmd::Remote { .. }
         | Cmd::Doctor
         | Cmd::Uninstall { .. }
         | Cmd::Daemon {

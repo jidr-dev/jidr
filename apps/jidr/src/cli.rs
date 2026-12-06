@@ -22,6 +22,10 @@ pub struct Cli {
     /// Replace a running daemon of another version without asking.
     #[arg(long, global = true, env = "JIDR_RESTART_STALE")]
     pub restart_stale: bool,
+    /// Run the command on this saved remote host (`jidr remote ls`); a device
+    /// written `host/device` picks its host by itself.
+    #[arg(long, global = true, env = "JIDR_HOST", value_name = "HOST")]
+    pub host: Option<String>,
     #[command(subcommand)]
     pub cmd: Cmd,
 }
@@ -221,6 +225,12 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: SettingsCmd,
     },
+    /// Remote hosts: Macs and Linux machines running Jidr that this machine
+    /// reaches over ssh (D53). Use one with `--host <name>` or `<name>/<device>`.
+    Remote {
+        #[command(subcommand)]
+        cmd: RemoteCmd,
+    },
     /// Check that this computer can run devices: the emulator, hardware
     /// virtualization (HVF, KVM or the Windows Hypervisor Platform) and how
     /// to fix it. Runs without the daemon.
@@ -277,6 +287,25 @@ pub enum DaemonCmd {
     Stop,
     /// Daemon version, uptime and device counts.
     Status,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RemoteCmd {
+    /// Save a host after checking that it answers (ssh, `jidr daemon dial`,
+    /// its version and devices); nothing is saved when the check fails.
+    Add {
+        /// Name to use with `--host` and `<name>/<device>`.
+        name: String,
+        /// `ssh://[user@]host[:port]`.
+        url: String,
+    },
+    /// The saved hosts.
+    #[command(alias = "list")]
+    Ls,
+    /// Forget a host (nothing changes on the host itself).
+    Rm { name: String },
+    /// Connect to a host and report its version, devices and RAM budget.
+    Test { name: String },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -1252,6 +1281,252 @@ pub enum JobsCmd {
     Wait { job: String },
     /// Cancel a job.
     Cancel { job: String },
+}
+
+/// Where a command names a device. `remote.rs` reads these to pick the host
+/// of `host/device` and strips the prefix in place, so no command has to know
+/// about hosts and no argv is ever scanned: a file argument like
+/// `mini/app.apk` stays a file. The matches below list every variant, so a new
+/// command has to say whether it takes a device.
+impl Cmd {
+    /// The command's single device argument (device, phone or simulator), if it has one.
+    pub fn device_mut(&mut self) -> Option<&mut String> {
+        match self {
+            Cmd::Device { cmd } => match cmd {
+                DeviceCmd::Details { device }
+                | DeviceCmd::Clone { device, .. }
+                | DeviceCmd::Reset { device, .. }
+                | DeviceCmd::Edit { device, .. }
+                | DeviceCmd::ConnectInfo { device }
+                | DeviceCmd::Logs { device, .. } => Some(device),
+                DeviceCmd::Create { .. }
+                | DeviceCmd::Start { .. }
+                | DeviceCmd::Stop { .. }
+                | DeviceCmd::Hibernate { .. }
+                | DeviceCmd::List
+                | DeviceCmd::Delete { .. } => None,
+            },
+            Cmd::Install { device, .. }
+            | Cmd::Push { device, .. }
+            | Cmd::Pull { device, .. }
+            | Cmd::Flash { device, .. }
+            | Cmd::Logcat { device, .. }
+            | Cmd::Identity { device, .. }
+            | Cmd::Record { device, .. } => Some(device),
+            Cmd::Sync { cmd } => match cmd {
+                SyncCmd::Start { device, .. } => Some(device),
+                SyncCmd::List { device } => device.as_mut(),
+                SyncCmd::Stop { .. } => None,
+            },
+            Cmd::Phone { cmd } => cmd.phone_mut(),
+            Cmd::Sim { cmd } => cmd.sim_mut(),
+            Cmd::Root { cmd } => match cmd {
+                RootCmd::Set { device, .. }
+                | RootCmd::WritableSystem { device, .. }
+                | RootCmd::Verify { device }
+                | RootCmd::Status { device }
+                | RootCmd::Helper { device }
+                | RootCmd::AutoGrant { device, .. } => Some(device),
+            },
+            Cmd::Snapshot { cmd } => match cmd {
+                SnapshotCmd::List { device }
+                | SnapshotCmd::Save { device, .. }
+                | SnapshotCmd::Load { device, .. }
+                | SnapshotCmd::Delete { device, .. } => Some(device),
+            },
+            Cmd::Cert { cmd } => match cmd {
+                CertCmd::Install { device, .. }
+                | CertCmd::List { device }
+                | CertCmd::Verify { device }
+                | CertCmd::Remove { device, .. } => Some(device),
+            },
+            Cmd::Proxy { cmd } => match cmd {
+                ProxyCmd::Set { device, .. }
+                | ProxyCmd::Clear { device }
+                | ProxyCmd::Show { device } => Some(device),
+            },
+            Cmd::Finger { cmd } => match cmd {
+                FingerCmd::Touch { device, .. }
+                | FingerCmd::Remove { device }
+                | FingerCmd::Scenario { device, .. } => Some(device),
+            },
+            Cmd::Network { cmd } => match cmd {
+                NetworkCmd::Loss { device, .. } | NetworkCmd::Dns { device, .. } => Some(device),
+            },
+            Cmd::Audio { cmd } => match cmd {
+                AudioCmd::Inject { device, .. } | AudioCmd::Stop { device } => Some(device),
+            },
+            Cmd::Input { cmd } => match cmd {
+                InputCmd::Tap { device, .. }
+                | InputCmd::Swipe { device, .. }
+                | InputCmd::Text { device, .. }
+                | InputCmd::Key { device, .. }
+                | InputCmd::Screen { device }
+                | InputCmd::Tree { device } => Some(device),
+            },
+            Cmd::Gamepad { cmd } => match cmd {
+                GamepadCmd::Connect { device, .. } | GamepadCmd::Disconnect { device } => {
+                    Some(device)
+                }
+                GamepadCmd::List => None,
+            },
+            Cmd::Base { cmd } => match cmd {
+                BaseCmd::Create { device, .. } => Some(device),
+                BaseCmd::Ls | BaseCmd::Rm { .. } => None,
+            },
+            // Pool leases and bases belong to one host: `--host` names it.
+            // `jidr call` carries its device in `params.device` (remote.rs).
+            Cmd::Daemon { .. }
+            | Cmd::Image { .. }
+            | Cmd::Profile { .. }
+            | Cmd::Sdk { .. }
+            | Cmd::Cache { .. }
+            | Cmd::Budget
+            | Cmd::Pool { .. }
+            | Cmd::Settings { .. }
+            | Cmd::Remote { .. }
+            | Cmd::Doctor
+            | Cmd::Uninstall { .. }
+            | Cmd::Jobs { .. }
+            | Cmd::Mcp { .. }
+            | Cmd::Commands
+            | Cmd::Call { .. }
+            | Cmd::Shell { .. }
+            | Cmd::Completions { .. } => None,
+        }
+    }
+
+    /// The device names of `device start|stop|hibernate|delete` (empty for every other command).
+    pub fn device_names_mut(&mut self) -> &mut [String] {
+        match self {
+            Cmd::Device { cmd } => match cmd {
+                DeviceCmd::Start { sel, .. }
+                | DeviceCmd::Stop { sel, .. }
+                | DeviceCmd::Hibernate { sel, .. }
+                | DeviceCmd::Delete { sel, .. } => &mut sel.names,
+                DeviceCmd::Create { .. }
+                | DeviceCmd::List
+                | DeviceCmd::Details { .. }
+                | DeviceCmd::Clone { .. }
+                | DeviceCmd::Reset { .. }
+                | DeviceCmd::Edit { .. }
+                | DeviceCmd::ConnectInfo { .. }
+                | DeviceCmd::Logs { .. } => &mut [],
+            },
+            Cmd::Daemon { .. }
+            | Cmd::Install { .. }
+            | Cmd::Push { .. }
+            | Cmd::Pull { .. }
+            | Cmd::Sync { .. }
+            | Cmd::Flash { .. }
+            | Cmd::Logcat { .. }
+            | Cmd::Phone { .. }
+            | Cmd::Sim { .. }
+            | Cmd::Image { .. }
+            | Cmd::Profile { .. }
+            | Cmd::Sdk { .. }
+            | Cmd::Root { .. }
+            | Cmd::Snapshot { .. }
+            | Cmd::Cert { .. }
+            | Cmd::Proxy { .. }
+            | Cmd::Finger { .. }
+            | Cmd::Network { .. }
+            | Cmd::Identity { .. }
+            | Cmd::Record { .. }
+            | Cmd::Audio { .. }
+            | Cmd::Input { .. }
+            | Cmd::Gamepad { .. }
+            | Cmd::Cache { .. }
+            | Cmd::Budget
+            | Cmd::Pool { .. }
+            | Cmd::Base { .. }
+            | Cmd::Settings { .. }
+            | Cmd::Remote { .. }
+            | Cmd::Doctor
+            | Cmd::Uninstall { .. }
+            | Cmd::Jobs { .. }
+            | Cmd::Mcp { .. }
+            | Cmd::Commands
+            | Cmd::Call { .. }
+            | Cmd::Shell { .. }
+            | Cmd::Completions { .. } => &mut [],
+        }
+    }
+}
+
+impl PhoneCmd {
+    fn phone_mut(&mut self) -> Option<&mut String> {
+        match self {
+            PhoneCmd::Details { phone }
+            | PhoneCmd::Screenshot { phone, .. }
+            | PhoneCmd::Record { phone, .. }
+            | PhoneCmd::Install { phone, .. }
+            | PhoneCmd::Push { phone, .. }
+            | PhoneCmd::Pull { phone, .. }
+            | PhoneCmd::Logcat { phone, .. }
+            | PhoneCmd::Shell { phone, .. }
+            | PhoneCmd::Reboot { phone }
+            | PhoneCmd::Tap { phone, .. }
+            | PhoneCmd::Swipe { phone, .. }
+            | PhoneCmd::Key { phone, .. }
+            | PhoneCmd::Text { phone, .. }
+            | PhoneCmd::Screen { phone }
+            | PhoneCmd::Tree { phone } => Some(phone),
+            PhoneCmd::List => None,
+        }
+    }
+}
+
+impl SimCmd {
+    fn sim_mut(&mut self) -> Option<&mut String> {
+        match self {
+            SimCmd::Details { sim }
+            | SimCmd::Clone { sim, .. }
+            | SimCmd::Slim { sim, .. }
+            | SimCmd::Unslim { sim, .. }
+            | SimCmd::Rename { sim, .. }
+            | SimCmd::Boot { sim, .. }
+            | SimCmd::Shutdown { sim }
+            | SimCmd::Erase { sim, .. }
+            | SimCmd::Delete { sim, .. }
+            | SimCmd::Open { sim }
+            | SimCmd::Screenshot { sim, .. }
+            | SimCmd::Record { sim, .. }
+            | SimCmd::Install { sim, .. }
+            | SimCmd::Uninstall { sim, .. }
+            | SimCmd::Apps { sim }
+            | SimCmd::Launch { sim, .. }
+            | SimCmd::Terminate { sim, .. }
+            | SimCmd::Push { sim, .. }
+            | SimCmd::Pull { sim, .. }
+            | SimCmd::Log { sim, .. }
+            | SimCmd::OpenUrl { sim, .. }
+            | SimCmd::Location { sim, .. }
+            | SimCmd::Route { sim, .. }
+            | SimCmd::LocationClear { sim }
+            | SimCmd::Appearance { sim, .. }
+            | SimCmd::StatusBar { sim, .. }
+            | SimCmd::Privacy { sim, .. }
+            | SimCmd::Notify { sim, .. }
+            | SimCmd::Pasteboard { sim, .. }
+            | SimCmd::AddMedia { sim, .. }
+            | SimCmd::TrustCert { sim, .. }
+            | SimCmd::Tap { sim, .. }
+            | SimCmd::Swipe { sim, .. }
+            | SimCmd::Text { sim, .. }
+            | SimCmd::Key { sim, .. }
+            | SimCmd::Rotate { sim, .. }
+            | SimCmd::Tree { sim } => Some(sim),
+            SimCmd::List
+            | SimCmd::Runtimes
+            | SimCmd::DeviceTypes
+            | SimCmd::RuntimeDownload { .. }
+            | SimCmd::Create { .. }
+            | SimCmd::Lease { .. }
+            | SimCmd::Release { .. }
+            | SimCmd::Leases => None,
+        }
+    }
 }
 
 #[cfg(test)]

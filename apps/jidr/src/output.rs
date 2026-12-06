@@ -97,6 +97,8 @@ impl Out {
 fn hint(e: &JidrError) -> Option<&'static str> {
     use jidr_core::ErrorCode::*;
     match e.code {
+        // A remote mismatch says which side to upgrade; restarting this machine's daemon won't help.
+        DaemonStale if e.data.as_ref().is_some_and(|d| d["remote"] == true) => None,
         DaemonStale => Some("run again with --restart-stale to replace the running daemon"),
         Busy => Some("wait for the running operation, or cancel it with `jidr jobs cancel <job>`"),
         BootTimeout => Some(

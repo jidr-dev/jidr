@@ -124,10 +124,33 @@ jidr device start Phone
 | `commands` | Every protocol command (what the GUI and MCP see). |
 | `call <method> [params-json]` | Call any protocol command directly, e.g. `jidr call device.start '{"device":"Phone","cold_boot":true}'`. Follows jobs. |
 | `daemon [run] [--server]`, `daemon stop`, `daemon status`, `daemon dial` | Run the daemon in the foreground (`--server`: a server host's daemon never exits when idle), stop it (devices keep running), or show it. `dial` is what `ssh <host> jidr daemon dial` runs on a server (D53): it copies stdin and stdout to the local daemon, starting it when none runs (through `launchctl kickstart` on a Mac with the server's LaunchAgent installed), and ends when either side closes. Its errors go to stderr, never stdout. |
+| `remote add <name> ssh://[user@]host[:port]`, `remote ls`, `remote rm <name>`, `remote test <name>` | The remote hosts this machine reaches over ssh (D53), kept in `hosts.json` in Jidr's data folder. `add` runs the same check as `test` first and saves nothing when it fails; `test` connects (ssh, `daemon dial`) and reports the server's version, protocol, machine, devices and RAM budget. See [Remote hosts](#remote-hosts). |
 | `shell [script]` | Interactive shell, or run a script of commands; see [Shell](#shell). |
 | `completions <shell>` | Shell completions. |
 
-Global flags: `--json`, `-q/--quiet` (no progress), `--restart-stale` (or `JIDR_RESTART_STALE=1`).
+Global flags: `--json`, `-q/--quiet` (no progress), `--restart-stale` (or `JIDR_RESTART_STALE=1`), `--host <name>` (or `JIDR_HOST=<name>`, [Remote hosts](#remote-hosts)).
+
+## Remote hosts
+
+A remote host is another Mac or Linux machine that runs Jidr as a server and that this machine reaches over `ssh` with your own keys (D53). Save it once, then run any command on it:
+
+```bash
+jidr remote add mini ssh://me@mini.local     # checks ssh, jidr and the protocol, then saves it
+jidr remote ls
+jidr --host mini device list                 # the server's devices
+jidr device details mini/Pixel               # one device, by host/device
+JIDR_HOST=mini jidr device start Pixel       # every command of this shell goes to mini
+jidr remote test mini                        # version, devices and RAM budget
+jidr remote rm mini
+```
+
+- A host name is letters, digits, `.`, `_` and `-` (at most 63). `jidr` must be on the server's `PATH` for a non-interactive `ssh`.
+- `host/device` on a device argument picks the host and is removed before the command is sent; the same goes for every name of `device start|stop|hibernate|delete` (all names must be on one host) and for `params.device` of `jidr call`. A name that doesn't start with a saved host followed by `/` stays on this machine, so existing names, adb serials (`192.168.1.5:5555`) and file arguments (`jidr install Pixel mini/app.apk` installs the local file `mini/app.apk`) are never taken for a host. `host:device` is refused (exit 2).
+- `--host` with a `host/device` of another host is a usage error (exit 2). With `--host mini`, a plain name means a device of `mini`. Pool leases, bases and sync ids belong to one host: give `--host` for them.
+- `doctor`, `uninstall` and `daemon run|stop` act on this machine and refuse `--host` and `JIDR_HOST` (exit 2). `remote …` always works on the saved list.
+- A server that speaks another protocol than this client exits 8 and says which side to upgrade; `--restart-stale` never applies to a remote host (it would stop this machine's daemon, not the server's).
+- `jidr shell --host mini` sends every line to `mini`, and a line can name another host with `--host` or `host/device`.
+- Files named on the command line (`install`, `push`, `pull`, `record`…) are not copied between the machines yet.
 
 ## Shell
 
@@ -312,7 +335,7 @@ Every command prints exactly one JSON line (`logcat -f` prints one per log line)
 | 5 | Boot timeout |
 | 6 | SDK, emulator, download or license problem |
 | 7 | Root failed |
-| 8 | Daemon stale: a daemon of another version is running (use `--restart-stale`) |
+| 8 | Daemon stale: a daemon of another version is running (use `--restart-stale`); on a remote host, a different protocol or a server without a command (upgrade the older side, `error.data.remote` is `true`) |
 | 9 | Resource exhausted: starting would go past the host RAM budget (`error.data.devices` lists what uses it; see `jidr budget`) |
 
 ## Environment
@@ -325,6 +348,8 @@ Every command prints exactly one JSON line (`logcat -f` prints one per log line)
 | `JIDR_LAUNCHCTL` | The `launchctl` program `daemon dial` runs on a Mac with the `ly.jidr.daemon` LaunchAgent (tests point it at a fake) |
 | `JIDR_SDK_REPO` | SDK repository mirror (default Google's) |
 | `JIDR_RESTART_STALE` | Same as `--restart-stale` |
+| `JIDR_HOST` | Same as `--host`: the saved remote host commands run on ([Remote hosts](#remote-hosts)) |
+| `JIDR_SSH` | The `ssh` program used to reach remote hosts (default `ssh`; tests point it at a fake) |
 
 ## Changelog
 

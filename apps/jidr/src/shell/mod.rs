@@ -7,6 +7,7 @@
 mod complete;
 mod line;
 
+use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -93,8 +94,10 @@ pub fn main(cli: &Cli, script: Option<&Path>, out: Out) -> u8 {
         paths,
         out,
         restart_stale: cli.restart_stale,
+        host: cli.host.clone(),
         root: line::tree(),
         client: None,
+        others: HashMap::new(),
         device: None,
         vocab: Arc::new(Mutex::new(Vocab::default())),
         depth: 0,
@@ -118,9 +121,14 @@ struct Session {
     /// The shell's own `--json` / `--quiet`, applied to every line.
     out: Out,
     restart_stale: bool,
+    /// The shell's own `--host` / `JIDR_HOST`: where commands go unless a line names another host.
+    host: Option<String>,
     root: clap::Command,
-    /// Opened on first use and dropped when the daemon goes away.
+    /// The connection to `host` (this machine's daemon without one), opened
+    /// on first use and dropped when the daemon goes away.
     client: Option<Client>,
+    /// Connections to the other hosts a line named, kept for the next one.
+    others: HashMap<String, Client>,
     /// `use <device>`.
     device: Option<String>,
     vocab: Arc<Mutex<Vocab>>,
@@ -143,14 +151,34 @@ impl Session {
 
     fn connect(&mut self, out: Out) -> JidrResult<&Client> {
         if self.client.is_none() {
-            let c = self
-                .rt
-                .block_on(crate::connect(&self.paths, self.restart_stale, out))?;
+            let c = self.rt.block_on(crate::connect(
+                &self.paths,
+                self.host.as_deref(),
+                self.restart_stale,
+                out,
+            ))?;
             self.client = Some(c);
         }
         self.client
             .as_ref()
             .ok_or_else(|| JidrError::unexpected("no daemon connection"))
+    }
+
+    /// The connection a line runs on: the session's own, or one to the other
+    /// host the line named.
+    fn connect_to(&mut self, host: Option<String>, out: Out) -> JidrResult<&Client> {
+        let Some(h) = host.filter(|h| self.host.as_deref() != Some(h)) else {
+            return self.connect(out);
+        };
+        if !self.others.contains_key(&h) {
+            let c = self
+                .rt
+                .block_on(crate::connect(&self.paths, Some(&h), false, out))?;
+            self.others.insert(h.clone(), c);
+        }
+        self.others
+            .get(&h)
+            .ok_or_else(|| JidrError::unexpected("no host connection"))
     }
 
     /// One call for the shell's own bookkeeping; a dead connection is dropped
@@ -443,6 +471,11 @@ impl Session {
             }
             _ => {}
         }
+        let flag = cli.host.or_else(|| self.host.clone());
+        let host = match crate::remote::route(&mut cmd, flag.as_deref(), &self.paths) {
+            Ok(h) => h,
+            Err(e) => return Err(out.err(&e)),
+        };
         let drops_daemon = matches!(
             cmd,
             Cmd::Daemon {
@@ -450,22 +483,26 @@ impl Session {
                 ..
             } | Cmd::Uninstall { .. }
         );
-        let r = self.run(cmd, out);
+        let r = self.run(cmd, host, out);
         if drops_daemon {
             self.client = None;
         }
         r.map(|()| Flow::Next).map_err(|e| out.err(&e))
     }
 
-    fn run(&mut self, cmd: Cmd, out: Out) -> JidrResult<()> {
+    fn run(&mut self, cmd: Cmd, host: Option<String>, out: Out) -> JidrResult<()> {
         if self
             .rt
             .block_on(interruptible(crate::before_connect(&self.paths, &cmd, out)))?
         {
             return Ok(());
         }
-        self.connect(out)?;
-        let Some(c) = &self.client else {
+        self.connect_to(host.clone(), out)?;
+        let other = host.filter(|h| self.host.as_deref() != Some(h));
+        let Some(c) = (match &other {
+            Some(h) => self.others.get(h),
+            None => self.client.as_ref(),
+        }) else {
             return Err(JidrError::unexpected("no daemon connection"));
         };
         self.rt

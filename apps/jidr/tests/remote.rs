@@ -1,0 +1,306 @@
+//! `jidr remote` and `--host` (D53): two `TestDaemon` homes, the "client" and
+//! the "server", joined by a fake `ssh` that runs the real `jidr daemon dial`
+//! against the server's home.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![cfg(unix)]
+
+mod common;
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixListener;
+use std::path::PathBuf;
+
+use common::Env;
+use jidr_client::hosts::Hosts;
+use jidr_core::rpc::RpcError;
+use jidr_core::{ErrorCode, JidrError, JidrPaths};
+use jidr_testkit::{FakeSsh, install_fake_ssh, set_rules};
+use serde_json::{Value, json};
+
+const JIDR: &str = env!("CARGO_BIN_EXE_jidr");
+const DIAL: &str = r#"{"jsonrpc":"2.0","method":"dial","params":{"ssh_client":"10.0.0.2 5000 22","ssh_connection":"10.0.0.2 5000 10.0.0.1 22"}}"#;
+
+struct Hosted {
+    /// The machine the user types on; `JIDR_SSH` points at the fake `ssh`.
+    client: Env,
+    /// The machine `ssh` reaches.
+    server: Env,
+    ssh: PathBuf,
+    _tmp: tempfile::TempDir,
+}
+
+fn hosted() -> Hosted {
+    let server = Env::new();
+    let mut client = Env::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let home = server.home.to_str().unwrap().to_owned();
+    let ssh_home = server
+        .home
+        .with_file_name("home")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let ssh = install_fake_ssh(
+        &tmp.path().join("bin"),
+        FakeSsh::Exec {
+            program: JIDR.as_ref(),
+            args: &["daemon", "dial"],
+            env: &[
+                ("JIDR_HOME", &home),
+                ("HOME", &ssh_home),
+                ("JIDR_DAEMON_BIN", "/nonexistent/jidr"),
+                ("SSH_CLIENT", "10.0.0.2 5000 22"),
+                ("SSH_CONNECTION", "10.0.0.2 5000 10.0.0.1 22"),
+            ],
+        },
+    )
+    .unwrap();
+    client.set_env("JIDR_SSH", &ssh);
+    Hosted {
+        client,
+        server,
+        ssh,
+        _tmp: tmp,
+    }
+}
+
+fn hosted_with_mini() -> Hosted {
+    let h = hosted();
+    h.client
+        .ok(&["remote", "add", "mini", "ssh://me@mini.example"]);
+    h
+}
+
+fn names(list: &Value) -> Vec<&str> {
+    list.as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["name"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn remote_add_ls_test_and_rm() {
+    let h = hosted();
+    h.server.ok(&["device", "create", "Pixel", "--image", "35"]);
+
+    let added = h
+        .client
+        .ok(&["remote", "add", "mini", "ssh://me@mini.example"]);
+    assert_eq!(added["host"]["name"], "mini");
+    assert_eq!(added["host"]["url"], "ssh://me@mini.example");
+    assert_eq!(added["test"]["ssh"], "ok");
+    assert_eq!(added["test"]["devices"], 1);
+    assert!(added["test"]["version"].is_string(), "{added}");
+    assert!(added["test"]["server"]["name"].is_string(), "{added}");
+
+    let list = h.client.ok(&["remote", "ls"]);
+    assert_eq!(names(&list), ["mini"]);
+    assert!(list[0]["added_at"].is_string());
+    let text = String::from_utf8(h.client.jidr(&["remote", "ls"]).stdout).unwrap();
+    assert!(
+        text.starts_with("NAME") && text.contains("ssh://me@mini.example"),
+        "{text}"
+    );
+
+    let tested = h.client.ok(&["remote", "test", "mini"]);
+    assert_eq!(tested["host"], "mini");
+    assert_eq!(tested["devices"], 1);
+    assert_eq!(tested["running"], 0);
+    let text = String::from_utf8(h.client.jidr(&["remote", "test", "mini"]).stdout).unwrap();
+    assert!(
+        text.contains("ssh ok") && text.contains("1 devices"),
+        "{text}"
+    );
+
+    // A second host of the same name, and a bad URL, are usage errors.
+    h.client
+        .fail(&["remote", "add", "mini", "ssh://me@other"], 2);
+    h.client.fail(&["remote", "add", "x", "http://x"], 2);
+
+    h.client.ok(&["remote", "rm", "mini"]);
+    assert_eq!(h.client.ok(&["remote", "ls"]), json!([]));
+    h.client.fail(&["remote", "rm", "mini"], 3);
+    h.client.fail(&["remote", "test", "mini"], 3);
+}
+
+#[test]
+fn a_host_that_fails_the_test_is_not_saved() {
+    let h = hosted();
+    set_rules(
+        &h.ssh,
+        &json!([{ "stderr": "ssh: Could not resolve hostname nowhere.example\n", "exit": 255 }]),
+    )
+    .unwrap();
+    let e = h
+        .client
+        .fail(&["remote", "add", "gone", "ssh://nowhere.example"], 1);
+    assert_eq!(e["data"]["ssh"], "unreachable", "{e}");
+    assert!(
+        e["message"].as_str().unwrap().contains("was not saved"),
+        "{e}"
+    );
+    assert_eq!(h.client.ok(&["remote", "ls"]), json!([]));
+}
+
+#[test]
+fn host_flag_and_jidr_host_run_the_command_on_the_server() {
+    let mut h = hosted_with_mini();
+    h.server.ok(&["device", "create", "Pixel", "--image", "35"]);
+
+    let list = h.client.ok(&["--host", "mini", "device", "list"]);
+    assert_eq!(names(&list), ["Pixel"]);
+    // The client's own daemon has no devices.
+    assert_eq!(h.client.ok(&["device", "list"]), json!([]));
+
+    h.client.set_env("JIDR_HOST", "mini");
+    let list = h.client.ok(&["device", "list"]);
+    assert_eq!(names(&list), ["Pixel"]);
+}
+
+#[test]
+fn host_slash_device_reaches_the_server_and_a_plain_name_stays_local() {
+    let h = hosted_with_mini();
+    h.server.ok(&["device", "create", "Pixel", "--image", "35"]);
+
+    let d = h.client.ok(&["device", "details", "mini/Pixel"]);
+    assert_eq!(d["device"]["name"], "Pixel");
+    // `Pixel` is looked up on this machine, which has none.
+    h.client.fail(&["device", "details", "Pixel"], 3);
+    // With the flag, the plain name goes to the host.
+    let d = h
+        .client
+        .ok(&["--host", "mini", "device", "details", "Pixel"]);
+    assert_eq!(d["device"]["name"], "Pixel");
+
+    // `jidr call` reads params.device.
+    let d = h
+        .client
+        .ok(&["call", "device.details", r#"{"device":"mini/Pixel"}"#]);
+    assert_eq!(d["device"]["name"], "Pixel");
+}
+
+#[test]
+fn host_colon_device_and_conflicting_hosts_are_usage_errors() {
+    let h = hosted_with_mini();
+    h.client.ok(&["remote", "add", "lab", "ssh://lab.example"]);
+    for args in [
+        &["device", "details", "mini:Pixel"][..],
+        &["device", "details", "mini/"],
+        &["--host", "lab", "device", "details", "mini/Pixel"],
+        &["device", "stop", "mini/A", "lab/B"],
+        &["device", "stop", "mini/A", "B"],
+    ] {
+        h.client.fail(args, 2);
+    }
+    // A host that isn't saved is not found.
+    h.client.fail(&["--host", "nope", "device", "list"], 3);
+}
+
+#[test]
+fn commands_that_act_on_this_machine_refuse_a_host() {
+    let h = hosted_with_mini();
+    for args in [
+        &["--host", "mini", "doctor"][..],
+        &["--host", "mini", "uninstall", "--yes"],
+        &["--host", "mini", "daemon", "stop"],
+        &["--host", "mini", "daemon", "run"],
+    ] {
+        let e = h.client.fail(args, 2);
+        assert!(
+            e["message"].as_str().unwrap().contains("--host mini"),
+            "{args:?} {e}"
+        );
+    }
+    // The local daemon is still up: nothing acted on this machine.
+    h.client.ok(&["daemon", "status"]);
+}
+
+#[test]
+fn a_remote_protocol_mismatch_says_which_side_to_upgrade_and_never_restarts() {
+    let mut h = hosted();
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = tmp.path().join("stale.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let server = std::thread::spawn(move || {
+        // One connection per attempt: the dial line, then `hello`.
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut r = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            while r.read_line(&mut line).unwrap_or(0) > 0 {
+                if line.contains("\"hello\"") {
+                    let e = JidrError::new(
+                        ErrorCode::DaemonStale,
+                        "the server speaks protocol 9.9 but this client speaks 0.1; update the older side",
+                    )
+                    .with_data(json!({ "remote": true }));
+                    let reply = json!({
+                        "jsonrpc": "2.0", "id": 1, "error": RpcError::from_jidr(&e),
+                    });
+                    writeln!(stream, "{reply}").unwrap();
+                    break;
+                }
+                line.clear();
+            }
+        }
+    });
+    let ssh = install_fake_ssh(
+        &tmp.path().join("bin"),
+        FakeSsh::Bridge {
+            socket: &socket,
+            first_line: Some(DIAL),
+            stop_file: None,
+        },
+    )
+    .unwrap();
+    h.client.set_env("JIDR_SSH", &ssh);
+    let mut hosts = Hosts::default();
+    hosts.add("old", "ssh://old.example").unwrap();
+    hosts.save(&JidrPaths::under(&h.client.home)).unwrap();
+
+    for args in [
+        &["--host", "old", "device", "list"][..],
+        &["--restart-stale", "--host", "old", "device", "list"],
+    ] {
+        let out = h.client.jidr(&[&["--json"], args].concat());
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(8), "{v}");
+        assert_eq!(v["error"]["code"], "daemon_stale");
+        let message = v["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("upgrade jidr on the older side"),
+            "{message}"
+        );
+        assert!(!message.contains("Restart the daemon"), "{message}");
+    }
+    // Text mode has no restart hint either.
+    let out = h.client.jidr(&["--host", "old", "device", "list"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("older side") && !stderr.contains("--restart-stale to replace"),
+        "{stderr}"
+    );
+    // This machine's daemon was not touched.
+    h.client.ok(&["daemon", "status"]);
+    drop(server);
+}
+
+#[test]
+fn the_shell_sends_a_line_to_the_host_it_names() {
+    let h = hosted_with_mini();
+    h.server.ok(&["device", "create", "Pixel", "--image", "35"]);
+    let out = h.client.jidr_stdin(
+        &["--json", "shell"],
+        "device details mini/Pixel\ndevice list\n",
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(out.status.code(), Some(0), "{stdout}");
+    assert_eq!(lines[0]["result"]["device"]["name"], "Pixel", "{stdout}");
+    // The second line has no host: this machine's daemon, which has no devices.
+    assert_eq!(lines[1]["result"], json!([]), "{stdout}");
+}
