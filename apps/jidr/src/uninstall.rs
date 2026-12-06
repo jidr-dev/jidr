@@ -140,20 +140,26 @@ pub fn clean_mcp_configs(home: &Path, appdata: Option<&Path>) -> Vec<McpCleanup>
 
 /// Refuses to delete anything that isn't plainly a Jidr directory.
 pub fn safe_to_remove(p: &Path, home: &Path) -> bool {
+    let local_appdata = home.join("AppData").join("Local");
     let protected = [
         PathBuf::from("/"),
         home.to_path_buf(),
         home.join("Library"),
         home.join("Library/Android"),
         home.join(".android"),
+        home.join("AppData"),
+        local_appdata.clone(),
     ];
+    // The Windows Android SDK default is `%LOCALAPPDATA%\Android\Sdk`.
     let android = [
         home.join("Library/Android"),
         home.join(".android"),
         home.join("Android"),
+        local_appdata.join("Android"),
     ];
     p.is_absolute()
         && p.components().count() > 2
+        && home.parent() != Some(p)
         && !protected.iter().any(|x| x == p)
         && !android.iter().any(|a| p.starts_with(a) || a.starts_with(p))
 }
@@ -349,23 +355,58 @@ mod tests {
 
     #[test]
     fn never_removes_android_or_home_dirs() {
-        let home = Path::new("/Users/me");
-        for bad in [
-            "/",
-            "/Users/me",
-            "/Users/me/Library",
-            "/Users/me/Library/Android/sdk",
-            "/Users/me/.android/avd",
-            "relative/dir",
-            "/tmp",
-        ] {
-            assert!(!safe_to_remove(Path::new(bad), home), "{bad}");
+        if cfg!(windows) {
+            let home = Path::new(r"C:\Users\me");
+            for bad in [
+                r"C:\",
+                r"C:\Users",
+                r"C:\Users\me",
+                r"C:\Users\me\AppData\Local\Android\Sdk",
+                r"C:\Users\me\.android\avd",
+                r"relative\dir",
+            ] {
+                assert!(!safe_to_remove(Path::new(bad), home), "{bad}");
+            }
+            assert!(safe_to_remove(
+                Path::new(r"C:\Users\me\AppData\Local\Jidr\data"),
+                home
+            ));
+        } else {
+            let home = Path::new("/Users/me");
+            for bad in [
+                "/",
+                "/Users",
+                "/Users/me",
+                "/Users/me/Library",
+                "/Users/me/Library/Android/sdk",
+                "/Users/me/.android/avd",
+                "relative/dir",
+                "/tmp",
+            ] {
+                assert!(!safe_to_remove(Path::new(bad), home), "{bad}");
+            }
+            assert!(safe_to_remove(
+                Path::new("/Users/me/Library/Application Support/Jidr"),
+                home
+            ));
+            assert!(safe_to_remove(Path::new("/tmp/jidr-e2e.x/data"), home));
         }
-        assert!(safe_to_remove(
-            Path::new("/Users/me/Library/Application Support/Jidr"),
-            home
-        ));
-        assert!(safe_to_remove(Path::new("/tmp/jidr-e2e.x/data"), home));
+    }
+
+    #[test]
+    fn never_removes_the_windows_android_sdk_folder() {
+        let home = std::env::temp_dir().join("me");
+        let local = home.join("AppData").join("Local");
+        for bad in [
+            home.join("AppData"),
+            local.clone(),
+            local.join("Android"),
+            local.join("Android").join("Sdk"),
+            home.parent().map(Path::to_path_buf).unwrap_or_default(),
+        ] {
+            assert!(!safe_to_remove(&bad, &home), "{}", bad.display());
+        }
+        assert!(safe_to_remove(&local.join("Jidr").join("data"), &home));
     }
 
     #[test]
