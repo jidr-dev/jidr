@@ -1095,6 +1095,11 @@ impl CommandProvider for CoreProvider {
                 {
                     return Err(JidrError::usage("budget_percent must be 10–100"));
                 }
+                if ctx.remote && (p.remote_paths.is_some() || p.transfers_max_mb.is_some()) {
+                    return Err(JidrError::usage(
+                        "remote_paths and transfers_max_mb can't be changed on a remote connection; change them on the server",
+                    ));
+                }
                 if p.transfers_max_mb == Some(0) {
                     return Err(JidrError::usage("transfers_max_mb must be at least 1"));
                 }

@@ -1,13 +1,16 @@
 //! JSON-RPC 2.0 over newline-delimited JSON on a Unix socket, or a named
 //! pipe on Windows ([`crate::transport`]).
 
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use jidr_adb::Adb;
-use jidr_core::provider::{BytesFn, CallCtx, DaemonContext, ProgressFn, parse_params};
+use jidr_core::provider::{
+    BytesFn, CallCtx, CommandSpec, DaemonContext, PathNote, ProgressFn, parse_params,
+};
 use jidr_core::rpc::{DIAL_METHOD, DialParams, Notification};
-use jidr_core::{Endpoint, ErrorCode, JidrError, JidrResult};
+use jidr_core::{Endpoint, ErrorCode, JidrError, JidrResult, RemotePaths};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -273,6 +276,38 @@ impl Daemon {
         .map_err(|e| JidrError::unexpected(e.to_string()))
     }
 
+    /// The rules for a remote connection (D53): `file.sync.start` isn't
+    /// available, and with `remote_paths: confined` every declared path param
+    /// must be inside the transfers folder.
+    fn confine(&self, spec: &CommandSpec, params: &Value) -> JidrResult<()> {
+        if spec.path_note == Some(PathNote::LocalFolder) {
+            return Err(JidrError::usage(format!(
+                "{} is not available on remote hosts yet",
+                spec.id
+            )));
+        }
+        if self.state.settings().remote_paths != RemotePaths::Confined {
+            return Ok(());
+        }
+        let dir = self.state.paths.transfers_dir();
+        for param in spec.paths.keys() {
+            let entries = match params.get(param) {
+                Some(Value::Array(a)) => a.iter().collect(),
+                Some(v) if !v.is_null() => vec![v],
+                _ => continue,
+            };
+            for path in entries.into_iter().filter_map(Value::as_str) {
+                if !crate::transfers::is_inside(&dir, Path::new(path)) {
+                    return Err(JidrError::usage(format!(
+                        "{param} must be a file in the transfers folder on this host; upload it with transfer.upload"
+                    ))
+                    .with_data(json!({ "param": param, "reason": "outside_transfers" })));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Runs one request.
     pub(crate) async fn dispatch(
         self: &Arc<Self>,
@@ -309,6 +344,9 @@ impl Daemon {
         }
         let result: JidrResult<Value> = async {
             crate::validate::validate(&spec.params, &params)?;
+            if is_remote {
+                self.confine(&spec, &params)?;
+            }
             let (guard, device) = if spec.locks_device {
                 let selector = params
                     .get("device")

@@ -25,7 +25,7 @@ use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use jidr_core::provider::{CallCtx, CommandProvider, CommandSpec, NoParams, parse_params};
-use jidr_core::{JidrError, JidrResult};
+use jidr_core::{ErrorCode, JidrError, JidrResult};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -251,6 +251,26 @@ pub fn resolve_inside(dir: &Path, path: &Path) -> JidrResult<PathBuf> {
         return Err(outside());
     }
     Ok(real)
+}
+
+/// True when `path` is inside the transfers folder `dir`, for a path param of
+/// a command (D53): the rules of [`resolve_inside`], but a path that isn't
+/// there yet (an `out` path, or an `in` one the provider will report) is
+/// checked through its nearest existing parent, resolved.
+pub fn is_inside(dir: &Path, path: &Path) -> bool {
+    match resolve_inside(dir, path) {
+        Ok(_) => true,
+        Err(e) if e.code == ErrorCode::NotFound => {
+            let Ok(root) = fs::canonicalize(dir) else {
+                return false;
+            };
+            path.ancestors()
+                .skip(1)
+                .find_map(|a| fs::canonicalize(a).ok())
+                .is_some_and(|real| real.starts_with(&root))
+        }
+        Err(_) => false,
+    }
 }
 
 /// Removes every file under `dir` last changed before `now - 24 h`, and the
