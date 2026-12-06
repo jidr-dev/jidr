@@ -88,6 +88,37 @@ jobs:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
+  # Windows compile, lint and test gate (#50, D54). Not in branch protection
+  # (Q18) until the suite is green. fmt, the licence, skills and i18n checks stay
+  # on Linux: they aren't OS-specific. The tests that boot an emulator are not
+  # run here; they need the `emulator` feature.
+  windows:
+    name: build, clippy, tests (Windows)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: windows-latest
+    steps:
+      - name: Allow long paths (deep AVD trees in tests' temp dirs)
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@v4
+      - name: Install Rust (from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build the tests' fake tools once (jidr-fake-tool)
+        # Without JIDR_FAKE_TOOL, jidr-testkit builds it in every test process.
+        run: |
+          cargo build -p jidr-fake-tool --locked
+          "JIDR_FAKE_TOOL=$PWD\target\debug\jidr-fake-tool.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - run: cargo build --workspace
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo nextest run --workspace --no-fail-fast
+
   # The check job already builds and tests `jidr` on Linux. This one runs the
   # release packaging (`cargo xtask release` on Linux: release build, x86_64
   # helper, tarball, .deb, AppImage, scan) when that code changes, so a broken
