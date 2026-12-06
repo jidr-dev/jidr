@@ -189,9 +189,9 @@ pub async fn run(paths: &JidrPaths, cmd: &RemoteCmd, out: Out) -> JidrResult<()>
     match cmd {
         RemoteCmd::Add { name, url } => {
             let mut hosts = Hosts::load(paths)?;
-            let host = serde_json::to_value(hosts.add(&name, &url)?).unwrap_or(Value::Null);
+            let host = serde_json::to_value(hosts.add(name, url)?).unwrap_or(Value::Null);
             hosts.save(paths)?;
-            match probe(paths, &name).await {
+            match probe(paths, name).await {
                 Ok(test) => {
                     let v = json!({ "host": host, "test": test });
                     out.ok(&v, |v| {
@@ -202,7 +202,7 @@ pub async fn run(paths: &JidrPaths, cmd: &RemoteCmd, out: Out) -> JidrResult<()>
                 Err(mut e) => {
                     // The check failed: forget the host again.
                     if let Ok(mut hosts) = Hosts::load(paths)
-                        && hosts.remove(&name).is_ok()
+                        && hosts.remove(name).is_ok()
                     {
                         let _ = hosts.save(paths);
                     }
@@ -219,7 +219,7 @@ pub async fn run(paths: &JidrPaths, cmd: &RemoteCmd, out: Out) -> JidrResult<()>
         }
         RemoteCmd::Rm { name } => {
             let mut hosts = Hosts::load(paths)?;
-            hosts.remove(&name)?;
+            hosts.remove(name)?;
             hosts.save(paths)?;
             out.ok(&json!({ "removed": name }), |_| {
                 format!("Removed host {name}.")
@@ -227,7 +227,7 @@ pub async fn run(paths: &JidrPaths, cmd: &RemoteCmd, out: Out) -> JidrResult<()>
             Ok(())
         }
         RemoteCmd::Test { name } => {
-            let v = probe(paths, &name).await?;
+            let v = probe(paths, name).await?;
             out.ok(&v, test_text);
             Ok(())
         }
