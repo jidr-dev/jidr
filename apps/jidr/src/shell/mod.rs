@@ -15,6 +15,8 @@ use std::time::Duration;
 
 use clap::Parser;
 use jidr_client::Client;
+use jidr_client::hosts::Hosts;
+use jidr_client::resolve::Resolved;
 use jidr_core::{ErrorCode, JidrError, JidrPaths, JidrResult};
 use rustyline::error::ReadlineError;
 use rustyline::history::FileHistory;
@@ -200,21 +202,77 @@ impl Session {
 
     /// Re-reads the device names (for completion and `use`).
     fn refresh_devices(&mut self) {
-        let Some(list) = self.quiet_call("device.list") else {
-            return;
-        };
-        let devices = list.as_array().cloned().unwrap_or_default();
+        if let Some(list) = self.quiet_call("device.list") {
+            let devices = list.as_array().cloned().unwrap_or_default();
+            let mut v = self.vocab();
+            v.devices = devices
+                .iter()
+                .filter_map(|d| d["name"].as_str().map(String::from))
+                .collect();
+            v.known = devices
+                .iter()
+                .flat_map(|d| [d["name"].as_str(), d["id"].as_str()])
+                .flatten()
+                .map(String::from)
+                .collect();
+        }
+        self.refresh_hosts();
+    }
+
+    /// Re-reads the saved host names and the devices of the hosts this shell
+    /// is connected to; a connection that no longer answers is dropped.
+    fn refresh_hosts(&mut self) {
+        let saved: Vec<String> = Hosts::load(&self.paths)
+            .map(|h| h.list().iter().map(|h| h.name.clone()).collect())
+            .unwrap_or_default();
+        let mut lists: HashMap<String, Vec<String>> = HashMap::new();
+        let mut dead = Vec::new();
+        for (name, c) in &self.others {
+            let r = self.rt.block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), c.call("device.list", json!({}))).await
+            });
+            match r {
+                Ok(Ok(v)) => {
+                    let names = v
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|d| d["name"].as_str().map(String::from))
+                        .collect();
+                    lists.insert(name.clone(), names);
+                }
+                _ => dead.push(name.clone()),
+            }
+        }
+        for n in dead {
+            self.others.remove(&n);
+        }
+        let current = self.device_host().map(String::from);
         let mut v = self.vocab();
-        v.devices = devices
-            .iter()
-            .filter_map(|d| d["name"].as_str().map(String::from))
-            .collect();
-        v.known = devices
-            .iter()
-            .flat_map(|d| [d["name"].as_str(), d["id"].as_str()])
-            .flatten()
-            .map(String::from)
-            .collect();
+        v.hosts = saved;
+        for (host, names) in &lists {
+            for n in names {
+                v.known.push(format!("{host}/{n}"));
+                // Plain names are the current device's host's too.
+                if current.as_deref() == Some(host) {
+                    v.known.push(n.clone());
+                }
+            }
+        }
+        v.host_devices = lists;
+    }
+
+    /// The host of the device `use host/device` picked.
+    fn device_host(&self) -> Option<&str> {
+        self.device.as_deref()?.split_once('/').map(|(h, _)| h)
+    }
+
+    /// The connection `host` names: another host's, or the session's own.
+    fn client_for(&self, host: &Option<String>) -> Option<&Client> {
+        match host.as_ref().filter(|h| self.host.as_deref() != Some(h)) {
+            Some(h) => self.others.get(h),
+            None => self.client.as_ref(),
+        }
     }
 
     /// Reads `commands.list` once.
@@ -376,26 +434,46 @@ impl Session {
         }
     }
 
+    /// `use [host/]device`: the device must exist on its host (this machine
+    /// without one). Later lines then get `host/device` filled in, which
+    /// sends them to that host.
     fn use_device(&mut self, name: &str) -> JidrResult<()> {
         let out = self.out;
-        self.connect(out)?;
-        let Some(c) = &self.client else {
+        let (host, name) = if name.contains('/') || name.contains(':') {
+            let hosts = Hosts::load(&self.paths)?;
+            match hosts.resolve(name)? {
+                Resolved::Remote { host, device } => (Some(host.name.clone()), device.to_owned()),
+                Resolved::Local(n) => (None, n.to_owned()),
+            }
+        } else {
+            (None, name.to_owned())
+        };
+        self.connect_to(host.clone(), out)?;
+        let Some(c) = self.client_for(&host) else {
             return Err(JidrError::unexpected("no daemon connection"));
         };
         let list = self
             .rt
             .block_on(interruptible(c.call("device.list", json!({}))))?;
         let found = list.as_array().and_then(|a| {
-            a.iter()
-                .find(|d| d["name"].as_str() == Some(name) || d["id"].as_str() == Some(name))
+            a.iter().find(|d| {
+                d["name"].as_str() == Some(name.as_str()) || d["id"].as_str() == Some(name.as_str())
+            })
         });
         let Some(d) = found.and_then(|d| d["name"].as_str()) else {
+            let on = host
+                .as_ref()
+                .map_or(String::new(), |h| format!(" on host {h}"));
             return Err(JidrError::not_found(format!(
-                "no device named {name:?} (`device list` shows them)"
+                "no device named {name:?}{on} (`device list` shows them)"
             )));
         };
-        self.device = Some(d.to_string());
-        out.ok(&json!({ "device": d }), |_| format!("Using {d}."));
+        let label = match &host {
+            Some(h) => format!("{h}/{d}"),
+            None => d.to_string(),
+        };
+        self.device = Some(label.clone());
+        out.ok(&json!({ "device": label }), |_| format!("Using {label}."));
         Ok(())
     }
 
@@ -498,11 +576,7 @@ impl Session {
             return Ok(());
         }
         self.connect_to(host.clone(), out)?;
-        let other = host.filter(|h| self.host.as_deref() != Some(h));
-        let Some(c) = (match &other {
-            Some(h) => self.others.get(h),
-            None => self.client.as_ref(),
-        }) else {
+        let Some(c) = self.client_for(&host) else {
             return Err(JidrError::unexpected("no daemon connection"));
         };
         self.rt

@@ -169,24 +169,52 @@ pub fn device_status(d: &Value) -> String {
 pub fn devices(v: &Value) -> String {
     let rows: Vec<Vec<String>> = v
         .as_array()
-        .map(|a| {
-            a.iter()
-                .map(|d| {
-                    vec![
-                        s(d, "name"),
-                        device_status(d),
-                        image_selector(&d["image"]),
-                        s(&d["root"], "mode"),
-                        s(&d["runtime"], "adb_serial"),
-                    ]
-                })
-                .collect()
-        })
+        .map(|a| a.iter().map(device_row).collect())
         .unwrap_or_default();
     if rows.is_empty() {
         return "No devices. Create one with `jidr device create <name> --image 35`.".into();
     }
     table(&["NAME", "STATUS", "IMAGE", "ROOT", "SERIAL"], rows)
+}
+
+fn device_row(d: &Value) -> Vec<String> {
+    vec![
+        s(d, "name"),
+        device_status(d),
+        image_selector(&d["image"]),
+        s(&d["root"], "mode"),
+        s(&d["runtime"], "adb_serial"),
+    ]
+}
+
+/// `device list --all-hosts`: `{devices, unreachable}` with a HOST column
+/// (`local` for this machine), then one line for each host that didn't answer.
+pub fn all_hosts_devices(v: &Value) -> String {
+    let rows: Vec<Vec<String>> = v["devices"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|d| {
+            let host = d["host"].as_str().unwrap_or("local").to_owned();
+            let mut row = device_row(d);
+            row.insert(0, host);
+            row
+        })
+        .collect();
+    let mut lines = vec![if rows.is_empty() {
+        "No devices. Create one with `jidr device create <name> --image 35`.".to_owned()
+    } else {
+        table(&["HOST", "NAME", "STATUS", "IMAGE", "ROOT", "SERIAL"], rows)
+    }];
+    for u in v["unreachable"].as_array().into_iter().flatten() {
+        let message = u["error"]["message"].as_str().unwrap_or("no answer");
+        lines.push(format!(
+            "{}: unreachable ({})",
+            s(u, "host"),
+            message.lines().next().unwrap_or_default()
+        ));
+    }
+    lines.join("\n")
 }
 
 /// `physical.list`.

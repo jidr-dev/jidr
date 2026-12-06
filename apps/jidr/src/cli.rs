@@ -434,7 +434,14 @@ pub enum DeviceCmd {
         sel: Selection,
     },
     /// List devices.
-    List,
+    #[command(alias = "ls")]
+    List {
+        /// Also list the devices of every saved remote host (`jidr remote ls`),
+        /// with a HOST column; a host that doesn't answer is listed as
+        /// unreachable. Not with `--host`.
+        #[arg(long)]
+        all_hosts: bool,
+    },
     /// Settings, status and disk usage of a device.
     Details { device: String },
     /// Copy a stopped device.
@@ -1303,7 +1310,7 @@ impl Cmd {
                 | DeviceCmd::Start { .. }
                 | DeviceCmd::Stop { .. }
                 | DeviceCmd::Hibernate { .. }
-                | DeviceCmd::List
+                | DeviceCmd::List { .. }
                 | DeviceCmd::Delete { .. } => None,
             },
             Cmd::Install { device, .. }
@@ -1405,7 +1412,7 @@ impl Cmd {
                 | DeviceCmd::Hibernate { sel, .. }
                 | DeviceCmd::Delete { sel, .. } => &mut sel.names,
                 DeviceCmd::Create { .. }
-                | DeviceCmd::List
+                | DeviceCmd::List { .. }
                 | DeviceCmd::Details { .. }
                 | DeviceCmd::Clone { .. }
                 | DeviceCmd::Reset { .. }

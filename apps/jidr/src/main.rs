@@ -1410,7 +1410,10 @@ async fn device(c: &Client, out: Out, cmd: DeviceCmd) -> JidrResult<()> {
                     .join("\n")
             });
         }
-        DeviceCmd::List => {
+        DeviceCmd::List { all_hosts: true } => {
+            remote::list_all_hosts(&JidrPaths::discover()?, c, out).await?;
+        }
+        DeviceCmd::List { all_hosts: false } => {
             let v = c.call("device.list", json!({})).await?;
             out.ok(&v, output::devices);
         }

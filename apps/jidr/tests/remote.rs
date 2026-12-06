@@ -14,7 +14,7 @@ use common::Env;
 use jidr_client::hosts::Hosts;
 use jidr_core::rpc::RpcError;
 use jidr_core::{ErrorCode, JidrError, JidrPaths};
-use jidr_testkit::{FakeSsh, install_fake_ssh, set_rules};
+use jidr_testkit::{FakeSsh, install_fake, install_fake_ssh, set_rules};
 use serde_json::{Value, json};
 
 const JIDR: &str = env!("CARGO_BIN_EXE_jidr");
@@ -29,6 +29,21 @@ struct Hosted {
     _tmp: tempfile::TempDir,
 }
 
+/// The fake `ssh` rule that runs the real `jidr daemon dial` on the server's home.
+fn exec_rule(home: &str, ssh_home: &str) -> Value {
+    json!({
+        "exec": JIDR,
+        "exec_args": ["daemon", "dial"],
+        "exec_env": {
+            "JIDR_HOME": home,
+            "HOME": ssh_home,
+            "JIDR_DAEMON_BIN": "/nonexistent/jidr",
+            "SSH_CLIENT": "10.0.0.2 5000 22",
+            "SSH_CONNECTION": "10.0.0.2 5000 10.0.0.1 22",
+        },
+    })
+}
+
 fn hosted() -> Hosted {
     let server = Env::new();
     let mut client = Env::new();
@@ -40,19 +55,10 @@ fn hosted() -> Hosted {
         .to_str()
         .unwrap()
         .to_owned();
-    let ssh = install_fake_ssh(
+    let ssh = install_fake(
         &tmp.path().join("bin"),
-        FakeSsh::Exec {
-            program: JIDR.as_ref(),
-            args: &["daemon", "dial"],
-            env: &[
-                ("JIDR_HOME", &home),
-                ("HOME", &ssh_home),
-                ("JIDR_DAEMON_BIN", "/nonexistent/jidr"),
-                ("SSH_CLIENT", "10.0.0.2 5000 22"),
-                ("SSH_CONNECTION", "10.0.0.2 5000 10.0.0.1 22"),
-            ],
-        },
+        "ssh",
+        &json!([exec_rule(&home, &ssh_home)]),
     )
     .unwrap();
     client.set_env("JIDR_SSH", &ssh);
@@ -303,4 +309,97 @@ fn the_shell_sends_a_line_to_the_host_it_names() {
     assert_eq!(lines[0]["result"]["device"]["name"], "Pixel", "{stdout}");
     // The second line has no host: this machine's daemon, which has no devices.
     assert_eq!(lines[1]["result"], json!([]), "{stdout}");
+}
+
+/// Makes `host` fail like an unreachable machine while every other host
+/// still reaches the server: the fake's rules match the `ssh` arguments,
+/// whose ninth is the destination (eight `-o` words come first).
+fn take_down(h: &Hosted, host: &str) {
+    let home = h.server.home.to_str().unwrap();
+    let ssh_home = h.server.home.with_file_name("home");
+    let mut down_args = vec!["*"; 8];
+    down_args.push(host);
+    set_rules(
+        &h.ssh,
+        &json!([
+            {
+                "args": down_args,
+                "stderr": format!("ssh: connect to host {host} port 22: Connection refused\n"),
+                "exit": 255,
+            },
+            exec_rule(home, ssh_home.to_str().unwrap()),
+        ]),
+    )
+    .unwrap();
+}
+
+#[test]
+fn all_hosts_lists_every_host_and_marks_a_down_one() {
+    let h = hosted_with_mini();
+    h.client
+        .ok(&["remote", "add", "down", "ssh://down.example"]);
+    take_down(&h, "down.example");
+    h.server.ok(&["device", "create", "Pixel", "--image", "35"]);
+    h.client.ok(&["device", "create", "Local", "--image", "35"]);
+
+    let v = h.client.ok(&["device", "list", "--all-hosts"]);
+    let devices = v["devices"].as_array().unwrap();
+    let host_of = |name: &str| {
+        devices
+            .iter()
+            .find(|d| d["name"] == name)
+            .map(|d| d["host"].clone())
+    };
+    assert_eq!(host_of("Local"), Some(Value::Null), "{v}");
+    assert_eq!(host_of("Pixel"), Some(json!("mini")), "{v}");
+    let unreachable = v["unreachable"].as_array().unwrap();
+    assert_eq!(unreachable.len(), 1, "{v}");
+    assert_eq!(unreachable[0]["host"], "down");
+    assert!(unreachable[0]["error"]["message"].is_string(), "{v}");
+
+    // Text, through the `ls` alias: a HOST column and the host that didn't answer; exit 0.
+    let out = h.client.jidr(&["device", "ls", "--all-hosts"]);
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.starts_with("HOST"), "{text}");
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("mini") && l.contains("Pixel")),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("local") && l.contains("Local")),
+        "{text}"
+    );
+    assert!(text.contains("down: unreachable"), "{text}");
+}
+
+#[test]
+fn all_hosts_with_a_host_is_a_usage_error() {
+    let mut h = hosted_with_mini();
+    h.client
+        .fail(&["--host", "mini", "device", "list", "--all-hosts"], 2);
+    h.client.set_env("JIDR_HOST", "mini");
+    h.client.fail(&["device", "list", "--all-hosts"], 2);
+}
+
+#[test]
+fn the_shell_uses_a_device_of_a_host() {
+    let h = hosted_with_mini();
+    h.server.ok(&["device", "create", "Pixel", "--image", "35"]);
+    let out = h.client.jidr_stdin(
+        &["--json", "shell"],
+        "use mini/Pixel\ndevice details\nuse mini/Nope\n",
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<Value> = stdout
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    assert_eq!(lines[0]["result"]["device"], "mini/Pixel", "{stdout}");
+    assert_eq!(lines[1]["result"]["device"]["name"], "Pixel", "{stdout}");
+    // A device the host doesn't have is refused (not_found, exit 3).
+    assert_eq!(lines[2]["error"]["code"], "not_found", "{stdout}");
+    assert_eq!(out.status.code(), Some(3), "{stdout}");
 }

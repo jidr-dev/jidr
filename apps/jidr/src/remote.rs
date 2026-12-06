@@ -7,8 +7,16 @@ use jidr_client::resolve::Resolved;
 use jidr_core::{ErrorCode, JidrError, JidrPaths, JidrResult};
 use serde_json::{Value, json};
 
-use crate::cli::{Cmd, DaemonCmd, RemoteCmd};
+use std::collections::HashMap;
+use std::time::Duration;
+
+use tokio::task::JoinSet;
+
+use crate::cli::{Cmd, DaemonCmd, DeviceCmd, RemoteCmd};
 use crate::output::{self, Out};
+
+/// How long one host gets to answer `device list --all-hosts`.
+const ALL_HOSTS_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The host `cmd` runs on (`None`: this machine), with the `host/` prefix
 /// taken off every device argument so the command is sent as the server knows
@@ -26,6 +34,18 @@ fn route_with(
     // The saved hosts are managed on this machine, whatever `--host` says.
     if matches!(cmd, Cmd::Remote { .. }) {
         return Ok(None);
+    }
+    // It asks every host itself, so it can't also be sent to one.
+    if let Cmd::Device {
+        cmd: DeviceCmd::List { all_hosts: true },
+    } = cmd
+    {
+        return match flag {
+            Some(h) => Err(JidrError::usage(format!(
+                "--all-hosts lists every host and can't run with --host {h} (or JIDR_HOST)"
+            ))),
+            None => Ok(None),
+        };
     }
     local_only(cmd, flag)?;
     let mut call = call_params(cmd);
@@ -212,6 +232,66 @@ pub async fn run(paths: &JidrPaths, cmd: &RemoteCmd, out: Out) -> JidrResult<()>
             Ok(())
         }
     }
+}
+
+/// `device list --all-hosts`: this machine's devices (`local`) and those of
+/// every saved host, asked in parallel. A host that doesn't answer is listed
+/// under `unreachable` and doesn't fail the command; an error of `local`
+/// does. Every device carries its `host` (null for this machine).
+pub async fn list_all_hosts(paths: &JidrPaths, local: &Client, out: Out) -> JidrResult<()> {
+    let hosts = Hosts::load(paths)?;
+    let mut asking = JoinSet::new();
+    for h in hosts.list() {
+        let (paths, name) = (paths.clone(), h.name.clone());
+        asking.spawn(async move {
+            let answer = tokio::time::timeout(ALL_HOSTS_TIMEOUT, async {
+                connect(&paths, &name)
+                    .await?
+                    .call("device.list", json!({}))
+                    .await
+            })
+            .await
+            .unwrap_or_else(|_| Err(JidrError::unexpected("the host did not answer in time")));
+            (name, answer)
+        });
+    }
+    let mut devices = tag_host(local.call("device.list", json!({})).await?, None);
+    let mut answers: HashMap<String, JidrResult<Value>> = HashMap::new();
+    while let Some(joined) = asking.join_next().await {
+        if let Ok((name, answer)) = joined {
+            answers.insert(name, answer);
+        }
+    }
+    let mut unreachable = Vec::new();
+    for h in hosts.list() {
+        let answer = answers
+            .remove(&h.name)
+            .unwrap_or_else(|| Err(JidrError::unexpected("asking the host failed")));
+        match answer {
+            Ok(list) => devices.extend(tag_host(list, Some(&h.name))),
+            Err(e) => unreachable.push(json!({
+                "host": h.name,
+                "error": { "code": e.code, "message": e.message, "data": e.data },
+            })),
+        }
+    }
+    let v = json!({ "devices": devices, "unreachable": unreachable });
+    out.ok(&v, output::all_hosts_devices);
+    Ok(())
+}
+
+/// The devices of one `device.list` answer, each with the `host` it lives on.
+fn tag_host(list: Value, host: Option<&str>) -> Vec<Value> {
+    let Value::Array(devices) = list else {
+        return Vec::new();
+    };
+    devices
+        .into_iter()
+        .map(|mut d| {
+            d["host"] = host.map_or(Value::Null, |h| json!(h));
+            d
+        })
+        .collect()
 }
 
 /// Connects to a saved host (ssh, `dial`, `hello`) and reads what `remote test` reports.
@@ -414,6 +494,14 @@ mod tests {
         }
         let (r, _) = routed(&["daemon", "status"], Some("mini"));
         assert_eq!(r.unwrap().as_deref(), Some("mini"));
+    }
+
+    #[test]
+    fn all_hosts_stays_local_and_refuses_a_host() {
+        let (r, _) = routed(&["device", "list", "--all-hosts"], None);
+        assert_eq!(r.unwrap(), None);
+        let (r, _) = routed(&["device", "ls", "--all-hosts"], Some("mini"));
+        assert_eq!(r.unwrap_err().code, ErrorCode::Usage);
     }
 
     #[test]
