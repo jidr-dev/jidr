@@ -25,11 +25,23 @@ fn real_adb() -> PathBuf {
     let sdk = std::env::var_os("JIDR_TEST_SDK")
         .map(PathBuf::from)
         .unwrap_or_else(|| dirs_home().join("Library/Android/sdk"));
-    sdk.join("platform-tools/adb")
+    sdk.join(format!(
+        "platform-tools/adb{}",
+        std::env::consts::EXE_SUFFIX
+    ))
 }
 
 fn dirs_home() -> PathBuf {
     PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+}
+
+/// A symlink on Unix; a copy on Windows, where symlinks need Developer Mode
+/// or an administrator.
+fn link_or_copy(src: &std::path::Path, dst: &std::path::Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(src, dst).unwrap();
+    #[cfg(windows)]
+    std::fs::copy(src, dst).unwrap();
 }
 
 #[tokio::test]
@@ -40,9 +52,12 @@ async fn a_real_phone_lists_screenshots_and_copies_files() {
     };
     let h = Harness::start().await;
     // The fake SDK's adb becomes the real one.
-    let adb = h.tmp.path().join("studio/platform-tools/adb");
+    let adb = h.tmp.path().join(format!(
+        "studio/platform-tools/adb{}",
+        std::env::consts::EXE_SUFFIX
+    ));
     std::fs::remove_file(&adb).unwrap();
-    std::os::unix::fs::symlink(real_adb(), &adb).unwrap();
+    link_or_copy(&real_adb(), &adb);
     let mut c = h.client().await;
 
     let list = c.ok("physical.list", json!({})).await;

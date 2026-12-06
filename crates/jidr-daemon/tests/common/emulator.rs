@@ -52,6 +52,15 @@ pub fn name(base: &str) -> String {
     jidr_backend::testing::unique_avd(&format!("{PREFIX}_{base}"))
 }
 
+/// Links the image into the temp SDK. Windows needs Developer Mode or an
+/// administrator for this (the `windows-2025` runner is one).
+fn link_dir(dir: &std::path::Path, link: &std::path::Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(dir, link).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(dir, link).unwrap();
+}
+
 pub struct Emu {
     pub tmp: tempfile::TempDir,
     pub paths: JidrPaths,
@@ -71,13 +80,17 @@ impl Emu {
         // Short root: the socket path must stay under 104 bytes.
         let tmp = tempfile::Builder::new()
             .prefix("jd")
-            .tempdir_in("/tmp")
+            .tempdir_in(if cfg!(windows) {
+                std::env::temp_dir()
+            } else {
+                PathBuf::from("/tmp")
+            })
             .unwrap();
         let paths = JidrPaths::under(tmp.path().join("j"));
         let link = paths.sdk().join(image.sysdir());
         if !dir.starts_with(test_sdk()) {
             std::fs::create_dir_all(link.parent().unwrap()).unwrap();
-            std::os::unix::fs::symlink(&dir, link.trim_end()).unwrap();
+            link_dir(&dir, &link.trim_end());
         }
         let daemon = Daemon::builder(
             DaemonConfig {
