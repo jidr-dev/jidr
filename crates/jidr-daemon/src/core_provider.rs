@@ -956,23 +956,28 @@ impl CommandProvider for CoreProvider {
                 "gRPC endpoint, token and adb serial of a running device",
             ),
             CommandSpec::new::<InstallParams>("file.install", "Install an APK on a running device")
-                .locks_device(),
+                .locks_device()
+                .path_in("apk"),
             CommandSpec::new::<PushParams>(
                 "file.push",
                 "Copy a file to a running device (default /sdcard/Download/)",
-            ),
-            CommandSpec::new::<PullParams>("file.pull", "Copy a file from a running device"),
+            )
+            .path_in("local"),
+            CommandSpec::new::<PullParams>("file.pull", "Copy a file from a running device")
+                .path_out("local"),
             CommandSpec::new::<LogcatDumpParams>("logcat.dump", "Dump the device log"),
             CommandSpec::new::<DeviceParams>("logcat.clear", "Clear the device log"),
             CommandSpec::new::<LogsParams>(
                 "device.logs",
                 "Zip a device's settings, emulator and crash logs and logcat for a bug report",
-            ),
+            )
+            .path_out("output"),
             CommandSpec::new::<NoParams>("cache.list", "Files in the download cache (by SHA-256)"),
             CommandSpec::new::<CacheImportParams>(
                 "cache.import",
                 "Add a local file to the download cache (offline Magisk, D30)",
-            ),
+            )
+            .path_in("path"),
             CommandSpec::new::<CachePruneParams>(
                 "cache.prune",
                 "Delete cached downloads (they're downloaded again when needed)",

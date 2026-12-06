@@ -73,12 +73,14 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new::<ShotParams>(
             "media.screenshot",
             "Save a PNG of the screen, or return it inline",
-        ),
+        )
+        .path_out("path"),
         CommandSpec::new::<RecordParams>(
             "media.record",
             "Record the screen and the device's audio until media.record_stop or max_seconds: MP4 (H.264, AAC) on macOS, WebM (VP9, Vorbis, up to 180 s) elsewhere",
         )
-        .long_running(),
+        .long_running()
+        .path_out("path"),
         CommandSpec::new::<DeviceParams>(
             "media.record_stop",
             "Stop the screen recording and save it",

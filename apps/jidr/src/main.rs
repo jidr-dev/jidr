@@ -1754,6 +1754,47 @@ mod tests {
         }
     }
 
+    /// A command param named like a path must be declared on its
+    /// `CommandSpec` (D53), so a remote client knows what to upload or fetch.
+    /// A param that has a path-like name but isn't a path goes in
+    /// `NOT_A_PATH`.
+    #[test]
+    fn path_params_are_declared() {
+        const PATH_NAMES: &[&str] = &[
+            "path", "local", "output", "apk", "app", "file", "files", "zip", "cert",
+        ];
+        /// `(command, param)`: named like a path, but not one.
+        const NOT_A_PATH: &[(&str, &str)] = &[
+            // The hash or store file name of an installed certificate.
+            ("root.cacert.remove", "cert"),
+        ];
+        let tmp = tempfile::tempdir().unwrap();
+        let daemon = build_daemon(JidrPaths::under(tmp.path()), false).unwrap();
+        let mut missing = Vec::new();
+        for spec in daemon.registry().list() {
+            let props = spec.params.get("properties").and_then(|p| p.as_object());
+            for param in spec.paths.keys() {
+                assert!(
+                    props.is_some_and(|p| p.contains_key(param)),
+                    "{} declares `{param}`, which isn't one of its params",
+                    spec.id
+                );
+            }
+            for name in props.into_iter().flat_map(|p| p.keys()) {
+                if PATH_NAMES.contains(&name.as_str())
+                    && !spec.paths.contains_key(name)
+                    && !NOT_A_PATH.contains(&(spec.id.as_str(), name.as_str()))
+                {
+                    missing.push(format!("{}.{name}", spec.id));
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "path-like params without a declaration (CommandSpec::path_in / path_out, or NOT_A_PATH): {missing:?}"
+        );
+    }
+
     /// docs/control-protocol.md's command reference must match what
     /// `jidr daemon` serves: core, jobs, widgets and root (gap G16; the old
     /// check in jidr-daemon saw only the core). `JIDR_UPDATE_DOCS=1 cargo

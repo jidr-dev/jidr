@@ -43,7 +43,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "audio.inject",
             "Play a WAV (or raw PCM) file as the device's microphone until it ends or audio.stop",
         )
-        .long_running(),
+        .long_running()
+        .path_in("path"),
         CommandSpec::new::<DeviceParams>(
             "audio.stop",
             "Stop the audio playing into the microphone",

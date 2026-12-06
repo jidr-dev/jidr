@@ -32,7 +32,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use jidr_core::process::NoConsole;
 use jidr_core::provider::{
-    CallCtx, CommandProvider, CommandSpec, DaemonContext, NoParams, parse_params,
+    CallCtx, CommandProvider, CommandSpec, DaemonContext, NoParams, PathNote, parse_params,
 };
 use jidr_core::{
     JidrError, JidrResult, SimConnectInfo, SimDeviceTypeInfo, SimHolder, SimLease, SimRuntimeInfo,
@@ -801,12 +801,14 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new::<ScreenshotParams>(
             "simulator.screenshot",
             "Save a PNG of a simulator's screen, or return it inline",
-        ),
+        )
+        .path_out("path"),
         CommandSpec::new::<RecordParams>(
             "simulator.record",
             "Record a simulator's screen (QuickTime, H.264) until simulator.record_stop or max_seconds",
         )
-        .long_running(),
+        .long_running()
+        .path_out("path"),
         CommandSpec::new::<SimParams>(
             "simulator.record_stop",
             "Stop a simulator's screen recording and save it",
@@ -814,7 +816,9 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new::<InstallParams>(
             "simulator.install",
             "Install a simulator build (.app, or a .zip holding one)",
-        ),
+        )
+        .path_in("app")
+        .path_note(PathNote::MayBeFolder),
         CommandSpec::new::<BundleParams>("simulator.uninstall", "Uninstall an app"),
         CommandSpec::new::<SimParams>("simulator.apps", "Installed apps"),
         CommandSpec::new::<LaunchParams>("simulator.launch", "Launch an app"),
@@ -822,18 +826,21 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new::<PushFileParams>(
             "simulator.push_file",
             "Copy a file into an app's data container (default Documents/)",
-        ),
+        )
+        .path_in("local"),
         CommandSpec::new::<PullFileParams>(
             "simulator.pull_file",
             "Copy a file out of an app's data container",
-        ),
+        )
+        .path_out("local"),
         CommandSpec::new::<LogParams>("simulator.log", "Recent lines of a simulator's log"),
         CommandSpec::new::<UrlParams>("simulator.open_url", "Open a URL or deep link"),
         CommandSpec::new::<LocationParams>("simulator.location_set", "Set the simulated location"),
         CommandSpec::new::<RouteParams>(
             "simulator.location_route",
             "Move along a route (GPX/KML file or points) at a speed",
-        ),
+        )
+        .path_in("file"),
         CommandSpec::new::<SimParams>(
             "simulator.location_clear",
             "Stop a route and clear the simulated location",
@@ -865,11 +872,13 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new::<MediaParams>(
             "simulator.add_media",
             "Add photos, videos or contacts",
-        ),
+        )
+        .path_in("files"),
         CommandSpec::new::<CertParams>(
             "simulator.trust_cert",
             "Trust a CA certificate (for a debugging proxy)",
-        ),
+        )
+        .path_in("cert"),
         CommandSpec::new::<SimParams>(
             "simulator.input_prepare",
             "Start the XCTest input runner on a booted simulator (built once per Xcode version; tap and friends start it on demand)",

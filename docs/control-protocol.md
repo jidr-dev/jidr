@@ -133,14 +133,14 @@ These act on the calling connection and aren't in `commands.list`:
 |---|---|---|
 | `dial` | `{ssh_client?, ssh_connection?}` | A notification (no `id`, no answer), allowed only as the first line of a connection: marks it remote (D53) and records the SSH source for the audit log. A second `dial`, one after any other request, or one with an `id` closes the connection |
 | `hello` | `{version, protocol?, client?}` | Handshake (above) |
-| `commands.list` | — | Every command below, with its params schema |
+| `commands.list` | — | Every command below, with its params schema and, for commands that take a file path on the daemon's machine, `paths` (D53) |
 | `events.subscribe` | `{topics?: string[]}` | Push matching events to this connection |
 | `logcat.follow` | `{device, filter?: string[]}` | Push `logcat` events for a running device, or a ready phone by serial, until the connection closes |
 | `daemon.shutdown` | — | Stop the daemon (allowed before `hello`; `usage` on a remote connection) |
 
 ## Commands
 
-Providers register commands with an id, a label, a params JSON Schema and three flags: `destructive` (MCP refuses it unless allowed, D5), `longRunning` and `locksDevice`. The daemon core provides the commands below; `jidr-widgets` (sensors, phone, network, media, microphone, snapshots) and `jidr-root` (root modes) add theirs when they land. `commands.list` is always the source of truth.
+Providers register commands with an id, a label, a params JSON Schema and three flags: `destructive` (MCP refuses it unless allowed, D5), `longRunning` and `locksDevice`. A command that takes a file path also declares it: `paths` maps each path param to `"in"` (the daemon reads it) or `"out"` (the daemon writes it); a param of array type declares every entry. Optional `pathNote` is `local_folder` (a folder on the daemon's machine, never transferred) or `may_be_folder` (an `in` path may be a folder). Both are omitted when empty. The daemon core provides the commands below; `jidr-widgets` (sensors, phone, network, media, microphone, snapshots) and `jidr-root` (root modes) add theirs when they land. `commands.list` is always the source of truth.
 
 <!-- commands:begin (generated from commands.list; JIDR_UPDATE_DOCS=1 cargo nextest run -p jidr protocol_doc) -->
 
@@ -154,6 +154,8 @@ Package name of an APK on this machine
 |---|---|---|---|
 | `apk` | string | yes | Path of the APK on this machine. |
 
+Paths: `apk` (in)
+
 #### `app.launch`
 
 Launch an installed app by package (or APK)
@@ -163,6 +165,8 @@ Launch an installed app by package (or APK)
 | `device` | string | yes |  |
 | `package` | string |  | Package to launch, e.g. `com.example.shop`. |
 | `apk` | string |  | Or an APK on this machine whose package to launch. |
+
+Paths: `apk` (in)
 
 #### `app.uninstall`
 
@@ -186,6 +190,8 @@ Play a WAV (or raw PCM) file as the device's microphone until it ends or audio.s
 | `loop` | boolean |  | Start again at the end, until `audio.stop`. |
 | `sample_rate` | integer |  | Headerless PCM only: its sample rate in Hz (8000–48000). |
 | `channels` | integer |  | Headerless PCM only: 1 (mono, the default) or 2 (stereo). |
+
+Paths: `path` (in)
 
 #### `audio.stop`
 
@@ -252,6 +258,8 @@ Add a local file to the download cache (offline Magisk, D30)
 |---|---|---|---|
 | `path` | string | yes | A local file to add to the download cache (e.g. a Magisk APK for offline use). |
 | `sha256` | string |  | Its expected SHA-256; the import fails if the file doesn't match. |
+
+Paths: `path` (in)
 
 #### `cache.list`
 
@@ -429,6 +437,8 @@ Zip a device's settings, emulator and crash logs and logcat for a bug report
 | `device` | string | yes |  |
 | `output` | string |  | Where to write the zip (default: Jidr's logs folder). |
 
+Paths: `output` (out)
+
 #### `device.props.get`
 
 A device's build props (model, brand, fingerprint…) and whether a restart is pending
@@ -483,6 +493,8 @@ Flash a zip: a Magisk or Zygisk module installs and reboots a Full-root device; 
 | `device` | string | yes | Device name or id (must be running). |
 | `path` | string | yes | A local zip: a Magisk or Zygisk module installs on a Full-root device; recovery, Riru and image zips are refused; anything else is copied to /sdcard/Download. |
 
+Paths: `path` (in)
+
 #### `file.install`
 
 Install an APK on a running device · locks the device
@@ -495,6 +507,8 @@ Install an APK on a running device · locks the device
 | `grant_permissions` | boolean |  | Grant runtime permissions (`-g`). |
 | `downgrade` | boolean |  | Allow a version downgrade (`-d`). |
 
+Paths: `apk` (in)
+
 #### `file.pull`
 
 Copy a file from a running device
@@ -505,6 +519,8 @@ Copy a file from a running device
 | `remote` | string | yes |  |
 | `local` | string | yes |  |
 
+Paths: `local` (out)
+
 #### `file.push`
 
 Copy a file to a running device (default /sdcard/Download/)
@@ -514,6 +530,8 @@ Copy a file to a running device (default /sdcard/Download/)
 | `device` | string | yes |  |
 | `local` | string | yes | Local file. |
 | `remote` | string |  | Device path; default `/sdcard/Download/`. |
+
+Paths: `local` (in)
 
 #### `file.sync.list`
 
@@ -535,6 +553,8 @@ Keep a folder on this machine copied to a running device: a first full copy, the
 | `ignore` | string[] |  | More file or folder names to skip at any depth (exact names, not patterns), besides `.git`, `node_modules` and `.DS_Store`. |
 | `no_default_ignore` | boolean |  | Sync `.git`, `node_modules` and `.DS_Store` too. |
 | `max_files` | integer |  | Refuse a folder with more files than this, after skips (default 10000). |
+
+Paths: `local` (in) · a folder on the daemon's machine, never transferred
 
 #### `file.sync.stop`
 
@@ -594,6 +614,8 @@ Replay a GPX or KML route at a chosen speed · long-running (job)
 | `speed` | number |  | Playback speed multiplier (1, 2, 4…). |
 | `loop` | boolean |  | Start again from the first point at the end. |
 | `mps` | number |  | Metres per second at 1× (default 10, a city drive). |
+
+Paths: `path` (in)
 
 #### `gps.route_control`
 
@@ -825,6 +847,8 @@ Record the screen and the device's audio until media.record_stop or max_seconds:
 | `fps` | integer |  | Frames per second (default 30). |
 | `audio` | boolean |  | Also record the device's audio (AAC; default true). If the emulator's audio stream fails, the recording goes on without it. Off macOS the WebM always has the emulator's audio track. |
 
+Paths: `path` (out)
+
 #### `media.record_stop`
 
 Stop the screen recording and save it
@@ -843,6 +867,8 @@ Save a PNG of the screen, or return it inline
 | `path` | string |  | Where to save the PNG (default `~/Pictures/Jidr/<device> <time>.png`). |
 | `inline` | boolean |  | Return the PNG in the answer (`png`, base64) instead of saving a file. |
 | `max_size` | integer |  | Fit the image in a square of this many pixels, keeping its aspect ratio. |
+
+Paths: `path` (out)
 
 ### `network.*`
 
@@ -973,6 +999,8 @@ Install an APK on a phone
 | `grant_permissions` | boolean |  | Grant runtime permissions (`-g`). |
 | `downgrade` | boolean |  | Allow a version downgrade (`-d`). |
 
+Paths: `apk` (in)
+
 #### `physical.key`
 
 Press a key on a phone (back, home, power…)
@@ -1008,6 +1036,8 @@ Copy a file from a phone
 | `remote` | string | yes | Path on the phone. |
 | `local` | string | yes | Where to save it on this machine. |
 
+Paths: `local` (out)
+
 #### `physical.push`
 
 Copy a file to a phone (default /sdcard/Download/)
@@ -1017,6 +1047,8 @@ Copy a file to a phone (default /sdcard/Download/)
 | `device` | string | yes |  |
 | `local` | string | yes | Local file. |
 | `remote` | string |  | Where on the phone (default `/sdcard/Download/`). |
+
+Paths: `local` (in)
 
 #### `physical.reboot`
 
@@ -1035,6 +1067,8 @@ Record a phone's screen to MP4 (adb screenrecord) until physical.record_stop or 
 | `device` | string | yes |  |
 | `path` | string |  | Where to save the MP4 (default `~/Movies/Jidr/<model> <time>.mp4`). |
 | `max_seconds` | integer |  | Stop on its own after this many seconds (1–180, Android's limit; default 180). |
+
+Paths: `path` (out)
 
 #### `physical.record_stop`
 
@@ -1062,6 +1096,8 @@ Save a PNG of a phone's screen (adb screencap), or return it inline
 | `path` | string |  | Where to save the PNG (default `~/Pictures/Jidr/<model> <time>.png`). |
 | `inline` | boolean |  | Return the PNG in the answer (`png`, base64) instead of saving a file. |
 | `max_size` | integer |  | Fit the image in a square of this many pixels, keeping its aspect ratio. |
+
+Paths: `path` (out)
 
 #### `physical.shell`
 
@@ -1176,6 +1212,8 @@ Trust a CA certificate (PEM or DER, e.g. Burp's) as a system cert on a running F
 | `device` | string | yes | Device name or id (must be in `magisk` mode and running). |
 | `path` | string | yes | A CA certificate, PEM or DER (`.pem`, `.crt`, `.cer`, `.der`), e.g. Burp's or mitmproxy's. |
 
+Paths: `path` (in)
+
 #### `root.cacert.list`
 
 The CA certificates Jidr added to a running Full-root device and whether each is trusted
@@ -1218,6 +1256,8 @@ Install a Magisk module zip and reboot (Full-root devices only) · long-running 
 |---|---|---|---|
 | `device` | string | yes | Device name or id (must be in `magisk` mode). |
 | `path` | string | yes | A local Magisk module zip. |
+
+Paths: `path` (in)
 
 #### `root.set`
 
@@ -1347,6 +1387,8 @@ Add photos, videos or contacts
 | `device` | string | yes |  |
 | `files` | string[] | yes | Photos, videos or vCard contacts. |
 
+Paths: `files` (in)
+
 #### `simulator.appearance`
 
 Get or set light or dark mode
@@ -1464,6 +1506,8 @@ Install a simulator build (.app, or a .zip holding one)
 | `device` | string | yes |  |
 | `app` | string | yes | A simulator build: an `.app` folder, or a `.zip` holding one. |
 
+Paths: `app` (in) · may be a folder
+
 #### `simulator.key`
 
 Press home, volume or a text key (enter, backspace, tab)
@@ -1528,6 +1572,8 @@ Move along a route (GPX/KML file or points) at a speed
 | `points` | number[][] |  | Or the points as `[lat, lon]` pairs. |
 | `speed_mps` | number |  | Speed in metres per second (default 20). |
 
+Paths: `file` (in)
+
 #### `simulator.location_set`
 
 Set the simulated location
@@ -1589,6 +1635,8 @@ Copy a file out of an app's data container
 | `remote` | string | yes | Path inside the app's data container, e.g. `Documents/log.txt`. |
 | `local` | string | yes | Where to save it on this Mac. |
 
+Paths: `local` (out)
+
 #### `simulator.push_file`
 
 Copy a file into an app's data container (default Documents/)
@@ -1599,6 +1647,8 @@ Copy a file into an app's data container (default Documents/)
 | `bundle` | string | yes | The app whose data container receives the file. |
 | `local` | string | yes | A file on this Mac. |
 | `remote` | string |  | Path inside the app's data container (default `Documents/`). |
+
+Paths: `local` (in)
 
 #### `simulator.push_notification`
 
@@ -1619,6 +1669,8 @@ Record a simulator's screen (QuickTime, H.264) until simulator.record_stop or ma
 | `device` | string | yes |  |
 | `path` | string |  | Where to save the QuickTime movie (default `~/Movies/Jidr/<name> <time>.mov`). |
 | `max_seconds` | integer |  | Stop on its own after this many seconds (default 600). |
+
+Paths: `path` (out)
 
 #### `simulator.record_stop`
 
@@ -1680,6 +1732,8 @@ Save a PNG of a simulator's screen, or return it inline
 | `path` | string |  | Where to save the PNG (default `~/Pictures/Jidr/<name> <time>.png`). |
 | `inline` | boolean |  | Return the PNG in the answer (`png`, base64) instead of saving a file. |
 | `max_size` | integer |  | Fit the image in a square of this many pixels, keeping its aspect ratio. |
+
+Paths: `path` (out)
 
 #### `simulator.shutdown`
 
@@ -1764,6 +1818,8 @@ Trust a CA certificate (for a debugging proxy)
 |---|---|---|---|
 | `device` | string | yes |  |
 | `cert` | string | yes | A CA certificate (PEM or DER), e.g. a debugging proxy's. |
+
+Paths: `cert` (in)
 
 #### `simulator.ui_tree`
 
@@ -1879,3 +1935,4 @@ The UI hierarchy as uiautomator XML
 | 0.1 (additive) | #50 (D54): `sdk.status` gains `hypervisor_problem` (string or null): why the emulator can't use hardware virtualization and how to fix it, for `/dev/kvm` on Linux and the Windows Hypervisor Platform on Windows; null when it works, and always on macOS. On Windows, `hypervisor` and `hypervisor_problem` come from `emulator -accel-check`, run once per daemon. No existing field changed meaning. |
 | 0.1 (additive) | #136 (D53), remote hosts R2a: new connection-scoped notification `dial {ssh_client?, ssh_connection?}`, accepted once, as the first line of a connection, before `hello`: it marks the connection remote. A second `dial`, one after any request, or one with an `id` closes the connection. `hello` params gain optional `protocol`; on a remote connection `hello` compares `protocol` instead of `version`, and a mismatch is `daemon_stale` with `details: {remote: true, daemon_protocol, client_protocol, ...}`. `daemon_stale` details gain `remote` (false locally). `hello`'s result gains optional `host: {id, name, os, arch, version}`. `daemon.shutdown` on a remote connection is `usage`. The daemon writes `<logs>/audit.log`: one JSON line per remote `hello` and per destructive command a remote connection runs. Local connections and every command are unchanged. |
 | 0.1 (additive) | #136 (D53), remote hosts R2b: `jidr daemon dial` (CLI only, no new command or method): writes the `dial` line, then copies bytes between stdin/stdout and the local endpoint, starting the daemon when none answers. `jidr daemon --server` (and `daemon run --server`) never exits when idle; it is a process flag, not a protocol change. |
+| 0.1 (additive) | #136 (D53), remote hosts R3a: `commands.list` rows gain optional `paths` (`{<param>: "in" \| "out"}`, omitted when empty) and `pathNote` (`local_folder` or `may_be_folder`, omitted when absent) on the 28 commands that take a file path. No behaviour changes; old clients ignore the fields, and a row without them reads as before. |
