@@ -4,7 +4,9 @@
 
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
-import { T, Role, Tone, Tones, Icon, IconButton, Button, ButtonKind, Panel, Pill, KV, Scroll, SectionHeader } from "components/base.slint";
+import { Platform } from "platform.slint";
+import { T, Role, Tone, Tones, Icon, IconButton, Button, ButtonKind, Panel, Pill, KV, Scroll, SectionHeader, TextField, FieldLabel } from "components/base.slint";
+import { Sheet, SheetFooter } from "forms.slint";
 import { PhoneVm, PhoneLook } from "types.slint";
 
 export global PhoneStyle {
@@ -445,5 +447,43 @@ export component PhoneView inherits Rectangle {
         text: root.recording ? @tr("Recording… press the record button again to save it") : root.rate;
         role: Role.caption;
         color: root.recording ? Theme.negative : Theme.text-tertiary;
+    }
+}
+
+/// "Pull a file" path prompt: the in-app stand-in for the macOS text
+/// dialog, built like the save-snapshot sheet.
+export component PullPathDialog inherits Sheet {
+    in-out property <string> path;
+    in property <string> device-name;
+    callback pull(string);
+    callback cancel();
+    title: @tr("Pull a file from {}", device-name);
+    sheet-width: 440px;
+    body-height: 74px;
+    dismiss => { root.cancel(); }
+    VerticalLayout {
+        x: 20px;
+        y: 0px;
+        width: root.sheet-width - 40px;
+        spacing: 10px;
+        FieldLabel { height: 16px; text: @tr("Path on the phone"); }
+        TextField {
+            text: root.path;
+            focused-look: true;
+            edited(t) => { root.path = t; }
+            accepted(t) => { root.pull(t); }
+        }
+    }
+    SheetFooter {
+        y: root.body-height;
+        width: root.sheet-width;
+        HorizontalLayout {
+            x: Theme.rtl ? 20px : parent.width - 20px - self.preferred-width;
+            width: self.preferred-width;
+            height: 30px;
+            spacing: 8px;
+            Button { text: @tr("Cancel"); clicked => { root.cancel(); } }
+            Button { kind: ButtonKind.primary; text: @tr("Pull"); kbd: Platform.cmd("↵"); clicked => { root.pull(root.path); } }
+        }
     }
 }

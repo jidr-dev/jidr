@@ -29,7 +29,7 @@ You need:
 - an x86_64 machine with glibc 2.35 or later (Ubuntu 22.04, Debian 12, Fedora 36 or newer);
 - KVM (see below);
 - about 10 GB of free disk space for the SDK and one system image;
-- for the app, a desktop session (X11 or Wayland). File pickers use the XDG desktop portal (`xdg-desktop-portal` and your desktop's backend), and "type a path" prompts use `zenity` or `kdialog`.
+- for the app, a desktop session (X11 or Wayland). File pickers use the XDG desktop portal (`xdg-desktop-portal` and your desktop's backend).
 
 The [latest release](https://github.com/jidr-dev/jidr/releases/latest) has three packages, each with a `.sha256`:
 

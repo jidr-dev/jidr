@@ -37,8 +37,10 @@ pub fn save_file(prompt: &str, name: &str) -> Option<PathBuf> {
     imp::save_file(prompt, name)
 }
 
-/// Asks for a line of text. `Err` says why no dialog could be shown.
-pub fn ask_text(prompt: &str, default: &str) -> Result<Option<String>, String> {
+/// Asks for a line of text. Only macOS has a native prompt; elsewhere the
+/// app shows its own sheet.
+#[cfg(target_os = "macos")]
+pub fn ask_text(prompt: &str, default: &str) -> Option<String> {
     imp::ask_text(prompt, default)
 }
 
@@ -162,15 +164,15 @@ mod imp {
         .map(PathBuf::from)
     }
 
-    pub fn ask_text(prompt: &str, default: &str) -> Result<Option<String>, String> {
-        Ok(osascript(
+    pub fn ask_text(prompt: &str, default: &str) -> Option<String> {
+        osascript(
             &[
                 "on run argv",
                 "text returned of (display dialog (item 1 of argv) default answer (item 2 of argv))",
                 "end run",
             ],
             &[prompt, default],
-        ))
+        )
     }
 
     pub fn copy_text(text: &str) {
@@ -254,7 +256,6 @@ mod imp {
     use std::sync::{Mutex, OnceLock};
 
     use super::linux;
-    use crate::i18n::tr;
 
     pub fn choose_file(prompt: &str, filter: super::Filter<'_>) -> Option<PathBuf> {
         let mut d = rfd::FileDialog::new().set_title(prompt);
@@ -273,21 +274,6 @@ mod imp {
             .set_title(prompt)
             .set_file_name(name)
             .save_file()
-    }
-
-    /// `zenity` (GNOME) or `kdialog` (KDE): the portal has no text prompt.
-    pub fn ask_text(prompt: &str, default: &str) -> Result<Option<String>, String> {
-        for (program, args) in linux::text_prompts(prompt, default) {
-            match std::process::Command::new(&program).args(&args).output() {
-                Ok(out) => {
-                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    return Ok((out.status.success() && !s.is_empty()).then_some(s));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e.to_string()),
-            }
-        }
-        Err(tr!("Install zenity or kdialog to type a path here"))
     }
 
     /// One clipboard for the app's life: on X11 what was copied lives only
@@ -557,31 +543,6 @@ mod linux {
         out
     }
 
-    /// `zenity` then `kdialog`, asking for one line of text.
-    pub fn text_prompts(prompt: &str, default: &str) -> Vec<(String, Vec<String>)> {
-        vec![
-            (
-                "zenity".into(),
-                vec![
-                    "--entry".into(),
-                    "--title=Jidr".into(),
-                    format!("--text={prompt}"),
-                    format!("--entry-text={default}"),
-                ],
-            ),
-            (
-                "kdialog".into(),
-                vec![
-                    "--title".into(),
-                    "Jidr".into(),
-                    "--inputbox".into(),
-                    prompt.into(),
-                    default.into(),
-                ],
-            ),
-        ]
-    }
-
     /// Dark mode from GNOME's `color-scheme` (`'prefer-dark'`), then its
     /// GTK theme's name, then KDE's colour scheme. `None`: no desktop said.
     pub fn dark(
@@ -715,14 +676,6 @@ mod tests {
         assert_eq!(gnome.1[0], "--", "gnome-terminal's -e is deprecated");
         assert_eq!(terminals("x", Some("  "))[0].0, "x-terminal-emulator");
         assert_eq!(terminals("x", None)[0].0, "x-terminal-emulator");
-    }
-
-    #[test]
-    fn text_prompts_pass_the_prompt_as_one_argument() {
-        let p = text_prompts("Path; rm -rf ~", "/sdcard/Download/");
-        assert_eq!(p[0].0, "zenity");
-        assert!(p[0].1.contains(&"--text=Path; rm -rf ~".to_string()));
-        assert_eq!(p[1].1[3], "Path; rm -rf ~");
     }
 
     #[test]

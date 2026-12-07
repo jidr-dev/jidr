@@ -27,10 +27,6 @@ msgstr ""
 msgid "Reconnecting to the daemon…"
 msgstr ""
 
-#: src/desktop.rs
-msgid "Install zenity or kdialog to type a path here"
-msgstr ""
-
 #: src/device_form/mod.rs src/wizard/mod.rs
 msgid "Installed · {}"
 msgstr ""
@@ -576,6 +572,10 @@ msgid "Appearance"
 msgstr ""
 
 #: src/phones.rs
+msgid "Path of the file on the phone"
+msgstr ""
+
+#: src/phones.rs
 msgid "Couldn't open a terminal; run: {}"
 msgstr ""
 
@@ -845,7 +845,7 @@ msgstr ""
 msgid "Save"
 msgstr ""
 
-#: src/root/props/props.slint src/root/root.slint ui/device_form.slint ui/forms.slint ui/snapshots.slint ui/wizard.slint
+#: src/root/props/props.slint src/root/root.slint ui/device_form.slint ui/forms.slint ui/phones.slint ui/snapshots.slint ui/wizard.slint
 msgid "Cancel"
 msgstr ""
 
@@ -1997,6 +1997,18 @@ msgstr ""
 
 #: ui/phones.slint
 msgid "Recording… press the record button again to save it"
+msgstr ""
+
+#: ui/phones.slint
+msgid "Pull a file from {}"
+msgstr ""
+
+#: ui/phones.slint
+msgid "Path on the phone"
+msgstr ""
+
+#: ui/phones.slint
+msgid "Pull"
 msgstr ""
 
 #: ui/player.slint

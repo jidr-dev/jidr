@@ -15,7 +15,7 @@ import { Icons } from "icons.slint";
 import { T, Role, Tone, Toast } from "components/base.slint";
 import { TitleBar, Sidebar, MiniSidebar } from "shell.slint";
 import { DeviceDetail, FirstRunEmpty } from "launcher.slint";
-import { PhoneDetail, PhoneView } from "phones.slint";
+import { PhoneDetail, PhoneView, PullPathDialog } from "phones.slint";
 import { SimDetail, SimView } from "simulators.slint";
 import { DeviceSheet } from "device_form.slint";
 import { ConfirmDialog, ExhaustedDialog, LicenseDialog } from "forms.slint";
@@ -146,6 +146,11 @@ export component AppWindow inherits Window {
     in-out property <int> phone-frame-w: 1080;
     in-out property <int> phone-frame-h: 2400;
     in-out property <bool> phone-recording;
+    // "Pull a file" path prompt (non-macOS).
+    in-out property <bool> pull-open;
+    in-out property <string> pull-path;
+    in-out property <string> pull-serial;
+    in-out property <string> pull-name;
     in-out property <string> phone-rate;
     // iOS simulators (D50).
     in-out property <[SimVm]> sims;
@@ -214,6 +219,8 @@ export component AppWindow inherits Window {
     callback select-phone(int);
     callback phone-action(string);
     callback phone-pointer(int, float, float);
+    /// Pull from the phone `pull-serial`; false (an empty path) keeps the sheet open.
+    callback pull-submit(string) -> bool;
     callback select-sim(int);
     callback sim-action(string);
 
@@ -274,6 +281,7 @@ export component AppWindow inherits Window {
                 root.palette-open = false;
                 root.confirm-open = false;
                 root.save-open = false;
+                root.pull-open = false;
                 root.refuse-open = false;
                 if (root.exhausted-open) {
                     root.exhausted-open = false;
@@ -558,6 +566,22 @@ export component AppWindow inherits Window {
         }
         cancel => {
             root.save-open = false;
+            keys.focus();
+        }
+    }
+    if root.pull-open: PullPathDialog {
+        y: titlebar.height;
+        height: root.height - titlebar.height;
+        path: root.pull-path;
+        device-name: root.pull-name;
+        pull(p) => {
+            if (root.pull-submit(p)) {
+                root.pull-open = false;
+                keys.focus();
+            }
+        }
+        cancel => {
+            root.pull-open = false;
             keys.focus();
         }
     }

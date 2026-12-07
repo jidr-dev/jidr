@@ -29,10 +29,6 @@ msgstr "正在连接守护进程…"
 msgid "Reconnecting to the daemon…"
 msgstr "正在重新连接守护进程…"
 
-#: src/desktop.rs
-msgid "Install zenity or kdialog to type a path here"
-msgstr "请安装 zenity 或 kdialog 以在此输入路径"
-
 #: src/device_form/mod.rs src/wizard/mod.rs
 msgid "Installed · {}"
 msgstr "已安装 · {}"
@@ -572,6 +568,10 @@ msgid "Appearance"
 msgstr "外观"
 
 #: src/phones.rs
+msgid "Path of the file on the phone"
+msgstr "文件在手机上的路径"
+
+#: src/phones.rs
 msgid "Couldn't open a terminal; run: {}"
 msgstr "无法打开终端；请运行：{}"
 
@@ -841,7 +841,7 @@ msgstr "正在保存…"
 msgid "Save"
 msgstr "保存"
 
-#: src/root/props/props.slint src/root/root.slint ui/device_form.slint ui/forms.slint ui/snapshots.slint ui/wizard.slint
+#: src/root/props/props.slint src/root/root.slint ui/device_form.slint ui/forms.slint ui/phones.slint ui/snapshots.slint ui/wizard.slint
 msgid "Cancel"
 msgstr "取消"
 
@@ -1995,6 +1995,18 @@ msgstr "正在连接屏幕…"
 #: ui/phones.slint
 msgid "Recording… press the record button again to save it"
 msgstr "正在录制…再次按录制按钮即可保存"
+
+#: ui/phones.slint
+msgid "Pull a file from {}"
+msgstr "从 {} 拉取文件"
+
+#: ui/phones.slint
+msgid "Path on the phone"
+msgstr "手机上的路径"
+
+#: ui/phones.slint
+msgid "Pull"
+msgstr "拉取"
 
 #: ui/player.slint
 msgid "Filter tag, pid or text"
