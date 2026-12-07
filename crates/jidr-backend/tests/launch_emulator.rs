@@ -33,7 +33,10 @@ async fn boot_battery_stop_ramdisk_quickboot() {
             &Cancel::new(),
         )
         .await
-        .unwrap();
+        .unwrap_or_else(|e| {
+            jidr_backend::testing::print_log_tail(e.data.as_ref());
+            panic!("first boot failed: {e}")
+        });
     println!("first boot: {:.1} s", t.elapsed().as_secs_f64());
     assert_eq!(
         *stages.lock().unwrap(),

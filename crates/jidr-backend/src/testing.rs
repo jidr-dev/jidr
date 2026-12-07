@@ -162,6 +162,33 @@ impl Drop for AvdGuard {
     }
 }
 
+/// The last `lines` lines of the file at `path` (lossy UTF-8); empty when it
+/// can't be read.
+pub fn log_tail(path: &Path, lines: usize) -> String {
+    let Ok(bytes) = std::fs::read(path) else {
+        return String::new();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let all: Vec<&str> = text.lines().collect();
+    all[all.len().saturating_sub(lines)..].join("\n")
+}
+
+/// Prints the last 80 lines of the emulator log named by an error's `data.log`
+/// to stderr, so a failed boot's cause shows in the test output: the log lives
+/// in the test's temp dir, which is gone when CI ends. Does nothing without a
+/// readable `log`.
+pub fn print_log_tail(data: Option<&serde_json::Value>) {
+    let Some(path) = data.and_then(|d| d.get("log")).and_then(|l| l.as_str()) else {
+        return;
+    };
+    let tail = log_tail(Path::new(path), 80);
+    if !tail.is_empty() {
+        eprintln!(
+            "--- last lines of the emulator log {path} ---\n{tail}\n--- end of the emulator log ---"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,6 +233,16 @@ mod tests {
         assert!(!runs_avd(&qemu, |a| a == "jidr_e2e-4"));
         assert!(!runs_avd(&args(&["emulator", "jidr_e2e-42"]), |_| true));
         assert!(!runs_avd(&args(&["emulator", "-avd"]), |_| true));
+    }
+
+    #[test]
+    fn log_tail_keeps_the_last_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("emulator.log");
+        std::fs::write(&log, "a\nb\nc\nd\n").unwrap();
+        assert_eq!(log_tail(&log, 2), "c\nd");
+        assert_eq!(log_tail(&log, 10), "a\nb\nc\nd");
+        assert_eq!(log_tail(&dir.path().join("missing"), 2), "");
     }
 
     #[test]

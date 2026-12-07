@@ -24,7 +24,10 @@ async fn double_launch_console_adopt_crash() {
     let inst = backend
         .start(&f.spec, &quiet, &|_| {}, &Cancel::new())
         .await
-        .unwrap();
+        .unwrap_or_else(|e| {
+            jidr_backend::testing::print_log_tail(e.data.as_ref());
+            panic!("boot failed: {e}")
+        });
 
     // Observation aid (#50, D54): the shape of the AVD's lock entries.
     let avd_dir = f.paths.avd_home().join(format!("{}.avd", f.spec.avd));
