@@ -348,16 +348,17 @@ jobs:
     # Skipped when only docs/site/Markdown change, like the Linux job.
     #
     # Three shards, written out (the Linux `rest` catch-all is not reused).
-    # Left out on purpose; W10c's docs/parity.md lists them:
+    # Left out on purpose; docs/parity.md lists them:
     #   cacert_emulator, agent_tasks, module_emulator, writable_emulator,
     #   helper_emulator, media_emulator, player_emulator, identity_emulator,
     #   and the widget binaries audio, gamepad, gps, proxy and widgets_emulator.
     #
     # No on-device helper and no fingerprint dex steps: nothing in these three
-    # shards uses them. The helper is only started by `root.helper.status`
-    # (crates/jidr-root/src/lib.rs), which only helper_emulator calls, and the
-    # dex only by the fingerprint widget (widgets_emulator). A Windows host
-    # can't build either (see the `windows-helper` job).
+    # shards uses them. The helper is started by `root.helper.status`,
+    # `identity.set` and `network.shaping.*` (helper_emulator and
+    # identity_emulator call them; none of the three shards does), and the
+    # dex only by the fingerprint widget (widgets_emulator). Neither is built
+    # on a Windows host (see the `windows-helper` job).
     name: emulator tests (Windows WHPX, API 35, ${{ matrix.shard.name }})
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -366,7 +367,7 @@ jobs:
     # no cache on a first run), the SDK download (a few minutes), then each
     # test boots a device in about 200 s under WHPX; the slowest shard has
     # about a dozen boots, plus one retry for a flaky test. 90 minutes leaves
-    # room for all of that; tune it down from the first runs (W10b).
+    # room for all of that; tune it down from the first runs.
     timeout-minutes: 90
     defaults:
       run:
@@ -382,9 +383,17 @@ jobs:
           - name: lifecycle
             filter: binary(~launch_emulator) | binary(~avd_emulator) | binary(~snapshot_emulator)
     steps:
-      - name: Allow long paths (deep AVD trees in tests' temp dirs)
+      - name: Allow long paths in the git checkout
         run: git config --global core.longpaths true
       - uses: actions/checkout@v4
+      - name: Log free disk and memory
+        # Evidence only, never fails: NTFS has no copy-on-write clones, so the
+        # pool and base tests hold several full AVD copies under %TEMP% on C:,
+        # next to the SDK image and the build, and three QEMUs need RAM.
+        run: |
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n='UsedGB';e={[math]::Round($_.Used/1GB,1)}}, @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}} | Out-String | Write-Host
+          $os = Get-CimInstance Win32_OperatingSystem
+          Write-Host ("Memory: {0} GB free of {1} GB" -f [math]::Round($os.FreePhysicalMemory/1MB,1), [math]::Round($os.TotalVisibleMemorySize/1MB,1))
       - name: Install Rust (from rust-toolchain.toml)
         run: rustup show active-toolchain; if ($LASTEXITCODE -ne 0) { rustup toolchain install }
       - uses: Swatinem/rust-cache@v2
