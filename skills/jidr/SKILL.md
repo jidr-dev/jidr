@@ -104,7 +104,7 @@ Another Mac or Linux machine running Jidr, reached over ssh. `jidr remote add mi
 
 ## MCP instead of the CLI
 
-If the Jidr MCP server is connected (Claude Code: `claude mcp add jidr -- jidr mcp`), its tools do the same: `command_run` runs any protocol command (`device.create`, `device.start`…), and `screenshot`, `tap`, `swipe`, `type_text`, `press_key`, `ui_dump` and `logcat_tail` drive a device directly (or a USB phone, by its serial, or an iOS simulator, by its UDID). `simulator_lease` and `simulator_release` get and give back an iOS simulator of your own. `screenshot` returns the image itself, so you don't need to read a file. Devices and simulators created through `command_run device.create` or `simulator.create` are agent-owned automatically.
+If the Jidr MCP server is connected (Claude Code: `claude mcp add jidr -- jidr mcp`), its tools do the same: `command_run` runs any protocol command (`device.create`, `device.start`…), and `screenshot`, `tap`, `swipe`, `type_text`, `press_key`, `ui_dump` and `logcat_tail` drive a device directly (or a USB phone, by its serial, or an iOS simulator, by its UDID). `simulator_lease` and `simulator_release` get and give back an iOS simulator of your own. `screenshot` returns the image itself, so you don't need to read a file. With `jidr mcp --host`, the file paths you give (an apk to install, a screenshot to save) are local paths on this machine: the files are moved to and from the host for you. Devices and simulators created through `command_run device.create` or `simulator.create` are agent-owned automatically.
 
 ## Exit codes (with `--json`)
 

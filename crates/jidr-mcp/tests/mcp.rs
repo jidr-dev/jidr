@@ -570,6 +570,107 @@ mod remote_hosts {
         d.stop().await;
     }
 
+    /// A long-running command with an `in` file: it waits to be released, then
+    /// notes whether its file is still there.
+    struct SlowProvider {
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        file_was_there: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[derive(serde::Deserialize, schemars::JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    struct SlowParams {
+        path: std::path::PathBuf,
+    }
+
+    #[async_trait::async_trait]
+    impl jidr_core::provider::CommandProvider for SlowProvider {
+        fn name(&self) -> &str {
+            "slow"
+        }
+        fn commands(&self) -> Vec<jidr_core::provider::CommandSpec> {
+            vec![
+                jidr_core::provider::CommandSpec::new::<SlowParams>(
+                    "slow.use",
+                    "Use a file slowly",
+                )
+                .long_running()
+                .path_in("path"),
+            ]
+        }
+        async fn call(
+            &self,
+            _: &jidr_core::provider::CallCtx,
+            _: &str,
+            params: serde_json::Value,
+        ) -> jidr_core::JidrResult<serde_json::Value> {
+            let p: SlowParams = serde_json::from_value(params).unwrap();
+            self.started.notify_one();
+            self.release.notified().await;
+            self.file_was_there
+                .store(p.path.is_file(), std::sync::atomic::Ordering::SeqCst);
+            Ok(json!({ "used": true }))
+        }
+    }
+
+    /// A job that outlives the `ssh` link: `command_run` waits for the
+    /// reconnect and follows the same job, and the file it uploaded is not
+    /// deleted while the job still uses it (it is, once the job ended).
+    #[tokio::test]
+    async fn command_run_follows_its_job_through_a_killed_ssh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (started, release) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let file_was_there = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let d = TestDaemon::start_with_providers(
+            tmp.path(),
+            vec![Arc::new(SlowProvider {
+                started: started.clone(),
+                release: release.clone(),
+                file_was_there: file_was_there.clone(),
+            })],
+        )
+        .await
+        .unwrap();
+        let mcp = remote_mcp(tmp.path(), &d).await;
+        let file = tmp.path().join("in.bin");
+        std::fs::write(&file, vec![3u8; 50_000]).unwrap();
+
+        let kill = tmp.path().join(KILL_SSH);
+        let driver = async {
+            started.notified().await;
+            std::fs::write(&kill, b"").unwrap();
+            // Long enough for the link to drop and come back.
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            release.notify_one();
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            tokio::join!(
+                mcp.ok(
+                    "command_run",
+                    json!({ "command": "slow.use", "params": { "path": file } }),
+                ),
+                driver
+            )
+        })
+        .await
+        .expect("the call ends");
+
+        assert_eq!(result["used"], true, "{result}");
+        assert!(
+            file_was_there.load(std::sync::atomic::Ordering::SeqCst),
+            "the uploaded file was deleted while the job ran"
+        );
+        let human = Client::connect(&d.paths.endpoint(), "test").await.unwrap();
+        let held = human.call("transfer.list", json!({})).await.unwrap();
+        assert_eq!(held["uploads"], json!([]), "deleted once the job ended");
+        drop(mcp);
+        d.stop().await;
+    }
+
     /// A pool lease taken through MCP is moved to the new connection after the
     /// `ssh` dies, so it doesn't run into the grace period.
     #[tokio::test]

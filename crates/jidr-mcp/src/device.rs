@@ -45,18 +45,27 @@ pub struct DeviceIo {
     device: String,
     /// A simulator's full screen size, once a screenshot has shown it.
     sim_size: OnceLock<(u32, u32)>,
-    /// Commands a remote server is known to have (`require_command`).
-    checked: Mutex<HashSet<&'static str>>,
+    /// Commands a remote server is known to have (`require_command`), shared
+    /// by every tool call of one MCP server.
+    checked: Checked,
 }
 
+/// The commands a remote server is known to have.
+pub type Checked = Arc<Mutex<HashSet<&'static str>>>;
+
 impl DeviceIo {
-    pub fn new(client: Arc<Client>, kind: Kind, device: impl Into<String>) -> Self {
+    pub fn new(
+        client: Arc<Client>,
+        kind: Kind,
+        device: impl Into<String>,
+        checked: Checked,
+    ) -> Self {
         Self {
             client,
             kind,
             device: device.into(),
             sim_size: OnceLock::new(),
-            checked: Mutex::default(),
+            checked,
         }
     }
 

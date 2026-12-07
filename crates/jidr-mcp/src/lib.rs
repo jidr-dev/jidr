@@ -54,6 +54,9 @@ pub struct McpOptions {
 enum Ran {
     Done(Value),
     Pending(Value),
+    /// The link broke and did not come back: the job may still be running and
+    /// using its files, so they are left to the server.
+    Lost(JidrError),
 }
 
 pub struct JidrMcp {
@@ -61,6 +64,8 @@ pub struct JidrMcp {
     opts: McpOptions,
     /// Connection leases this session holds, renewed after a reconnect (D53).
     leases: Arc<Mutex<Vec<HeldLease>>>,
+    /// Commands a remote server is known to have, for every device tool.
+    checked: device::Checked,
 }
 
 /// A lease taken through MCP: a pool clone or an iOS simulator.
@@ -84,10 +89,12 @@ fn held(leases: &Mutex<Vec<HeldLease>>) -> MutexGuard<'_, Vec<HeldLease>> {
     leases.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// How often a renew refused as `busy` (the server hasn't noticed the old
-/// connection is gone yet) is tried, and the pause between tries.
-const RENEW_TRIES: u32 = 10;
-const RENEW_PAUSE: Duration = Duration::from_millis(300);
+/// A renew refused as `busy` (the server hasn't noticed the old connection is
+/// gone yet) is retried, pausing longer each time, until the lease's grace
+/// period (the server's `GRACE`, 120 s) would have ended.
+const RENEW_GIVE_UP: Duration = Duration::from_secs(120);
+const RENEW_PAUSE_START: Duration = Duration::from_millis(300);
+const RENEW_PAUSE_MAX: Duration = Duration::from_secs(5);
 
 /// Renews the held leases each time the client reconnects, until it is gone.
 async fn renew_after_reconnects(
@@ -114,16 +121,17 @@ async fn renew_leases(client: &Client, leases: &Mutex<Vec<HeldLease>>) {
         tracing::warn!("simulator leases not renewed after the reconnect: {e}");
     }
     for lease in all {
-        let mut tries = 0;
+        let give_up = Instant::now() + RENEW_GIVE_UP;
+        let mut pause = RENEW_PAUSE_START;
         loop {
-            tries += 1;
             match client
                 .call(lease.renew_command(), json!({ "lease": lease.id }))
                 .await
             {
                 Ok(_) => break,
-                Err(e) if e.code == ErrorCode::Busy && tries < RENEW_TRIES => {
-                    tokio::time::sleep(RENEW_PAUSE).await;
+                Err(e) if e.code == ErrorCode::Busy && Instant::now() < give_up => {
+                    tokio::time::sleep(pause).await;
+                    pause = (pause * 2).min(RENEW_PAUSE_MAX);
                 }
                 Err(e) => {
                     tracing::warn!(lease = %lease.id, "lease not renewed after the reconnect: {e}");
@@ -450,16 +458,24 @@ impl JidrMcp {
         let leases = Arc::new(Mutex::new(Vec::new()));
         // A local connection never reconnects: nothing to watch.
         if client.is_remote() {
-            tokio::spawn(renew_after_reconnects(
-                Arc::downgrade(&client),
-                client.subscribe_reconnects(),
-                leases.clone(),
-            ));
+            match tokio::runtime::Handle::try_current() {
+                Ok(rt) => {
+                    rt.spawn(renew_after_reconnects(
+                        Arc::downgrade(&client),
+                        client.subscribe_reconnects(),
+                        leases.clone(),
+                    ));
+                }
+                Err(_) => {
+                    tracing::warn!("no async runtime: leases are not renewed after a reconnect")
+                }
+            }
         }
         Self {
             client,
             opts,
             leases,
+            checked: device::Checked::default(),
         }
     }
 
@@ -627,6 +643,7 @@ impl JidrMcp {
             self.client.clone(),
             Kind::Simulator,
             info.udid,
+            self.checked.clone(),
         ))
     }
 
@@ -650,6 +667,7 @@ impl JidrMcp {
                     self.client.clone(),
                     Kind::Emulator,
                     info.device.to_string(),
+                    self.checked.clone(),
                 ));
             }
             Err(e) if e.code == ErrorCode::NotFound => e,
@@ -664,6 +682,7 @@ impl JidrMcp {
                 self.client.clone(),
                 Kind::Phone,
                 phone.serial,
+                self.checked.clone(),
             )),
             // A phone that isn't ready says what to do; otherwise the
             // device's own error.
@@ -739,8 +758,17 @@ impl JidrMcp {
                 self.track_lease(&spec.id, &v);
                 prepared.finish(&self.client, v).await
             }
-            // The job still uses its files: the server removes them when it ends.
-            Ok(Ran::Pending(v)) => Ok(v),
+            // The job still uses its files, so they stay. Nothing removes
+            // them now: the server's 24 h expiry does, and an `out` file is
+            // not fetched (it is on the server meanwhile).
+            Ok(Ran::Pending(mut v)) => {
+                let outputs = prepared.server_outputs();
+                if !outputs.is_empty() {
+                    v["output_on_server"] = json!(outputs);
+                }
+                Ok(v)
+            }
+            Ok(Ran::Lost(e)) => Err(e),
             Err(e) => {
                 prepared.discard(&self.client).await;
                 Err(e)
@@ -761,11 +789,30 @@ impl JidrMcp {
         };
         let deadline =
             Instant::now() + Duration::from_secs(timeout_s.unwrap_or(DEFAULT_RUN_TIMEOUT_S));
+        let pending = |j: Value| {
+            Ran::Pending(
+                json!({ "job": j, "pending": true, "note": "still running; check jobs_list or cancel with jobs_cancel" }),
+            )
+        };
         loop {
-            let j = self
+            let j = match self
                 .client
                 .wait_job(job, Some(Duration::from_secs(5)))
-                .await?;
+                .await
+            {
+                Ok(j) => j,
+                // A remote link broke: the job runs on. Follow it again with
+                // `jobs.wait` once the link is back, like `Client::run`.
+                Err(e) if jidr_client::is_lost(&e) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    match tokio::time::timeout(left, self.client.wait_connected()).await {
+                        Ok(Ok(())) => continue,
+                        Ok(Err(e)) => return Ok(Ran::Lost(e)),
+                        Err(_) => return Ok(pending(json!(job))),
+                    }
+                }
+                Err(e) => return Err(e),
+            };
             match j.state {
                 jidr_core::JobState::Succeeded => {
                     return Ok(Ran::Done(j.result.unwrap_or(Value::Null)));
@@ -776,11 +823,7 @@ impl JidrMcp {
                         .unwrap_or_else(|| JidrError::unexpected(format!("{command} failed"))));
                 }
                 jidr_core::JobState::Cancelled => return Err(jidr_core::cancel::cancelled()),
-                _ if Instant::now() >= deadline => {
-                    return Ok(Ran::Pending(
-                        json!({ "job": j, "pending": true, "note": "still running; check jobs_list or cancel with jobs_cancel" }),
-                    ));
-                }
+                _ if Instant::now() >= deadline => return Ok(pending(json!(j))),
                 _ => {}
             }
         }

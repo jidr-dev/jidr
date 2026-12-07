@@ -22,6 +22,7 @@ base64 = "0.22"
 uuid.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 jidr-daemon = { workspace = true, features = ["testing"] }
 jidr-adb.workspace = true
 jidr-backend.workspace = true
