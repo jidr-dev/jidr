@@ -453,7 +453,7 @@ pub fn install(
         Platform::Macos => render_plist(exe),
     };
     let existing = std::fs::read_to_string(&file).ok();
-    let warnings = install_warnings(platform, tools);
+    let warnings = install_warnings(platform, exe, tools);
     if existing.as_deref() == Some(content.as_str()) {
         return Ok(SetupReport {
             platform: platform.name(),
@@ -573,8 +573,9 @@ fn remove(file: &Path) -> JidrResult<()> {
 
 /// What would stop the service from working unattended, from probes that
 /// are skipped when they can't run.
-fn install_warnings(platform: Platform, tools: &Tools) -> Vec<String> {
+fn install_warnings(platform: Platform, exe: &Path, tools: &Tools) -> Vec<String> {
     let mut w = Vec::new();
+    w.extend(ssh_path_warning(platform, exe));
     match platform {
         Platform::Linux => {
             if let Some(groups) = probe(&tools.id, &["-nG"])
@@ -601,6 +602,47 @@ fn install_warnings(platform: Platform, tools: &Tools) -> Vec<String> {
         }
     }
     w
+}
+
+/// The `PATH` a non-interactive `ssh host command` gets by default. macOS is
+/// what gate 0a (2026-12-07) saw on an M1 Mac. Linux is the usual
+/// Debian/Ubuntu default as documented: gate 0a only checked that
+/// `/usr/local/bin` is on it, not the rest.
+fn default_ssh_path(platform: Platform) -> &'static [&'static str] {
+    match platform {
+        Platform::Macos => &["/usr/bin", "/bin", "/usr/sbin", "/sbin"],
+        Platform::Linux => &[
+            "/usr/local/sbin",
+            "/usr/local/bin",
+            "/usr/sbin",
+            "/usr/bin",
+            "/sbin",
+            "/bin",
+        ],
+    }
+}
+
+/// A warning when the folder of `exe` isn't on the default non-interactive
+/// `ssh` `PATH`: `ssh host jidr daemon dial` (and so `remote add`) then
+/// reports `no_jidr`, though the service itself runs fine.
+pub fn ssh_path_warning(platform: Platform, exe: &Path) -> Option<String> {
+    let dir = exe.parent()?;
+    if default_ssh_path(platform)
+        .iter()
+        .any(|p| Path::new(p) == dir)
+    {
+        return None;
+    }
+    let (dir, exe) = (dir.display(), exe.display());
+    let fix = match platform {
+        Platform::Macos => format!("add `export PATH=\"{dir}:$PATH\"` to ~/.zshenv"),
+        Platform::Linux => format!(
+            "add `export PATH=\"{dir}:$PATH\"` to ~/.bashrc, above its early return for non-interactive shells"
+        ),
+    };
+    Some(format!(
+        "{dir} isn't on the PATH of a non-interactive ssh session, so `ssh <host> jidr daemon dial` won't find jidr: {fix}, or use the absolute path in the key's forced command: command=\"{exe} daemon dial\",restrict"
+    ))
 }
 
 pub fn setup_text(r: &SetupReport) -> String {
@@ -666,6 +708,26 @@ mod tests {
         assert!(t.contains("Remote connections: 2"), "{t}");
         assert!(t.contains("Transfers folder: 3 MB of 8192 MB"), "{t}");
         assert!(!t.contains("GUI session"), "{t}");
+    }
+
+    #[test]
+    fn warns_when_jidr_is_off_the_default_ssh_path() {
+        let w = ssh_path_warning(Platform::Macos, Path::new("/opt/homebrew/bin/jidr")).unwrap();
+        assert!(w.contains("~/.zshenv"), "{w}");
+        assert!(
+            w.contains("command=\"/opt/homebrew/bin/jidr daemon dial\",restrict"),
+            "{w}"
+        );
+        let w = ssh_path_warning(Platform::Linux, Path::new("/home/u/.cargo/bin/jidr")).unwrap();
+        assert!(w.contains("~/.bashrc"), "{w}");
+    }
+
+    #[test]
+    fn no_ssh_path_warning_in_the_default_path() {
+        assert!(ssh_path_warning(Platform::Macos, Path::new("/usr/bin/jidr")).is_none());
+        assert!(ssh_path_warning(Platform::Linux, Path::new("/usr/local/bin/jidr")).is_none());
+        // /usr/local/bin is not on a Mac's default ssh PATH.
+        assert!(ssh_path_warning(Platform::Macos, Path::new("/usr/local/bin/jidr")).is_some());
     }
 
     #[test]
