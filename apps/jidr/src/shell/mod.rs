@@ -579,6 +579,11 @@ impl Session {
         let Some(c) = self.client_for(&host) else {
             return Err(JidrError::unexpected("no daemon connection"));
         };
+        if crate::is_interactive_remote_shell(c, &cmd) {
+            return Err(JidrError::usage(
+                "an interactive shell on a remote host can't run inside `jidr shell`; run it in a terminal, or give a command",
+            ));
+        }
         self.rt
             .block_on(interruptible(crate::dispatch(c, cmd, out)))
     }

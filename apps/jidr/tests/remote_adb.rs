@@ -289,16 +289,6 @@ fn without_an_adb_it_forwards_and_says_so() {
 #[test]
 fn a_local_device_a_phone_a_stopped_device_and_an_unknown_one_are_refused() {
     let rig = rig();
-    // This computer's own device: use adb directly.
-    let e = rig.client.fail(&["remote", "adb", "Pixel"], 2);
-    assert!(
-        e["message"]
-            .as_str()
-            .unwrap()
-            .contains("is on this computer; use adb directly"),
-        "{e}"
-    );
-
     // A USB phone of the server.
     set_rules(
         &rig.server.studio().join(format!(
@@ -313,12 +303,15 @@ fn a_local_device_a_phone_a_stopped_device_and_an_unknown_one_are_refused() {
         .fail(&["remote", "adb", &format!("mini/{PHONE}")], 2);
     assert!(e["message"].as_str().unwrap().contains("USB phone"), "{e}");
 
-    // A device that isn't running and one that doesn't exist; `--host` names
-    // a host that isn't saved.
+    // A device that isn't running and one that doesn't exist. (This
+    // computer's own device and an unsaved `--host` are in `device_shell.rs`.)
     rig.server
         .ok(&["device", "create", "Stopped", "--image", "35"]);
     rig.client.fail(&["remote", "adb", "mini/Stopped"], 3);
     rig.client.fail(&["remote", "adb", "mini/Nope"], 3);
-    rig.client
-        .fail(&["--host", "elsewhere", "remote", "adb", "Pixel"], 3);
 }
+
+// An older server (no `stream.open`) is `daemon_stale` (exit 8) from the
+// probe stream, before anything is forwarded: the client half is
+// `an_older_server_without_stream_open_is_a_daemon_stale_error` in
+// `jidr-client`'s `tests/stream.rs`; this rig's server is always current.

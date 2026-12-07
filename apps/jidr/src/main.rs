@@ -743,6 +743,22 @@ async fn first_copy(
         .unwrap_or(started))
 }
 
+/// Whether `cmd` on `c` is an interactive shell on a remote host. It takes
+/// over the terminal and ends the process with the shell's code, so it can't
+/// run inside `jidr shell`.
+pub(crate) fn is_interactive_remote_shell(c: &Client, cmd: &Cmd) -> bool {
+    c.is_remote()
+        && match cmd {
+            Cmd::Device {
+                cmd: DeviceCmd::Shell { command, .. },
+            }
+            | Cmd::Phone {
+                cmd: cli::PhoneCmd::Shell { command, .. },
+            } => command.is_empty(),
+            _ => false,
+        }
+}
+
 /// Runs a command that needs the daemon over an open connection (the CLI's
 /// one-shot path and every line of `jidr shell`).
 async fn dispatch(c: &Client, cmd: Cmd, out: Out) -> JidrResult<()> {
@@ -1407,6 +1423,11 @@ async fn dispatch(c: &Client, cmd: Cmd, out: Out) -> JidrResult<()> {
         Cmd::Commands => {
             let v = c.call("commands.list", json!({})).await?;
             out.ok(&v, output::commands);
+        }
+        Cmd::Call { method, .. } if method == "stream.open" => {
+            return Err(JidrError::usage(
+                "`stream.open` turns the connection into a byte stream, so `call` can't run it; use `jidr device shell`, `jidr phone shell` or `jidr remote adb`",
+            ));
         }
         Cmd::Call { method, params } => {
             let params: Value = match params {

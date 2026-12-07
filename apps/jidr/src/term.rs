@@ -42,14 +42,14 @@ pub async fn interactive(
     ))
 }
 
-/// Runs a shell `command` (no PTY, no raw mode) and exits the process with its
-/// exit code. Its output goes to stdout as it arrives; stdin isn't sent. Works
-/// on every client, Windows included. A refused `stream.open` returns its error.
-pub async fn run_command(
-    c: &Client,
-    out: Out,
-    params: StreamOpenParams,
-) -> JidrResult<std::convert::Infallible> {
+/// Runs a shell `command` (no PTY, no raw mode, stdin isn't sent) and returns
+/// like `phone shell <serial> <command…>` does: output to stdout as it arrives
+/// (with `--json`, collected and printed once as `{stdout, stderr, exit_code}`;
+/// the stream merges stderr into stdout), and a non-zero exit code is an
+/// `unexpected` error (exit 1) with `details.exit_code`. Works on every
+/// client, Windows included, and returns to its caller (the `jidr shell` REPL
+/// stays alive). A refused `stream.open` returns its error.
+pub async fn run_command(c: &Client, out: Out, params: StreamOpenParams) -> JidrResult<()> {
     use jidr_client::stream::StreamEvent;
     use tokio::io::AsyncWriteExt;
 
@@ -57,24 +57,45 @@ pub async fn run_command(
     // The writer stays alive: dropping it could end the stream.
     let (mut reader, _writer) = stream.split();
     let mut stdout = tokio::io::stdout();
+    let mut collected = Vec::new();
     let code = loop {
-        match reader.next().await {
-            Ok(StreamEvent::Data(bytes)) => {
+        match reader.next().await? {
+            StreamEvent::Data(bytes) if out.json => collected.extend_from_slice(&bytes),
+            StreamEvent::Data(bytes) => {
                 if stdout.write_all(&bytes).await.is_err() {
-                    break 1;
+                    return Err(JidrError::unexpected("can't write to stdout"));
                 }
                 let _ = stdout.flush().await;
             }
-            Ok(StreamEvent::Close(close)) => {
-                if let Some(error) = &close.error {
-                    eprintln!("{error}");
+            StreamEvent::Close(close) => {
+                // Ended by the daemon on an error, with no command status.
+                if let (None, Some(error)) = (close.exit_code, &close.error) {
+                    return Err(JidrError::unexpected(error.clone()));
                 }
                 break exit_code(&close);
             }
-            Err(e) => break i32::from(out.err(&e)),
         }
     };
-    std::process::exit(code)
+    if out.json {
+        let v = serde_json::json!({
+            "stdout": String::from_utf8_lossy(&collected),
+            "stderr": "",
+            "exit_code": code,
+        });
+        out.ok(&v, |_| String::new());
+    }
+    shell_exit(code)
+}
+
+/// `Ok` for exit code 0, else the `unexpected` error `phone shell` gives.
+pub fn shell_exit(code: i32) -> JidrResult<()> {
+    if code == 0 {
+        return Ok(());
+    }
+    Err(
+        JidrError::unexpected(format!("the command exited with {code}"))
+            .with_data(serde_json::json!({ "exit_code": code })),
+    )
 }
 
 /// The exit status for a shell's close: its own code, else 1 when the daemon
@@ -450,16 +471,31 @@ mod unix {
             let (_, sent, _) = run(vec![close(0)], b"", &[], None).await;
             assert_eq!(sent, Vec::new());
         }
+    }
+}
 
-        #[test]
-        fn the_exit_status_is_the_shells_code_or_one_on_an_error() {
-            let ended = |exit_code, error: Option<&str>| ClosePayload {
-                exit_code,
-                error: error.map(str::to_owned),
-            };
-            assert_eq!(exit_code(&ended(Some(130), None)), 130);
-            assert_eq!(exit_code(&ended(None, Some("gone"))), 1);
-            assert_eq!(exit_code(&ended(None, None)), 0);
-        }
+#[cfg(test)]
+mod tests {
+    use jidr_core::stream::ClosePayload;
+
+    use super::*;
+
+    #[test]
+    fn the_exit_status_is_the_shells_code_or_one_on_an_error() {
+        let ended = |exit_code, error: Option<&str>| ClosePayload {
+            exit_code,
+            error: error.map(str::to_owned),
+        };
+        assert_eq!(exit_code(&ended(Some(130), None)), 130);
+        assert_eq!(exit_code(&ended(None, Some("gone"))), 1);
+        assert_eq!(exit_code(&ended(None, None)), 0);
+    }
+
+    #[test]
+    fn a_failed_command_is_an_unexpected_error_with_its_exit_code() {
+        assert!(shell_exit(0).is_ok());
+        let e = shell_exit(3).unwrap_err();
+        assert_eq!(e.code, jidr_core::ErrorCode::Unexpected);
+        assert_eq!(e.data, Some(serde_json::json!({ "exit_code": 3 })));
     }
 }

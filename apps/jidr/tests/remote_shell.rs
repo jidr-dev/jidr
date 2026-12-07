@@ -1,7 +1,8 @@
 //! `jidr phone shell mini/<serial>` without a command (D53, #136): an
 //! interactive shell opens a `physical.shell` pipe on the server instead of
 //! being refused; `jidr device shell` on an emulator, on the server itself and
-//! through a `shell` pipe (with a command: no PTY). Two `TestDaemon` homes joined by a fake `ssh` that runs the
+//! through a `shell` pipe (with a command: no PTY). The local `device shell`
+//! is in `device_shell.rs`, which also runs on Windows. Two `TestDaemon` homes joined by a fake `ssh` that runs the
 //! real `jidr daemon dial`; the server's adb is a fake tool. Stdin is never a
 //! terminal here, so there is no PTY and no raw mode (GAPS ST-9).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -69,6 +70,9 @@ fn rig(exit: i32) -> Rig {
         )),
         &json!([
             { "args": ["devices"], "stdout": PHONE_LINE },
+            // The daemon probes every ready phone: not part of the log.
+            { "args": ["shell", "getprop"], "skip_serial": true },
+            { "args": ["shell", "dumpsys*"], "skip_serial": true },
             {
                 "args": ["shell"], "skip_serial": true, "log_args_to": log,
                 "stdout": "phone says hi\n", "exit": exit
@@ -155,16 +159,17 @@ fn an_unknown_phone_is_not_found_and_leaves_no_shell() {
 }
 
 #[test]
-fn a_device_shell_command_on_a_host_prints_the_adbs_output_and_exits_with_its_code() {
+fn a_device_shell_command_on_a_host_prints_the_adbs_output_and_a_failure_is_exit_one() {
     let rig = rig(5);
     let serial = rig.server.ok(&["device", "connect-info", "Pixel"])["adb_serial"]
         .as_str()
         .unwrap()
         .to_owned();
     let o = rig.run(&["device", "shell", "mini/Pixel", "echo", "hi"], "");
+    // Like `phone shell`: a failing command is `unexpected` (exit 1), not its own code.
     assert_eq!(
         o.status.code(),
-        Some(5),
+        Some(1),
         "stderr {}",
         String::from_utf8_lossy(&o.stderr)
     );
@@ -172,6 +177,63 @@ fn a_device_shell_command_on_a_host_prints_the_adbs_output_and_exits_with_its_co
     // A command runs with no PTY: `adb -s <serial> shell echo hi`.
     let logged = std::fs::read_to_string(&rig.log).unwrap();
     assert_eq!(logged.trim_end(), format!("-s {serial} shell echo hi"));
+}
+
+#[test]
+fn device_shell_and_phone_shell_print_the_same_json_and_the_same_failure() {
+    let rig = rig(5);
+    let phone = format!("mini/{PHONE}");
+    let lines = |args: &[&str]| -> (Option<i32>, Vec<Value>) {
+        let o = rig.run(args, "");
+        let out = String::from_utf8_lossy(&o.stdout).into_owned();
+        let v = out
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        (o.status.code(), v)
+    };
+    let (code, device) = lines(&["--json", "device", "shell", "mini/Pixel", "echo", "hi"]);
+    let (phone_code, phone) = lines(&["--json", "phone", "shell", &phone, "echo", "hi"]);
+    assert_eq!((code, phone_code), (Some(1), Some(1)));
+    let want = json!({ "stdout": "phone says hi\n", "stderr": "", "exit_code": 5 });
+    assert_eq!(device[0]["result"], want, "{device:?}");
+    assert_eq!(phone[0]["result"], want, "{phone:?}");
+    assert_eq!(device[1]["error"]["code"], "unexpected", "{device:?}");
+    assert_eq!(device[1]["error"]["data"], json!({ "exit_code": 5 }));
+    assert_eq!(device[1]["error"]["data"], phone[1]["error"]["data"]);
+}
+
+#[test]
+fn in_jidr_shell_a_remote_command_returns_to_the_repl_and_an_interactive_one_is_refused() {
+    let rig = rig(0);
+    let o = rig.run(
+        &["--json", "shell"],
+        "device shell mini/Pixel echo hi\ndevice list\n",
+    );
+    let stdout = String::from_utf8_lossy(&o.stdout).into_owned();
+    let lines: Vec<Value> = stdout
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    assert_eq!(o.status.code(), Some(0), "{stdout}");
+    assert_eq!(lines.len(), 2, "the second line ran: {stdout}");
+    assert_eq!(lines[0]["result"]["stdout"], "phone says hi\n", "{stdout}");
+
+    let phone = format!("phone shell mini/{PHONE}\n");
+    for script in ["device shell mini/Pixel\n", phone.as_str()] {
+        let o = rig.run(&["--json", "shell"], &format!("{script}device list\n"));
+        let stdout = String::from_utf8_lossy(&o.stdout).into_owned();
+        assert_eq!(o.status.code(), Some(2), "{script}: {stdout}");
+        let last: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+        assert_eq!(last["error"]["code"], "usage", "{stdout}");
+        assert!(
+            last["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("inside `jidr shell`"),
+            "{stdout}"
+        );
+    }
 }
 
 #[test]
@@ -199,24 +261,4 @@ fn a_device_shell_on_a_stopped_device_is_not_found() {
     rig.server.ok(&["device", "stop", "Pixel"]);
     let o = rig.run(&["--json", "device", "shell", "mini/Pixel", "id"], "");
     assert_eq!(o.status.code(), Some(3));
-}
-
-#[test]
-fn a_local_device_shell_runs_the_daemons_adb_on_this_machine() {
-    let rig = rig(0);
-    let serial = rig.server.ok(&["device", "connect-info", "Pixel"])["adb_serial"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let o = rig.server.jidr(&["device", "shell", "Pixel", "echo", "hi"]);
-    assert_eq!(
-        o.status.code(),
-        Some(0),
-        "stderr {}",
-        String::from_utf8_lossy(&o.stderr)
-    );
-    assert_eq!(String::from_utf8_lossy(&o.stdout), "phone says hi\n");
-    let logged = std::fs::read_to_string(&rig.log).unwrap();
-    assert_eq!(logged.trim_end(), format!("-s {serial} shell echo hi"));
-    let _ = &rig.client;
 }

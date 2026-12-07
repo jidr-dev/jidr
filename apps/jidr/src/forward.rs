@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use jidr_client::Client;
 use jidr_client::stream::StreamOpenParams;
+use jidr_core::process::NoConsole;
 use jidr_core::{JidrError, JidrPaths, JidrResult};
 use jidr_sdk::Sdk;
 use serde_json::json;
@@ -36,10 +37,11 @@ pub async fn run(
     port: Option<u16>,
 ) -> JidrResult<()> {
     reject_phone(&client, host, device).await?;
-    // Names the device when it is unknown or not running, before listening.
-    client
-        .call("device.connect_info", json!({ "device": device }))
-        .await?;
+    // One probe stream, closed at once: an unknown or stopped device
+    // (`not_found`) and a server too old for streams (`daemon_stale`) fail
+    // here, before listening and before the "is at" line. It returns no token.
+    let mut probe = client.open_stream(adb_params(device)).await?.split().1;
+    let _ = probe.close().await;
     let listener = listen(port).await?;
     let port = listener
         .local_addr()
@@ -73,10 +75,7 @@ pub async fn run(
         }
         let _ = ctrl_c.await;
         if let (Some(adb), true) = (&adb, connected) {
-            let _ = tokio::process::Command::new(adb)
-                .args(["disconnect", &addr])
-                .output()
-                .await;
+            let _ = run_adb(adb, &["disconnect", &addr]).await;
         }
     };
     tokio::select! {
@@ -147,16 +146,20 @@ async fn serve(client: Arc<Client>, listener: TcpListener, device: String) -> Ji
     }
 }
 
+/// The `adb` pipe to `device`.
+fn adb_params(device: &str) -> StreamOpenParams {
+    StreamOpenParams {
+        kind: "pipe".into(),
+        target: "adb".into(),
+        device: device.to_owned(),
+        ..Default::default()
+    }
+}
+
 /// One connection: open the stream, copy bytes both ways until a side ends.
 /// A failure closes the connection (adb sees it drop and says so).
 async fn pipe(client: Arc<Client>, tcp: TcpStream, device: String) {
-    let params = StreamOpenParams {
-        kind: "pipe".into(),
-        target: "adb".into(),
-        device,
-        ..Default::default()
-    };
-    let Ok(stream) = client.open_stream(params).await else {
+    let Ok(stream) = client.open_stream(adb_params(&device)).await else {
         return;
     };
     let _ = stream.pump(tcp).await;
@@ -165,12 +168,8 @@ async fn pipe(client: Arc<Client>, tcp: TcpStream, device: String) {
 /// `adb connect <addr>`; adb exits 0 even when it can't connect, so its
 /// words count too.
 async fn connect(adb: &Path, addr: &str, out: Out) -> bool {
-    let run = tokio::process::Command::new(adb)
-        .args(["connect", addr])
-        .output()
-        .await;
-    match run {
-        Ok(o) => {
+    match run_adb(adb, &["connect", addr]).await {
+        Some(o) => {
             let said = String::from_utf8_lossy(&o.stdout).to_string()
                 + &String::from_utf8_lossy(&o.stderr);
             let ok = o.status.success() && connected_says(&said);
@@ -179,8 +178,25 @@ async fn connect(adb: &Path, addr: &str, out: Out) -> bool {
             }
             ok
         }
-        Err(_) => false,
+        None => false,
     }
+}
+
+/// How long `adb connect` / `adb disconnect` get before they are given up on.
+const ADB_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Runs adb on this computer with no console window, no stdin and a time
+/// limit; `None` when it can't run or doesn't finish in time.
+async fn run_adb(adb: &Path, args: &[&str]) -> Option<std::process::Output> {
+    let mut cmd = tokio::process::Command::new(adb);
+    cmd.no_console()
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    tokio::time::timeout(ADB_TIMEOUT, cmd.output())
+        .await
+        .ok()?
+        .ok()
 }
 
 /// Whether the words of `adb connect` mean it connected.
