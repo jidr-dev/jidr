@@ -28,6 +28,32 @@ use crate::{
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(90);
 /// How long a graceful shutdown (which saves the quick-boot snapshot) may take.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(120);
+/// The snapshot the emulator loads on a quick boot.
+const QUICK_BOOT_SNAPSHOT: &str = "default_boot";
+
+/// How `stop` ends the emulator.
+#[derive(Debug, PartialEq, Eq)]
+enum StopPlan {
+    /// The quick-boot snapshot is already saved: end the emulator without its
+    /// save-on-exit so it can't overwrite it.
+    SaveThenKill,
+    /// Ask the emulator to shut down and save on exit.
+    Graceful,
+}
+
+/// Whether `stop` saves the quick-boot snapshot over gRPC first (Windows only).
+fn quick_boot_save_over_grpc(os: &str) -> bool {
+    os == "windows"
+}
+
+/// The explicit save only replaces the graceful stop when it worked.
+fn stop_plan(os: &str, saved: bool) -> StopPlan {
+    if quick_boot_save_over_grpc(os) && saved {
+        StopPlan::SaveThenKill
+    } else {
+        StopPlan::Graceful
+    }
+}
 /// Once the guest powers off, the emulator keeps running: it starts a
 /// quick-boot save (VM state `SAVE_VM`) that never finishes, and may stop
 /// answering gRPC (and its console) altogether. Either counts as off; for
@@ -444,6 +470,18 @@ impl Backend for AospBackend {
     }
 
     async fn stop(&self, instance: &InstanceInfo) -> JidrResult<()> {
+        // W10b on windows-2025: the emulator's own save-on-exit left a
+        // `default_boot` the next start couldn't load (and took 125 s). D29
+        // still wants the quick-boot snapshot saved, so on Windows save it over
+        // gRPC (as hibernate does) and end the emulator without its save.
+        let saved = quick_boot_save_over_grpc(std::env::consts::OS)
+            && self
+                .save_snapshot(instance, QUICK_BOOT_SNAPSHOT, Path::new(""))
+                .await
+                .is_ok();
+        if stop_plan(std::env::consts::OS, saved) == StopPlan::SaveThenKill {
+            return self.stop_without_save(instance).await;
+        }
         // On Windows `instance.pid` is the launcher and QEMU its child: the
         // stop isn't done until every process of the tree is gone. Record the
         // tree before the shutdown request, since the launcher may exit early.
@@ -824,6 +862,18 @@ mod tests {
     use jidr_testkit::install_fake;
     use serde_json::json;
     use std::path::PathBuf;
+
+    #[test]
+    fn stop_saves_quick_boot_over_grpc_only_on_windows() {
+        // W10b: Windows' save-on-exit left an unloadable default_boot.
+        assert!(quick_boot_save_over_grpc("windows"));
+        assert!(!quick_boot_save_over_grpc("macos"));
+        assert!(!quick_boot_save_over_grpc("linux"));
+        assert_eq!(stop_plan("windows", true), StopPlan::SaveThenKill);
+        assert_eq!(stop_plan("windows", false), StopPlan::Graceful);
+        assert_eq!(stop_plan("macos", true), StopPlan::Graceful);
+        assert_eq!(stop_plan("linux", false), StopPlan::Graceful);
+    }
 
     fn spec() -> LaunchSpec {
         LaunchSpec {
