@@ -7,7 +7,7 @@ use std::os::fd::OwnedFd;
 use std::process::Stdio;
 
 use rustix::fs::{Mode, OFlags};
-use rustix::io::Errno;
+use rustix::io::{Errno, FdFlags, fcntl_setfd};
 use rustix::process::{Pid, Signal};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use rustix::termios::{Winsize, tcsetwinsize};
@@ -35,6 +35,9 @@ impl Pty {
     /// or the master never sees the end of the child's output.
     pub(crate) fn open(rows: u16, cols: u16) -> io::Result<(Self, OwnedFd)> {
         let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)?;
+        // macOS's `posix_openpt` has no close-on-exec flag: without this every
+        // process the daemon spawns while the shell is open would keep the PTY.
+        fcntl_setfd(&master, FdFlags::CLOEXEC)?;
         grantpt(&master)?;
         unlockpt(&master)?;
         let name = ptsname(&master, Vec::new())?;
@@ -122,6 +125,8 @@ impl Pty {
 mod tests {
     use std::time::Duration;
 
+    use rustix::io::fcntl_getfd;
+
     use super::*;
 
     async fn read_to_end(pty: &Pty) -> Vec<u8> {
@@ -145,6 +150,16 @@ mod tests {
         assert_eq!(pty.size().unwrap(), (30, 100));
         pty.resize(50, 120, None).unwrap();
         assert_eq!(pty.size().unwrap(), (50, 120));
+    }
+
+    #[tokio::test]
+    async fn the_master_is_not_inherited_by_other_processes() {
+        let (pty, slave) = Pty::open(24, 80).unwrap();
+        let master = fcntl_getfd(pty.master.get_ref()).unwrap();
+        assert!(master.contains(FdFlags::CLOEXEC));
+        // The slave copies given to the child are dup'd onto its stdio, which
+        // clears the flag on the copy only.
+        assert!(fcntl_getfd(&slave).unwrap().contains(FdFlags::CLOEXEC));
     }
 
     #[tokio::test]

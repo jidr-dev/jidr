@@ -4,7 +4,7 @@
 
 mod common;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::Harness;
 use jidr_client::transport::{Reader, Writer, connect};
@@ -354,6 +354,41 @@ async fn a_remote_stream_open_is_audited_and_a_local_one_is_not() {
     h.stop().await;
 }
 
+/// An open stream is activity (D42): auto-hibernate leaves the device alone
+/// for as long as it lives, and the idle timer starts again when it ends.
+#[tokio::test]
+async fn an_open_stream_keeps_its_device_from_auto_hibernating() {
+    let h = Harness::start().await;
+    let listener = emulator_with_adb(&h).await;
+    let mut c = h.client().await;
+    c.ok("settings.set", json!({ "auto_hibernate_minutes": 10 }))
+        .await;
+    let before = h.daemon.client_count();
+    let state = h.daemon.state().clone();
+    let later = |m: u64| Instant::now() + Duration::from_secs(m * 60 + 1);
+
+    let mut s = Raw::hello(&h).await;
+    let r = s.call("stream.open", open_params("adb", "E")).await;
+    assert!(r.get("result").is_some(), "{r}");
+    let (adb, _) = listener.accept().await.unwrap();
+    assert!(
+        state.auto_hibernate(later(30)).await.is_empty(),
+        "an open stream is not idle"
+    );
+
+    // The target hanging up ends the stream.
+    drop(adb);
+    assert_eq!(s.frame().await.unwrap().ty, FrameType::Close);
+    drop(s);
+    wait_for_clients(&h, before).await;
+    assert!(
+        state.auto_hibernate(later(5)).await.is_empty(),
+        "the idle timer restarts when the stream ends"
+    );
+    assert_eq!(state.auto_hibernate(later(11)).await.len(), 1);
+    h.stop().await;
+}
+
 /// The `shell` and `physical.shell` targets: adb is a fake that prints and
 /// exits as its rules say. Windows daemons refuse both (`usage`, covered in
 /// `bad_stream_params_are_usage_or_not_found`).
@@ -613,17 +648,69 @@ mod shell {
             &h,
             json!([
                 { "args": ["devices"], "stdout": PHONE_LINE },
+                // What resolving the phone asks (not logged).
+                { "args": ["shell", "getprop"], "skip_serial": true },
+                { "args": ["shell", "dumpsys*"], "skip_serial": true },
                 {
                     "args": ["shell"], "skip_serial": true, "log_args_to": log_path(&h),
                     "stdout": "phone\n", "exit": 0
                 }
             ]),
         );
-        let mut c = open(&h, "physical.shell", PHONE, json!({ "command": "id" })).await;
+        // By serial, and by model like every `physical.*` command.
+        for device in [PHONE, "pixel_8"] {
+            let mut c = open(&h, "physical.shell", device, json!({ "command": "id" })).await;
+            let (data, close) = until_close(&mut c).await;
+            assert_eq!(data, b"phone\n");
+            assert_eq!(close.exit_code, Some(0));
+        }
+        let log = adb_log(&h);
+        let lines: Vec<_> = log.lines().collect();
+        assert_eq!(lines, vec![format!("-s {PHONE} shell id"); 2], "{log}");
+        h.stop().await;
+    }
+
+    /// A TCP serial whose props say it is an emulator isn't a phone, even
+    /// though it isn't an `emulator-N` serial.
+    #[tokio::test]
+    async fn physical_shell_refuses_an_emulator_that_adb_lists_by_a_tcp_serial() {
+        let h = Harness::start().await;
+        set_adb(
+            &h,
+            json!([
+                {
+                    "args": ["devices"],
+                    "stdout": "List of devices attached\n127.0.0.1:5555 device product:sdk model:sdk_gphone64 device:emu64a transport_id:1\n\n"
+                },
+                { "args": ["shell", "getprop"], "skip_serial": true, "stdout": "[ro.kernel.qemu]: [1]\n" },
+                { "stdout": "ok\n" }
+            ]),
+        );
+        let mut raw = Raw::hello(&h).await;
+        let r = raw
+            .call(
+                "stream.open",
+                open_params("physical.shell", "127.0.0.1:5555"),
+            )
+            .await;
+        assert_eq!(r["error"]["data"]["code"], "not_found", "{r}");
+        h.stop().await;
+    }
+
+    /// A command gets no stdin (a stream has no half-close): one that reads
+    /// it sees the end at once instead of hanging.
+    #[tokio::test]
+    async fn a_command_that_reads_stdin_ends_with_its_exit_code() {
+        let h = Harness::start().await;
+        let _listener = emulator_with_adb(&h).await;
+        set_adb(
+            &h,
+            json!([{ "args": ["shell"], "skip_serial": true, "exec": "/bin/cat" }]),
+        );
+        let mut c = open(&h, "shell", "E", json!({ "command": "cat" })).await;
         let (data, close) = until_close(&mut c).await;
-        assert_eq!(data, b"phone\n");
+        assert!(data.is_empty(), "{data:?}");
         assert_eq!(close.exit_code, Some(0));
-        assert_eq!(adb_log(&h).trim_end(), format!("-s {PHONE} shell id"));
         h.stop().await;
     }
 

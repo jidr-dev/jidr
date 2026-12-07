@@ -4,6 +4,8 @@
 //! and `physical.shell` targets (an `adb shell`, in `shell`).
 
 use std::io;
+use std::pin::pin;
+use std::time::Duration;
 
 use jidr_core::provider::{DaemonContext, parse_params};
 use jidr_core::stream::{
@@ -18,6 +20,7 @@ use uuid::Uuid;
 
 use crate::Daemon;
 use crate::audit::RemoteConn;
+use crate::idle::OpenStream;
 use crate::transport::Writer;
 
 #[cfg(unix)]
@@ -29,9 +32,20 @@ pub(crate) const STREAM_OPEN: &str = "stream.open";
 /// Bytes read from the target at a time (well under the frame limit).
 const CHUNK: usize = 64 * 1024;
 
+/// How long a frame that is half written may take to finish when the stream
+/// is ending, before the connection is given up on.
+const FRAME_GRACE: Duration = Duration::from_secs(5);
+
 /// A stream that passed `stream.open`'s checks and is ready to run.
 #[derive(Debug)]
-pub(crate) enum Prepared {
+pub(crate) struct Prepared {
+    run: Run,
+    /// Keeps the device from auto-hibernating while the stream is open.
+    _open: Option<OpenStream>,
+}
+
+#[derive(Debug)]
+enum Run {
     /// A TCP connection to the emulator's adb port.
     Adb(TcpStream),
     /// A running `adb shell` (Linux and macOS daemons only).
@@ -77,17 +91,21 @@ impl Daemon {
                 )));
             }
         }
-        let prepared = match p.target.as_str() {
+        let (run, device) = match p.target.as_str() {
             "adb" => {
                 if p.command.is_some() || p.tty.is_some() || p.rows.is_some() || p.cols.is_some() {
                     return Err(JidrError::usage(
                         "command, tty, rows and cols are for shell targets, not \"adb\"",
                     ));
                 }
-                self.adb_pipe(&p.device).await?
+                let (tcp, id) = self.adb_pipe(&p.device).await?;
+                (Run::Adb(tcp), Some(id))
             }
             #[cfg(unix)]
-            "shell" | "physical.shell" => self.shell_prepare(&p).await?,
+            "shell" | "physical.shell" => {
+                let (shell, id) = self.shell_prepare(&p).await?;
+                (Run::Shell(Box::new(shell)), id)
+            }
             #[cfg(not(unix))]
             "shell" | "physical.shell" => {
                 return Err(JidrError::usage("shell streams need a Linux or macOS host"));
@@ -107,13 +125,16 @@ impl Daemon {
                 kind: p.kind,
                 target: p.target,
             },
-            prepared,
+            Prepared {
+                run,
+                _open: device.map(|id| OpenStream::new(self.state.clone(), id)),
+            },
         ))
     }
 
     /// Connects to the adb port of a running emulator: the one its instance
     /// reports, never `console + 1` by assumption.
-    async fn adb_pipe(&self, selector: &str) -> JidrResult<Prepared> {
+    async fn adb_pipe(&self, selector: &str) -> JidrResult<(TcpStream, Uuid)> {
         let device = self.state.device(selector).await?;
         let info = self
             .state
@@ -128,7 +149,7 @@ impl Daemon {
                     device.name, info.adb_port
                 ))
             })?;
-        Ok(Prepared::Adb(tcp))
+        Ok((tcp, device.id))
     }
 }
 
@@ -140,10 +161,11 @@ pub(crate) async fn serve<R: AsyncRead + Unpin>(
     writer: &mut Writer,
     closing: &mut watch::Receiver<bool>,
 ) {
-    match prepared {
-        Prepared::Adb(tcp) => adb_pipe(tcp, reader, writer, closing).await,
+    // The guard in `prepared` lives until the stream has ended.
+    match prepared.run {
+        Run::Adb(tcp) => adb_pipe(tcp, reader, writer, closing).await,
         #[cfg(unix)]
-        Prepared::Shell(shell) => shell::serve(shell, reader, writer, closing).await,
+        Run::Shell(shell) => shell::serve(*shell, reader, writer, closing).await,
     }
 }
 
@@ -180,11 +202,18 @@ async fn adb_pipe<R: AsyncRead + Unpin>(
             }
         }
     };
-    // Target to client: bytes become data frames.
+    // Target to client: bytes become data frames. A frame in progress is
+    // finished before the stream stops (see `race`).
+    let (stop, mut stopped) = watch::channel(false);
     let down = async {
         let mut buf = vec![0u8; CHUNK];
         loop {
-            match from_target.read(&mut buf).await {
+            let read = tokio::select! {
+                biased;
+                _ = stopped.wait_for(|s| *s) => return End::Client,
+                r = from_target.read(&mut buf) => r,
+            };
+            match read {
                 Ok(0) | Err(_) => return End::Target(None),
                 Ok(n) => {
                     if write_frame(writer, FrameType::Data, &buf[..n])
@@ -197,12 +226,41 @@ async fn adb_pipe<R: AsyncRead + Unpin>(
             }
         }
     };
-    let end = tokio::select! {
+    let end = race(up, down, stop, closing).await;
+    if let Some(end) = end {
+        finish(end, writer).await;
+    }
+}
+
+/// Runs both directions of a stream until one ends, and says how it ended.
+///
+/// `down` writes frames and must not be dropped in the middle of one: the
+/// client would read the `close` frame as part of the cut-off one. So when
+/// `up` ends or the daemon stops, `down` is told through `stop` and, between
+/// two frames, ends itself; a frame in progress is finished first (for at most
+/// [`FRAME_GRACE`]). `None` means the connection is stuck mid-frame and
+/// can't take a `close`.
+async fn race<U, D>(
+    up: U,
+    down: D,
+    stop: watch::Sender<bool>,
+    closing: &mut watch::Receiver<bool>,
+) -> Option<End>
+where
+    U: Future<Output = End>,
+    D: Future<Output = End>,
+{
+    let mut down = pin!(down);
+    let first = tokio::select! {
         e = up => e,
-        e = down => e,
+        e = &mut down => return Some(e),
         _ = closing.wait_for(|c| *c) => End::Stopping,
     };
-    finish(end, writer).await;
+    let _ = stop.send(true);
+    tokio::time::timeout(FRAME_GRACE, down)
+        .await
+        .ok()
+        .map(|_| first)
 }
 
 /// Tells the client how the stream ended, when it is still there to hear it.

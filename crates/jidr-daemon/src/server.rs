@@ -542,9 +542,7 @@ impl Daemon {
             }
             Err(e) if e.code == jidr_core::ErrorCode::NotFound => {
                 let adb = Adb::new(self.state.adb_path()?);
-                let serial = crate::physical::ready_serial(&adb, &p.device)
-                    .await
-                    .ok_or(e)?;
+                let serial = crate::physical::ready_serial(self.state.clone(), &p.device).await?;
                 (adb.device(serial.clone()), json!(serial))
             }
             Err(e) => return Err(e),

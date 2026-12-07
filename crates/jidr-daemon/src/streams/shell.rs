@@ -1,6 +1,7 @@
 //! The `shell` and `physical.shell` targets (D53): the daemon runs
-//! `adb -s <serial> shell [-t] [command]`, under a PTY it opens (no command,
-//! or `tty: true`) or on plain pipes. Unix only (`crate::pty`).
+//! `adb -s <serial> shell [-t] [command]`, under a PTY it opens (no command
+//! with `tty` unset, or `tty: true`) or on plain pipes. A command on plain
+//! pipes gets no stdin. Unix only (`crate::pty`).
 
 use std::io;
 use std::os::unix::process::ExitStatusExt;
@@ -16,8 +17,9 @@ use jidr_core::{JidrError, JidrResult};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::watch;
+use uuid::Uuid;
 
-use super::{CHUNK, End, Prepared, finish};
+use super::{CHUNK, End, finish, race};
 use crate::Daemon;
 use crate::pty::Pty;
 use crate::transport::Writer;
@@ -41,6 +43,9 @@ pub(crate) struct Shell {
 enum Input {
     Tty(Arc<Pty>),
     Pipe(ChildStdin),
+    /// A command on plain pipes: adb's stdin is `/dev/null`, so a command
+    /// that reads it sees the end at once; data frames are ignored.
+    Closed,
 }
 
 #[derive(Debug)]
@@ -55,8 +60,12 @@ enum Output {
 
 impl Daemon {
     /// Starts `adb shell` for a `shell` (a running emulator) or
-    /// `physical.shell` (a ready phone's serial) target.
-    pub(super) async fn shell_prepare(&self, p: &StreamOpenParams) -> JidrResult<Prepared> {
+    /// `physical.shell` (a ready phone's serial) target. Also the Jidr device
+    /// it runs on, for the `shell` target.
+    pub(super) async fn shell_prepare(
+        &self,
+        p: &StreamOpenParams,
+    ) -> JidrResult<(Shell, Option<Uuid>)> {
         let (rows, cols) = (
             p.rows.unwrap_or(DEFAULT_ROWS),
             p.cols.unwrap_or(DEFAULT_COLS),
@@ -65,20 +74,17 @@ impl Daemon {
             return Err(JidrError::usage("rows and cols must be 1 or more"));
         }
         let adb = Adb::new(self.state.adb_path()?);
-        let serial = if p.target == "shell" {
+        let (serial, device) = if p.target == "shell" {
             let device = self.state.device(&p.device).await?;
             let info = self
                 .state
                 .instance(device.id)
                 .ok_or_else(|| JidrError::not_found("device is not running; start it first"))?;
             self.state.touch(device.id);
-            info.adb_serial
+            (info.adb_serial, Some(device.id))
         } else {
-            crate::physical::ready_serial(&adb, &p.device)
-                .await
-                .ok_or_else(|| {
-                    JidrError::not_found(format!("no ready phone with serial {}", p.device))
-                })?
+            let serial = crate::physical::ready_serial(self.state.clone(), &p.device).await?;
+            (serial, None)
         };
         let tty = p.tty.unwrap_or(p.command.is_none());
         let mut cmd = Command::new(adb.bin());
@@ -102,26 +108,33 @@ impl Daemon {
                 output: Output::Tty(pty),
             }
         } else {
-            cmd.stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
+            // The protocol has no half-close, so a client can't end a command's
+            // stdin: a command gets none. A shell without a command on plain
+            // pipes (a script's stdin) keeps its pipe.
+            let has_stdin = p.command.is_none();
+            cmd.stdin(if has_stdin {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
             let mut child = cmd.spawn().map_err(cannot_run)?;
-            let (Some(stdin), Some(stdout), Some(stderr)) =
-                (child.stdin.take(), child.stdout.take(), child.stderr.take())
-            else {
+            let stdin = child.stdin.take();
+            let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
                 return Err(JidrError::unexpected("adb shell has no pipes"));
             };
             Shell {
                 child,
-                input: Input::Pipe(stdin),
+                input: stdin.map_or(Input::Closed, Input::Pipe),
                 output: Output::Pipes {
                     stdout: Some(stdout),
                     stderr: Some(stderr),
                 },
             }
         };
-        Ok(Prepared::Shell(Box::new(shell)))
+        Ok((shell, device))
     }
 }
 
@@ -130,6 +143,7 @@ impl Input {
         match self {
             Self::Tty(pty) => pty.write_all(bytes).await,
             Self::Pipe(stdin) => stdin.write_all(bytes).await,
+            Self::Closed => Ok(()),
         }
     }
 
@@ -137,7 +151,7 @@ impl Input {
     fn resize(&self, rows: u16, cols: u16, pid: Option<u32>) -> io::Result<()> {
         match self {
             Self::Tty(pty) => pty.resize(rows, cols, pid),
-            Self::Pipe(_) => Ok(()),
+            Self::Pipe(_) | Self::Closed => Ok(()),
         }
     }
 }
@@ -193,7 +207,7 @@ fn exit_code(status: io::Result<ExitStatus>) -> Option<i32> {
 }
 
 pub(super) async fn serve<R: AsyncRead + Unpin>(
-    shell: Box<Shell>,
+    shell: Shell,
     reader: &mut R,
     writer: &mut Writer,
     closing: &mut watch::Receiver<bool>,
@@ -202,7 +216,7 @@ pub(super) async fn serve<R: AsyncRead + Unpin>(
         mut child,
         mut input,
         mut output,
-    } = *shell;
+    } = shell;
     let pid = child.id();
     // Client to shell: data frames are keystrokes or stdin, resize frames
     // change the terminal.
@@ -243,11 +257,18 @@ pub(super) async fn serve<R: AsyncRead + Unpin>(
             }
         }
     };
-    // Shell to client: every byte it printed goes out before the exit code.
+    // Shell to client: every byte it printed goes out before the exit code. A
+    // frame in progress is finished before the stream stops (see `race`).
+    let (stop, mut stopped) = watch::channel(false);
     let down = async {
         let mut buf = vec![0u8; CHUNK];
         loop {
-            match output.read(&mut buf).await {
+            let read = tokio::select! {
+                biased;
+                _ = stopped.wait_for(|s| *s) => return End::Client,
+                r = output.read(&mut buf) => r,
+            };
+            match read {
                 Ok(0) => break,
                 Ok(n) => {
                     if write_frame(writer, FrameType::Data, &buf[..n])
@@ -265,11 +286,9 @@ pub(super) async fn serve<R: AsyncRead + Unpin>(
         }
         End::Target(exit_code(child.wait().await))
     };
-    let end = tokio::select! {
-        e = up => e,
-        e = down => e,
-        _ = closing.wait_for(|c| *c) => End::Stopping,
-    };
+    let end = race(up, down, stop, closing).await;
     // Ending early drops the child: adb is killed with it.
-    finish(end, writer).await;
+    if let Some(end) = end {
+        finish(end, writer).await;
+    }
 }

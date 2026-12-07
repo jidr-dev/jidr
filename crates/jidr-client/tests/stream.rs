@@ -343,4 +343,76 @@ mod remote {
             Err(e) => assert!(e.message.contains("mini"), "{e:?}"),
         }
     }
+
+    /// A server older than streams: it says hello and has no `stream.open`.
+    #[tokio::test]
+    async fn an_older_server_without_stream_open_is_a_daemon_stale_error() {
+        use jidr_core::rpc::PROTOCOL_VERSION;
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("old.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((conn, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let (r, mut w) = conn.into_split();
+                    let mut lines = BufReader::new(r).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let Ok(req) = serde_json::from_str::<serde_json::Value>(&line) else {
+                            continue;
+                        };
+                        let Some(id) = req.get("id") else { continue };
+                        let reply = if req["method"] == "hello" {
+                            json!({ "jsonrpc": "2.0", "id": id, "result": {
+                                "version": "0.11.0", "protocol": PROTOCOL_VERSION, "pid": 1
+                            }})
+                        } else {
+                            json!({ "jsonrpc": "2.0", "id": id, "error": {
+                                "code": -32601,
+                                "message": format!("unknown method {}", req["method"].as_str().unwrap_or_default())
+                            }})
+                        };
+                        if w.write_all(format!("{reply}\n").as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        let ssh = install_fake_ssh(
+            &tmp.path().join("bin"),
+            FakeSsh::Bridge {
+                socket: &socket,
+                first_line: Some(DIAL),
+                stop_file: None,
+            },
+        )
+        .unwrap();
+        let paths = JidrPaths::under(tmp.path().join("client"));
+        let mut hosts = Hosts::default();
+        hosts.add("old", "ssh://me@old.local").unwrap();
+        hosts.save(&paths).unwrap();
+        let opts = SshOptions {
+            program: Some(ssh),
+            ..Default::default()
+        };
+        let c = Client::connect_host_with(&paths, "old", "test", &opts)
+            .await
+            .unwrap();
+
+        let e = c.open_stream(adb_params("E")).await.unwrap_err();
+        assert_eq!(e.code, ErrorCode::DaemonStale, "{e:?}");
+        let data = e.data.unwrap();
+        assert_eq!(data["remote"], true);
+        assert_eq!(data["server_too_old"], true);
+        assert_eq!(data["command"], "stream.open");
+        assert_eq!(data["server_version"], "0.11.0");
+        assert_eq!(data["needs_version"], "0.12.0");
+    }
 }

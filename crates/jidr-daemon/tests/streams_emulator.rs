@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 use common::emulator::{Emu, name, test_image};
 use jidr_client::transport::{Reader, Writer, connect};
 use jidr_core::Endpoint;
-use jidr_core::stream::{ClosePayload, FrameType, read_frame, write_frame};
+#[cfg(unix)]
+use jidr_core::stream::ClosePayload;
+use jidr_core::stream::{FrameType, read_frame, write_frame};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -217,37 +219,41 @@ async fn an_adb_pipe_serves_a_second_adb_and_a_shell_pipe_runs_a_command() {
     acceptor.abort();
     assert_eq!(sdk.trim(), api, "getprop through the adb pipe");
 
-    // A shell pipe runs a command and closes with its exit code.
-    let mut p = Pipe::open(
-        &h.paths.endpoint(),
-        json!({
-            "kind": "pipe",
-            "target": "shell",
-            "device": dev,
-            "command": "getprop ro.build.version.sdk",
-        }),
-    )
-    .await;
-    let mut out = Vec::new();
-    let close = loop {
-        let frame = tokio::time::timeout(Duration::from_secs(60), read_frame(&mut p.reader))
-            .await
-            .expect("a frame or the end of the stream")
-            .unwrap()
-            .expect("a close frame before the end of the stream");
-        match frame.ty {
-            FrameType::Data => out.extend_from_slice(&frame.payload),
-            FrameType::Close => break ClosePayload::parse(&frame.payload).unwrap(),
-            _ => {}
-        }
-    };
-    assert_eq!(
-        String::from_utf8_lossy(&out).trim(),
-        api,
-        "shell pipe output"
-    );
-    assert_eq!(close.exit_code, Some(0), "{close:?}");
-    assert_eq!(close.error, None);
+    #[cfg(unix)]
+    {
+        // A shell pipe runs a command and closes with its exit code. A Windows
+        // daemon has no shell streams (`usage`).
+        let mut p = Pipe::open(
+            &h.paths.endpoint(),
+            json!({
+                "kind": "pipe",
+                "target": "shell",
+                "device": dev,
+                "command": "getprop ro.build.version.sdk",
+            }),
+        )
+        .await;
+        let mut out = Vec::new();
+        let close = loop {
+            let frame = tokio::time::timeout(Duration::from_secs(60), read_frame(&mut p.reader))
+                .await
+                .expect("a frame or the end of the stream")
+                .unwrap()
+                .expect("a close frame before the end of the stream");
+            match frame.ty {
+                FrameType::Data => out.extend_from_slice(&frame.payload),
+                FrameType::Close => break ClosePayload::parse(&frame.payload).unwrap(),
+                _ => {}
+            }
+        };
+        assert_eq!(
+            String::from_utf8_lossy(&out).trim(),
+            api,
+            "shell pipe output"
+        );
+        assert_eq!(close.exit_code, Some(0), "{close:?}");
+        assert_eq!(close.error, None);
+    }
 
     c.ok("device.stop", json!({ "device": dev })).await;
     c.ok("device.delete", json!({ "device": dev })).await;
