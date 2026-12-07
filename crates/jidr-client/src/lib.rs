@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use jidr_core::rpc::{EVENT_METHOD, Event, HelloResult, PROTOCOL_VERSION, Response, RpcError};
+use jidr_core::stream::StreamOpenParams;
 use jidr_core::{Endpoint, ErrorCode, JidrError, JidrPaths, JidrResult, Job, JobState, ResultExt};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -30,6 +31,7 @@ pub mod files;
 pub mod hosts;
 pub mod resolve;
 pub mod ssh;
+pub mod stream;
 pub mod transport;
 
 /// The client version sent in `hello`; must equal the daemon's.
@@ -161,6 +163,24 @@ pub struct Client {
     subs: Subscriptions,
     /// What `files` caches for this connection.
     files: files::FileState,
+    /// How this client connected, for [`open_stream`](Self::open_stream).
+    origin: Origin,
+}
+
+/// How a client reached its daemon: what a stream's own connection repeats.
+#[derive(Clone)]
+enum Origin {
+    Local {
+        endpoint: Endpoint,
+        client: String,
+    },
+    Remote {
+        paths: JidrPaths,
+        name: String,
+        target: hosts::SshTarget,
+        client: String,
+        opts: ssh::SshOptions,
+    },
 }
 
 impl std::fmt::Debug for Client {
@@ -352,7 +372,11 @@ impl Client {
         })?;
         let (events, _) = broadcast::channel(1024);
         let (r, w, hello) = Self::hello(r, w, client, false, &events).await?;
-        Ok(Self::start(r, w, hello, events, None))
+        let origin = Origin::Local {
+            endpoint: endpoint.clone(),
+            client: client.to_owned(),
+        };
+        Ok(Self::start(r, w, hello, events, None, origin))
     }
 
     /// Connects to the host `name` from `hosts.json` through `ssh ... jidr
@@ -382,6 +406,13 @@ impl Client {
             Err(e) if ssh::is_old_hello(&e) => return Err(ssh::server_too_old(name)),
             Err(e) => return Err(ssh.explain(e).await),
         };
+        let origin = Origin::Remote {
+            paths: paths.clone(),
+            name: name.to_owned(),
+            target: target.clone(),
+            client: client.to_owned(),
+            opts: opts.clone(),
+        };
         let setup = RemoteSetup {
             paths: paths.clone(),
             name: name.to_owned(),
@@ -390,7 +421,7 @@ impl Client {
             opts: opts.clone(),
             ssh,
         };
-        Ok(Self::start(r, w, hello, events, Some(setup)))
+        Ok(Self::start(r, w, hello, events, Some(setup), origin))
     }
 
     /// Says `hello` on a fresh connection.
@@ -416,6 +447,7 @@ impl Client {
         hello: HelloResult,
         events: broadcast::Sender<Event>,
         remote: Option<RemoteSetup>,
+        origin: Origin,
     ) -> Self {
         let pending: Pending = Arc::default();
         let writer: SharedWriter = Arc::new(Mutex::new(w));
@@ -466,7 +498,45 @@ impl Client {
             wait,
             subs,
             files: files::FileState::default(),
+            origin,
         }
+    }
+
+    /// Opens a stream (`stream.open`, D53) on a new connection to the daemon
+    /// this client talks to: the same endpoint, or for a remote host one more
+    /// `ssh ... jidr daemon dial` (a channel of the shared `ControlMaster`).
+    /// The stream never reconnects; this client's own connection is not used
+    /// and keeps answering calls. A refused `stream.open` comes back typed
+    /// (`not_found` for a stopped device, `usage` for bad params).
+    pub async fn open_stream(&self, params: StreamOpenParams) -> JidrResult<stream::Stream> {
+        let (events, _) = broadcast::channel(1);
+        let params = serde_json::to_value(params).ctx(ErrorCode::Unexpected, "encoding params")?;
+        let (hold, host, (mut r, mut w)) = match &self.origin {
+            Origin::Local { endpoint, client } => {
+                let (r, w) = transport::connect(endpoint).await.map_err(|e| {
+                    JidrError::unexpected(format!("no Jidr daemon at {endpoint}: {e}"))
+                })?;
+                let (r, w, _) = Self::hello(r, w, client, false, &events).await?;
+                (None, None, (r, w))
+            }
+            Origin::Remote {
+                paths,
+                name,
+                target,
+                client,
+                opts,
+            } => {
+                let (ssh, r, w) = ssh::Ssh::spawn(paths, name, target, opts)?;
+                match Self::hello(r, w, client, true, &events).await {
+                    Ok((r, w, _)) => (Some(ssh), Some(name.clone()), (r, w)),
+                    Err(e) if ssh::is_old_hello(&e) => return Err(ssh::server_too_old(name)),
+                    Err(e) => return Err(ssh.explain(e).await),
+                }
+            }
+        };
+        let opened = exchange(&mut r, &mut w, 2, "stream.open", params, &events).await?;
+        let info = serde_json::from_value(opened).ctx(ErrorCode::Unexpected, "bad stream.open")?;
+        Ok(stream::Stream::new(info, r, w, host, hold))
     }
 
     /// Whether this is a connection to a remote host (`connect_host`), whose
