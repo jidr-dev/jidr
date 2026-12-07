@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use jidr_core::{ImageRef, JidrPaths};
+use jidr_sdk::host::process::{self, Kill};
 use jidr_sdk::{AvdManager, AvdSpec, CopyMethod, Sdk, SdkSet, profiles};
 
 fn test_sdk() -> PathBuf {
@@ -194,25 +195,10 @@ impl Emu {
         panic!("{} did not boot within {within:?}", self.serial);
     }
 
-    /// Pids of the launcher and its QEMU child.
-    fn pids(&self) -> Vec<u32> {
-        let me = self.child.id();
-        let out = Command::new("pgrep")
-            .args(["-P", &me.to_string()])
-            .output()
-            .unwrap();
-        let mut v = vec![me];
-        v.extend(
-            String::from_utf8_lossy(&out.stdout)
-                .split_whitespace()
-                .filter_map(|p| p.parse::<u32>().ok()),
-        );
-        v
-    }
-
-    /// Every file the emulator processes hold open.
+    /// Every file the launcher and its QEMU child hold open (`lsof`: Unix only).
+    #[cfg(unix)]
     fn open_files(&self) -> String {
-        self.pids()
+        process::tree(self.child.id())
             .iter()
             .map(|p| {
                 Command::new("lsof")
@@ -227,10 +213,14 @@ impl Emu {
 
 impl Drop for Emu {
     fn drop(&mut self) {
-        for p in self.pids().into_iter().rev() {
-            let _ = Command::new("kill").args(["-9", &p.to_string()]).status();
-        }
+        let pids = process::tree(self.child.id());
+        process::terminate_tree(self.child.id(), Kill::Hard);
         let _ = self.child.wait();
+        // On Windows QEMU outlives its launcher and holds the AVD lock until it exits.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while pids.iter().any(|&p| process::alive(p)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 }
 
@@ -300,21 +290,26 @@ fn snapshot_clone_resumes_independently() {
     );
     let resumed = clone.wait_booted(Duration::from_secs(120));
     println!("clone resumed in {resumed:.1} s");
-    let files = clone.open_files();
-    let (src_dir, dst_dir) = (avds.dir(&src), avds.dir(&dst));
-    assert!(
-        !files.contains(&format!("{}/", src_dir.display())),
-        "the clone opened source files:\n{}",
-        files
-            .lines()
-            .filter(|l| l.contains(&src))
-            .collect::<Vec<_>>()
-            .join("\n")
-    );
-    assert!(
-        files.contains(&format!("{}/", dst_dir.display())),
-        "it uses its own disks"
-    );
+    // Windows has no `lsof`: the "its own disks" check is Unix only.
+    #[cfg(unix)]
+    {
+        let files = clone.open_files();
+        let src_dir = avds.dir(&src).join("");
+        let dst_dir = avds.dir(&dst).join("");
+        assert!(
+            !files.contains(&src_dir.display().to_string()),
+            "the clone opened source files:\n{}",
+            files
+                .lines()
+                .filter(|l| l.contains(&src))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        assert!(
+            files.contains(&dst_dir.display().to_string()),
+            "it uses its own disks"
+        );
+    }
     clone.adb(&["shell", "echo clone > /data/local/tmp/clone_marker"]);
     assert_eq!(
         clone.adb(&["shell", "cat /data/local/tmp/clone_marker"]),

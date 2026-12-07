@@ -686,16 +686,69 @@ fn rewrite_segment(value: &str, from: &str, to: &str) -> String {
     out
 }
 
-/// The emulator holds `hardware-qemu.ini.lock` (containing its pid) while
-/// running. The file stays behind after exit, so the pid must be alive.
+/// What `hardware-qemu.ini.lock` looked like on disk. The emulator's lock is a
+/// file holding its pid on macOS and Linux; its shape on Windows wasn't known
+/// when this was written, so a directory and a file another process holds open
+/// are handled too.
+enum LockProbe {
+    Missing,
+    /// A regular file and the result of reading it.
+    File(std::io::Result<Vec<u8>>),
+    /// A lock directory and the result of reading each file inside it.
+    Dir(Vec<std::io::Result<Vec<u8>>>),
+}
+
+/// The emulator holds `hardware-qemu.ini.lock` while running. A file or
+/// directory left behind after exit doesn't count: a pid in it must be alive.
 fn is_locked(dir: &Path) -> bool {
-    let Ok(bytes) = std::fs::read(dir.join("hardware-qemu.ini.lock")) else {
-        return false;
+    lock_held(probe_lock(&dir.join("hardware-qemu.ini.lock")), |pid| {
+        crate::host::process::alive(pid)
+    })
+}
+
+fn probe_lock(path: &Path) -> LockProbe {
+    // Metadata first: reading a directory as a file fails with
+    // `PermissionDenied` on Windows, which must not look like a held lock.
+    let Ok(meta) = std::fs::metadata(path) else {
+        return LockProbe::Missing;
     };
-    match lock_pid(&bytes) {
-        Some(pid) => crate::host::process::alive(pid),
-        // An empty or garbled lock can't name a live process.
-        None => false,
+    if !meta.is_dir() {
+        return LockProbe::File(std::fs::read(path));
+    }
+    // A handful of small files at most; anything bigger isn't a pid file.
+    let files = std::fs::read_dir(path)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .take(16)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .map(|e| std::fs::read(e.path()))
+        .collect();
+    LockProbe::Dir(files)
+}
+
+/// Whether a read error means another process has the file open (so the
+/// emulator holds it): `PermissionDenied`, or on Windows a sharing or lock
+/// violation (os errors 32 and 33).
+fn read_blocked_by_holder(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::PermissionDenied
+        || (cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33)))
+}
+
+/// The decision, free of the file system so every OS can test it. `alive` says
+/// whether a pid is a running process.
+fn lock_held(probe: LockProbe, alive: impl Fn(u32) -> bool) -> bool {
+    let one = |read: &std::io::Result<Vec<u8>>| match read {
+        Ok(bytes) => lock_pid(bytes).is_some_and(&alive),
+        // A stale lock is closed, so a read the holder blocks means a live one.
+        Err(e) => read_blocked_by_holder(e),
+    };
+    match probe {
+        LockProbe::Missing => false,
+        LockProbe::File(read) => one(&read),
+        // An empty lock directory (or one with no pid in it) can't name a
+        // live process: treated as stale, like an empty lock file.
+        LockProbe::Dir(files) => files.iter().any(one),
     }
 }
 
@@ -1147,6 +1200,50 @@ other.src.avd.like = /h/avd/src.avd.bak/x
         own.extend([0, 0, 0]);
         std::fs::write(&lock, own).unwrap();
         assert!(m.is_running("pad"), "live pid");
+    }
+
+    /// Regression (#50, D54): on Windows the second launch of a running AVD
+    /// reached the emulator (exit 1) instead of `Busy`, because the lock wasn't
+    /// seen. Every shape the lock can take is decided here, on every OS.
+    #[test]
+    fn lock_shapes() {
+        use std::io::{Error, ErrorKind};
+        let alive = |pid: u32| pid == 42;
+        let ok = |b: &[u8]| Ok(b.to_vec());
+        let denied = || Err(Error::from(ErrorKind::PermissionDenied));
+        // A file with a pid: the live pid locks, a dead one or none doesn't.
+        assert!(lock_held(LockProbe::File(ok(b"42\0\0")), alive));
+        assert!(!lock_held(LockProbe::File(ok(b"7\0")), alive));
+        assert!(!lock_held(LockProbe::File(ok(b"\0\0")), alive));
+        assert!(!lock_held(LockProbe::Missing, alive));
+        // A file the holder blocks: locked. Other errors: not.
+        assert!(lock_held(LockProbe::File(denied()), alive));
+        assert!(!lock_held(
+            LockProbe::File(Err(Error::from(ErrorKind::NotFound))),
+            alive
+        ));
+        // A directory: locked when a file inside names a live pid or is blocked.
+        assert!(lock_held(
+            LockProbe::Dir(vec![ok(b"junk"), ok(b"42")]),
+            alive
+        ));
+        assert!(lock_held(LockProbe::Dir(vec![denied()]), alive));
+        assert!(!lock_held(LockProbe::Dir(vec![ok(b"7")]), alive));
+        assert!(!lock_held(LockProbe::Dir(vec![]), alive), "empty dir");
+    }
+
+    #[test]
+    fn lock_directory_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = AvdManager::new(dir.path());
+        m.create(&spec("ld")).unwrap();
+        let lock = m.dir("ld").join("hardware-qemu.ini.lock");
+        std::fs::create_dir(&lock).unwrap();
+        assert!(!m.is_running("ld"), "empty lock directory");
+        std::fs::write(lock.join("pid"), b"999999").unwrap();
+        assert!(!m.is_running("ld"), "dead pid in a lock directory");
+        std::fs::write(lock.join("pid"), std::process::id().to_string()).unwrap();
+        assert!(m.is_running("ld"), "live pid in a lock directory");
     }
 
     #[test]

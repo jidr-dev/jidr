@@ -149,6 +149,9 @@ impl Conn {
             return r;
         }
         let job = self.ok("jobs.wait", json!({ "job": r["job"] })).await;
+        if job["state"] != "succeeded" {
+            jidr_backend::testing::print_log_tail(job["error"].get("data"));
+        }
         assert_eq!(job["state"], "succeeded", "{method} job: {job}");
         job["result"].clone()
     }
@@ -176,6 +179,9 @@ impl Conn {
             return r;
         }
         let job = self.wait_job(&r["job"]).await;
+        if job["state"] != "succeeded" {
+            jidr_backend::testing::print_log_tail(job["error"].get("data"));
+        }
         assert_eq!(job["state"], "succeeded", "{method} job: {job}");
         job["result"].clone()
     }

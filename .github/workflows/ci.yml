@@ -366,6 +366,130 @@ jobs:
           cargo nextest run --workspace --features emulator --no-tests=pass --test-threads 1
           --no-fail-fast --retries 1 -E '${{ matrix.shard.filter }}'
 
+  emulator-windows:
+    # Emulator integration tests on a hosted Windows runner, API 35 x86_64
+    # under WHPX with `-gpu swiftshader` (#50, D54). Non-required: it is not
+    # part of `emulator-gate`, so a red run here never blocks a merge.
+    # Skipped when only docs/site/Markdown change, like the Linux job.
+    #
+    # Three shards, written out (the Linux `rest` catch-all is not reused).
+    # Left out on purpose; docs/parity.md lists them:
+    #   cacert_emulator, agent_tasks, module_emulator, writable_emulator,
+    #   helper_emulator, media_emulator, player_emulator, identity_emulator,
+    #   and the widget binaries audio, gamepad, gps, proxy and widgets_emulator.
+    #
+    # No on-device helper and no fingerprint dex steps: nothing in these three
+    # shards uses them. The helper is started by `root.helper.status`,
+    # `identity.set` and `network.shaping.*` (helper_emulator and
+    # identity_emulator call them; none of the three shards does), and the
+    # dex only by the fingerprint widget (widgets_emulator). Neither is built
+    # on a Windows host (see the `windows-helper` job).
+    name: emulator tests (Windows WHPX, API 35, ${{ matrix.shard.name }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: windows-2025
+    # A cold MSVC build of the workspace with the emulator feature (10+ min,
+    # no cache on a first run), the SDK download (a few minutes), then each
+    # test boots a device in about 200 s under WHPX; the slowest shard has
+    # about a dozen boots, plus one retry for a flaky test. 90 minutes leaves
+    # room for all of that; tune it down from the first runs.
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - name: daemon
+            filter: binary(~pool_emulator) | binary(~budget_emulator) | binary(~hibernate_emulator) | binary(~resilience_emulator)
+          - name: root
+            filter: binary(~props_emulator) | binary(~magisk_emulator) | binary(~adb_emulator) | binary(~magisk_base_emulator)
+          - name: lifecycle
+            filter: binary(~launch_emulator) | binary(~avd_emulator) | binary(~snapshot_emulator)
+    steps:
+      - name: Allow long paths in the git checkout
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@v4
+      - name: "Put temp files on D:"
+        # Tests create their AVDs under %TEMP%. NTFS has no copy-on-write
+        # clones, so the pool tests copy whole AVDs (6+ GB each), and C: has
+        # ~27 GB free after the SDK, the image and the build while D: has
+        # ~220 GB. RUNNER_TEMP is on D:. The default %TEMP% is also the 8.3
+        # short path C:\Users\RUNNER~1\...; a short folder of our own avoids
+        # that and keeps socket, pipe and AVD paths short.
+        run: |
+          $tmp = Join-Path $env:RUNNER_TEMP 't'
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          "TEMP=$tmp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TMP=$tmp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "TEMP and TMP are now $tmp"
+      - name: Log free disk and memory
+        # Evidence only, never fails: NTFS has no copy-on-write clones, so the
+        # pool and base tests hold several full AVD copies under %TEMP% (D:
+        # after the step above), and three QEMUs need RAM.
+        run: |
+          Write-Host "TEMP=$env:TEMP"
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n='UsedGB';e={[math]::Round($_.Used/1GB,1)}}, @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}} | Out-String | Write-Host
+          $os = Get-CimInstance Win32_OperatingSystem
+          Write-Host ("Memory: {0} GB free of {1} GB" -f [math]::Round($os.FreePhysicalMemory/1MB,1), [math]::Round($os.TotalVisibleMemorySize/1MB,1))
+      - name: Install Rust (from rust-toolchain.toml)
+        run: rustup show active-toolchain; if ($LASTEXITCODE -ne 0) { rustup toolchain install }
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: ""
+      - name: Install emulator and x86_64 image (CI test context only)
+        # CI runners are a test context: licenses are accepted here for the
+        # ephemeral runner only. The product never accepts them for a user (D8).
+        # Google's servers drop the odd download, so retry before failing.
+        run: |
+          ("y`n" * 30) | sdkmanager --licenses | Out-Null
+          foreach ($attempt in 1..3) {
+            sdkmanager "platform-tools" "emulator" "system-images;android-35;google_apis;x86_64"
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($attempt -eq 3) { exit 1 }
+            Write-Host "::warning::sdkmanager download failed (attempt $attempt of 3), retrying"
+            Start-Sleep -Seconds (20 * $attempt)
+          }
+          $sdk = $env:ANDROID_SDK_ROOT
+          "$sdk\platform-tools" >> $env:GITHUB_PATH
+          "$sdk\emulator" >> $env:GITHUB_PATH
+      - name: Check WHPX acceleration
+        # Fail the job here, not twelve boots later, if the runner has no
+        # hypervisor the emulator can use.
+        run: |
+          $out = (& "$env:ANDROID_SDK_ROOT\emulator\emulator.exe" -accel-check 2>&1) -join "`n"
+          Write-Host $out
+          if ($out -notmatch 'WHPX\(' -or $out -notmatch 'is installed and usable') {
+            Write-Host "::error::emulator -accel-check did not report a usable WHPX"
+            exit 1
+          }
+      - name: Build the tests' fake tools once (jidr-fake-tool)
+        # Without JIDR_FAKE_TOOL, jidr-testkit builds it in every test process.
+        run: |
+          cargo build -p jidr-fake-tool --locked
+          "JIDR_FAKE_TOOL=$PWD\target\debug\jidr-fake-tool.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Emulator tests
+        # Only this shard's tests, all of which boot a device. No GPU variable:
+        # `jidr_backend::default_gpu()` picks swiftshader when no display
+        # variable is set, which is the case on the runner. `--retries 1`
+        # because the emulator occasionally dies while booting; a test that
+        # passes on the retry is reported as FLAKY in the log.
+        env:
+          JIDR_TEST_SDK: ${{ env.ANDROID_SDK_ROOT }}
+          JIDR_TEST_IMAGE: system-images;android-35;google_apis;x86_64
+          JIDR_TEST_API: "35"
+        run: >-
+          cargo nextest run --workspace --features emulator --no-tests=pass --test-threads 1
+          --no-fail-fast --retries 1 -E '${{ matrix.shard.filter }}'
+
   emulator-gate:
     # Branch protection requires one "emulator tests (Linux KVM, API N)" check
     # per API level. The emulator job is sharded (its checks carry a shard
