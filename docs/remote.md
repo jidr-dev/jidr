@@ -33,13 +33,17 @@ The service runs the absolute path of the `jidr` you ran `install` with, so inst
 
 `install` writes the systemd user unit `~/.config/systemd/user/jidr.service`, runs `systemctl --user enable --now jidr.service` and `loginctl enable-linger`, so the daemon runs at boot without anyone logged in. It warns when your user isn't in the `kvm` group; add it (`sudo usermod -aG kvm $USER`) and log in again, since emulators need KVM. `uninstall` disables the unit and removes the file; it leaves lingering on, because other services of yours may use it (`loginctl disable-linger` turns it off).
 
-<!-- GATE0A: confirm on the Linux AWS box with KVM that the user unit starts at boot with lingering on, that the daemon answers over `ssh <host> jidr daemon dial`, and that an emulator boots; record the instance type and image here -->
+Gate 0a (2026-12-07) ran on an AWS `m8i.2xlarge` in `eu-central-1` (Ubuntu 24.04, 8 vCPU, KVM inside the EC2 VM, so nested virtualization): the daemon answered over `ssh <host> jidr daemon dial`, and an API 33 `google_apis` `x86_64` emulator booted under `-gpu swiftshader` in 39 s. That run used a debug build linked into `/usr/local/bin` and the daemon `dial` started itself, not the `jidr.service` unit. Not checked yet: that the unit starts at boot with lingering on, and the Linux release tarball.
+
+**`jidr` on the ssh `PATH`.** A non-interactive `ssh <host> jidr daemon dial` uses the server's default `PATH`, not your shell's. On Ubuntu `/usr/local/bin` is on it (gate 0a used it); `~/.local/bin` and `~/.cargo/bin` were not checked. If `jidr` lives elsewhere, `jidr server install` warns and `jidr remote add` fails with `no_jidr`. Either add the folder in `~/.bashrc` (above the early return that Debian's default file has for non-interactive shells), or put the absolute path in the key's forced command (see [the `authorized_keys` line](#the-authorized_keys-line)).
 
 ### macOS
 
-`install` writes the LaunchAgent `~/Library/LaunchAgents/ly.jidr.daemon.plist` (`RunAtLoad` and `KeepAlive`, so launchd starts the daemon when you log in and restarts it if it stops) and loads it with `launchctl bootstrap gui/<uid>`, where `<uid>` is the owner of your home directory. An agent belongs to a user's GUI session, and that is the point: the iOS simulator and its input runner are meant to be started from that session. `uninstall` runs `launchctl bootout` and removes the plist.
+`install` writes the LaunchAgent `~/Library/LaunchAgents/ly.jidr.daemon.plist` (`RunAtLoad` and `KeepAlive`, so launchd starts the daemon when you log in and restarts it if it stops) and loads it with `launchctl bootstrap gui/<uid>`, where `<uid>` is the owner of your home directory. An agent belongs to a user's GUI session: the iOS simulator and its input runner are meant to be started from that session. `uninstall` runs `launchctl bootout` and removes the plist.
 
-<!-- GATE0A: state here what the gate 0a spike measured: whether a simulator boots and the XCTest runner taps from the LaunchAgent, and what happens from a bare SSH session; do not state either until it is recorded -->
+You need the agent when nobody is logged in: it starts the daemon at login and keeps it alive. Gate 0a (2026-12-07, an M1 Pro MacBook over `ssh localhost`, Xcode 27.1, iOS 26.1 simulator) found that a daemon started from a bare SSH session, with no LaunchAgent, also booted simulators and tapped while its owner was logged in at the console: the simulator service runs in the owner's GUI session and any session of the same user reaches it. With the agent, `dial` kickstarted `ly.jidr.daemon`, a simulator was created and booted in 98 s, and taps worked. That run used a hand-made plist, not `jidr server install`. **The same with nobody logged in is untested** (gate 0b, an EC2 Mac; GAPS N10).
+
+**`jidr` on the ssh `PATH`.** Over a non-interactive `ssh`, macOS's `PATH` is `/usr/bin:/bin:/usr/sbin:/sbin`, so Homebrew's `/opt/homebrew/bin/jidr` is not found by `ssh <host> jidr daemon dial` (`jidr remote add` fails with `no_jidr`). `jidr server install` warns when the folder of the `jidr` it installs isn't on that `PATH`. Either add it in `~/.zshenv` (`export PATH="/opt/homebrew/bin:$PATH"`), or put the absolute path in the key's forced command (see [the `authorized_keys` line](#the-authorized_keys-line)).
 
 Two Mac settings decide whether the server comes back by itself after a restart, and `install` warns about each:
 
@@ -48,9 +52,7 @@ Two Mac settings decide whether the server comes back by itself after a restart,
 
 `jidr server status` shows `Warning:` when the daemon has no GUI session.
 
-This setup is untested on a headless Mac until the EC2 Mac check; the steps above follow how launchd and the simulator tools are documented to work, not a run on such a machine.
-
-<!-- GATE0A: replace the paragraph above with the result of the EC2 Mac check (GAPS N10) once it has been run: what worked headless, what needed a console login -->
+This setup is **not checked yet** on a Mac with nobody logged in, with `-gpu host` and no display, or on an EC2 Mac (gate 0b, GAPS N10): the steps above follow how launchd and the simulator tools are documented to work, not a run on such a machine.
 
 ### How `install` and `dial` work together
 
@@ -64,10 +66,10 @@ Clients reach the server by running `jidr daemon dial` over `ssh`. When a daemon
 Give each client a key that can only run `jidr daemon dial`. In the server user's `~/.ssh/authorized_keys`:
 
 ```
-command="jidr daemon dial",restrict ssh-ed25519 AAAA… me@laptop
+command="/opt/homebrew/bin/jidr daemon dial",restrict ssh-ed25519 AAAA… me@laptop
 ```
 
-`restrict` turns off port, agent and X11 forwarding, a pty and `~/.ssh/rc`; `command=` makes every login run the bridge whatever the client asks for. `jidr` must be found by the server user's `ssh` environment; if it isn't on that `PATH`, put its absolute path in the line. The server confines a remote connection to its transfers folder, and this key is what makes that confinement hold: a full login could run `jidr` on the server without it.
+Use the absolute path of the `jidr` the service runs (here a Homebrew install on a Mac; `/usr/local/bin/jidr` on Linux). `restrict` turns off port, agent and X11 forwarding, a pty and `~/.ssh/rc`; `command=` makes every login run the bridge whatever the client asks for. The absolute path also avoids the ssh `PATH` problem above: over a non-interactive `ssh`, macOS's `PATH` is `/usr/bin:/bin:/usr/sbin:/sbin` and doesn't include `/opt/homebrew/bin`. The server confines a remote connection to its transfers folder, and this key is what makes that confinement hold: a full login could run `jidr` on the server without it.
 
 ### Tailscale, not open ports
 
@@ -162,20 +164,67 @@ The server's confinement also isn't a boundary on a Mac with Xcode (see above).
 
 ## What gate 0a measured
 
-Gate 0a is a hands-on check of this design on real machines: a Linux AWS machine with KVM and a Mac reached over `ssh localhost`. **It has not been recorded yet, so this guide states no timing, speed or compatibility from it.** The sections below get their results when it is.
+Gate 0a (2026-12-07) is a hands-on check of this design on two real servers, using the merged code (`jidr 0.11.0`, debug builds). Every figure below is from that run.
+
+- **Linux server:** an AWS `m8i.2xlarge` (`eu-central-1`, 8 vCPU, 30.8 GB, Ubuntu 24.04), API 33 `google_apis` `x86_64`, `-gpu swiftshader`, 1080x2400. The box runs KVM inside an EC2 VM (nested virtualization) and renders in software, so its boot and CPU figures are an **upper bound**: bare metal or a machine with a GPU should do better.
+- **Mac server:** an M1 Pro MacBook (16 GB, Apple Silicon), reached over `ssh localhost`, Xcode 27.1, an API 35 `google_apis` `arm64-v8a` emulator (`-gpu host`) and an iPhone 17 Pro simulator on iOS 26.1.
+- **Client:** the same MacBook, to the Linux box over the internet (about 55 to 60 ms per round trip).
+
+### Emulator boot
+
+| Server | Result |
+|---|---|
+| Linux box | first cold boot 39 s (`device start`, `-gpu swiftshader`) |
+| Mac | `device start` 32 s |
 
 ### Per-call overhead
 
-<!-- GATE0A: per-call overhead of a command over ssh, with and without ControlMaster; record the ssh version, the client and server machines, and how the number was measured -->
+Measured with a small probe that sent 100 to 200 `daemon.status` calls over `ssh` with `ControlMaster`, against the same calls on the daemon's socket.
+
+| Path | Extra time per call |
+|---|---|
+| loopback `ssh` on the Linux box | +0.17 ms |
+| `ssh localhost` on the Mac | +0.5 ms |
+| laptop to the AWS box | about 60 ms per call, about one round trip |
+
+Connecting to the AWS box took 1.04 s with a new `ControlMaster` and 230 to 270 ms with a warm one. `jidr --host box device list` took 1.36 s cold and 0.38 to 0.45 s warm.
 
 ### Upload speed
 
-<!-- GATE0A: speed of uploading a 100 MB file through `jidr --host <name> install` or `push`; record the link, the machines and the method -->
+100 MB of random bytes, sent in 1 MiB base64 chunks.
 
-### Simulators
+| Path | Upload | Download |
+|---|---|---|
+| over `ssh` on the Linux box (loopback, the stand-in for a LAN) | 30.6 MB/s | 31.9 MB/s |
+| over `ssh localhost` on the Mac | 14.2 MB/s | 15.5 MB/s |
+| laptop to the AWS box, `jidr --host box push` | 1.10 MB/s | |
+| laptop to the AWS box, `jidr --host box pull` | | 3.3 MB/s |
 
-<!-- GATE0A: simulator boot from the LaunchAgent compared with a bare SSH session, and whether the XCTest runner taps in each; this repeats the Mac claim above, so record it once and link it -->
+Over the internet an upload runs at about half the raw `ssh` rate (2.1 MB/s with `cat`): base64 adds a third, and each 1 MiB chunk waits one round trip for its answer before the next is sent. On a fast local link neither matters. Pulled files were byte-identical.
+
+### Simulators (Mac)
+
+- **From the LaunchAgent:** with a hand-made plist, the first `dial` ran `launchctl kickstart gui/<uid>/ly.jidr.daemon` and launchd started the daemon. `sim create ... --boot` took 98 s. The first `sim tap` took 95 s because it builds the XCTest runner for this Xcode; later taps took 1 to 6 s. Taps were checked on screenshots.
+- **From a bare SSH session** (no agent; the daemon was started by `dial` itself): boot and taps worked too, while the owner was logged in at the console. With nobody logged in this is **not checked yet** (see [macOS](#macos)).
+- **Units:** `sim tap` takes pixels, the same units as the FRAME (PX) column of `sim tree`. Taps given in points land in the wrong place.
 
 ### End to end
 
-<!-- GATE0A: install, tap, screenshot and pull end to end on the Linux AWS box with KVM and on the Mac (`ssh localhost`); record the images, API levels and what failed -->
+Install an APK, tap, take a screenshot and pull a file worked on both servers.
+
+| Step on the Linux box (CLI on the laptop with `--host`) | Time |
+|---|---|
+| `install` of an 8.5 KB APK | 1.23 s |
+| `input tap` | 0.49 s |
+| screenshot (1080x2400 PNG, 1.8 MB, downloaded) | 1.90 s |
+
+On the Mac server, with an Android emulator: `install` 3.13 s, `input tap` 0.32 s, `push` of 100 MB 12.2 s and `pull` 8.4 s. On the simulator only tap and screenshot were run; `sim install`, `push` and `pull` were not.
+
+### Not checked yet
+
+Don't rely on any of these until a later check records them:
+
+- The Linux release tarball, and `jidr server install` itself on a real server (gate 0a used a debug build, a hand-made plist and the daemon `dial` started).
+- A real two-machine LAN: loopback `ssh` on each server stood in for it.
+- A Mac with nobody logged in, `-gpu host` with no display, and an EC2 Mac (gate 0b, GAPS N10).
+- A Linux `~/.local/bin` or `~/.cargo/bin` on the ssh `PATH`.
