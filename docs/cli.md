@@ -29,7 +29,7 @@ You need:
 - an x86_64 machine with glibc 2.35 or later (Ubuntu 22.04, Debian 12, Fedora 36 or newer);
 - KVM (see below);
 - about 10 GB of free disk space for the SDK and one system image;
-- for the app, a desktop session (X11 or Wayland). File pickers use the XDG desktop portal (`xdg-desktop-portal` and your desktop's backend), and "type a path" prompts use `zenity` or `kdialog`.
+- for the app, a desktop session (X11 or Wayland). File pickers use the XDG desktop portal (`xdg-desktop-portal` and your desktop's backend).
 
 The [latest release](https://github.com/jidr-dev/jidr/releases/latest) has three packages, each with a `.sha256`:
 
@@ -110,9 +110,9 @@ The zip isn't signed, so SmartScreen may say "Windows protected your PC" the fir
 
 **Hypervisor.** The emulator needs the Windows Hypervisor Platform. `jidr doctor` and `jidr sdk status` report `"hypervisor": true` once it works, or say what to fix in `hypervisor_problem`. Jidr never changes Windows settings for you.
 
-**SDK and images.** Jidr's own SDK is in `%LOCALAPPDATA%\Jidr\data\sdk` (devices and other data are next to it in `%LOCALAPPDATA%\Jidr\data`), downloads are cached in `%LOCALAPPDATA%\Jidr\cache`, and logs are in `%LOCALAPPDATA%\Jidr\logs`. Android Studio's SDK (`%LOCALAPPDATA%\Android\Sdk`) is only read, never written (D3). Images are x86_64 (`--image 35`). Devices render in software (`-gpu swiftshader`) on Windows for now, so they need no GL drivers.
+**SDK and images.** Jidr's own SDK is in `%LOCALAPPDATA%\Jidr\data\sdk` (devices and other data are next to it in `%LOCALAPPDATA%\Jidr\data`), downloads are cached in `%LOCALAPPDATA%\Jidr\cache`, and logs are in `%LOCALAPPDATA%\Jidr\logs`. Android Studio's SDK (`%LOCALAPPDATA%\Android\Sdk`) is only read, never written (D3). Images are x86_64 (`--image 35`). In a Windows desktop session (console or Remote Desktop, `SESSIONNAME` set) devices use the host GPU (`-gpu host`) and fall back to `swiftshader` once if it fails; without a session, and on CI (`CI` or `GITHUB_ACTIONS` set), they render in software (`-gpu swiftshader`) and need no GL drivers.
 
-**What's different from the Mac.** iOS simulators need a Mac: `jidr sim` commands are there but fail with an `sdk` error, because there are no simulators to list. Game controllers aren't on Windows yet: `jidr gamepad` fails with a `usage` error. Screen recordings of a device (`jidr record`, `media.record`) are WebM, as on Linux (D55). `jidr mcp` is `jidr.exe mcp`; see [mcp.md](mcp.md) for Claude Code's and Claude Desktop's setup.
+**What's different from the Mac.** iOS simulators need a Mac: `jidr sim` commands are there but fail with an `sdk` error, because there are no simulators to list. Game controllers work through XInput, so only Xbox-compatible controllers are seen, and the Guide button isn't read (`jidr gamepad`, not yet tried with a physical controller). Screen recordings of a device (`jidr record`, `media.record`) are WebM, as on Linux (D55). `jidr mcp` is `jidr.exe mcp`; see [mcp.md](mcp.md) for Claude Code's and Claude Desktop's setup.
 
 ## Commands
 
@@ -159,7 +159,7 @@ The zip isn't signed, so SmartScreen may say "Windows protected your PC" the fir
 | `audio inject <name> <file> [--loop] [--rate Hz [--channels 1\|2]] [--no-wait]`, `audio stop <name>` | Play a WAV as the device's microphone (widgets provider, `audio.*`); `--rate` reads the file as headerless 16-bit PCM. See [Microphone](#microphone). |
 | `input tap <name> <x> <y>`, `input swipe <name> <x1> <y1> <x2> <y2> [--ms N]`, `input text <name> <text>`, `input key <name> <key>` | Input on a running device in screen pixels (`input.*`, `key.press`), as `phone tap` and the others do for phones; `input screen <name>` prints the screen size with the current rotation applied, the space these coordinates use. Keys as `back`, `home`, `recents`, `power`, `volume_up`, `enter` or a W3C name; text is printable ASCII. |
 | `input tree <name>` | The UI hierarchy as uiautomator XML (`ui.dump`): `text`, `resource-id` and `bounds` to find what to tap. |
-| `gamepad list`, `gamepad connect <name> [--controller ID] [--no-wait]`, `gamepad disconnect <name>` | Drive a running device with a game controller connected to this Mac (widgets provider, `input.gamepad.*`). See [Game controller](#game-controller). |
+| `gamepad list`, `gamepad connect <name> [--controller ID] [--no-wait]`, `gamepad disconnect <name>` | Drive a running device with a game controller connected to this computer (widgets provider, `input.gamepad.*`). See [Game controller](#game-controller). |
 | `jobs list [--all]`, `jobs wait <job>`, `jobs cancel <job>` | Long-running operations. |
 | `commands` | Every protocol command (what the GUI and MCP see). |
 | `call <method> [params-json]` | Call any protocol command directly, e.g. `jidr call device.start '{"device":"Phone","cold_boot":true}'`. Follows jobs. |
@@ -311,16 +311,16 @@ Jidr streams the file over the emulator's gRPC `injectAudio`. WAV files can be 8
 
 ## Game controller
 
-Play a game on the device with a controller connected to this Mac (USB or Bluetooth: Xbox, PlayStation, Switch Pro and others macOS sees):
+Play a game on the device with a controller connected to this computer (USB or Bluetooth: Xbox, PlayStation, Switch Pro and others macOS sees):
 
 ```bash
-jidr gamepad list                      # the controllers on this Mac, with their ids
+jidr gamepad list                      # the controllers on this computer, with their ids
 jidr gamepad connect Phone             # the first controller drives Phone until Ctrl-C
 jidr gamepad connect Phone --controller 1 --no-wait
 jidr gamepad disconnect Phone
 ```
 
-The device sees a USB Xbox 360 controller, whatever you hold: Android loads its stock key layout for it, and games read the left and right sticks, both triggers, the D-pad, A/B/X/Y, the bumpers, Back, Start, Guide and the stick clicks. Jidr adds that controller with Android's own `hid` command over `adb shell`, which needs no root, and replays every button and stick change into it. Disconnecting (or Ctrl-C) removes it from the device. One controller per device; a second `gamepad connect` exits 4. The job also ends when the controller is switched off or unplugged, or the device stops. Rumble isn't sent back to the controller. Reading controllers works on macOS and Linux. On Linux the controller's `/dev/input/event*` device must be readable by your user, which desktop sessions grant to the logged-in user.
+The device sees a USB Xbox 360 controller, whatever you hold: Android loads its stock key layout for it, and games read the left and right sticks, both triggers, the D-pad, A/B/X/Y, the bumpers, Back, Start, Guide and the stick clicks. Jidr adds that controller with Android's own `hid` command over `adb shell`, which needs no root, and replays every button and stick change into it. Disconnecting (or Ctrl-C) removes it from the device. One controller per device; a second `gamepad connect` exits 4. The job also ends when the controller is switched off or unplugged, or the device stops. Rumble isn't sent back to the controller. Reading controllers works on macOS, Linux and Windows. On Windows only XInput (Xbox-compatible) controllers are seen and the Guide button isn't read; DualShock, DualSense and generic HID pads don't show up. On Linux the controller's `/dev/input/event*` device must be readable by your user, which desktop sessions grant to the logged-in user.
 
 ## Phones
 

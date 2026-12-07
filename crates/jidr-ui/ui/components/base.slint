@@ -458,6 +458,8 @@ export component TextField inherits Rectangle {
     border-color: (input.has-focus || focused-look) ? Theme.focus-ring : Theme.border-strong;
     background: Theme.surface-control;
     property <length> unit-w: unit != "" ? u.preferred-width + 8px : 0px;
+    /// Gives the text input the keyboard focus.
+    public function grab-focus() { input.focus(); }
     input := TextInput {
         x: Theme.rtl ? 10px + unit-w : 10px;
         width: parent.width - 20px - unit-w;

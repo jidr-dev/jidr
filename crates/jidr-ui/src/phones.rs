@@ -81,6 +81,18 @@ pub fn wire(ctx: &Rc<Ctx>) {
 
     let c = ctx.clone();
     app.on_phone_pointer(move |kind, x, y| pointer(&c, kind, x, y));
+
+    // The sheet stays open for a blank path.
+    let c = ctx.clone();
+    app.on_pull_submit(move |path| {
+        if pull_target(&path).is_none() {
+            return false;
+        }
+        let serial = c.app.get_pull_serial().to_string();
+        c.app.set_pull_open(false);
+        pull_from(&c, &serial, &path);
+        true
+    });
 }
 
 /// Starts or stops the frame loop to match the view (UI thread).
@@ -399,22 +411,59 @@ fn push(ctx: &Rc<Ctx>, serial: &str, file: PathBuf) {
     );
 }
 
-fn pull(ctx: &Rc<Ctx>, serial: &str) {
-    let remote =
-        match crate::desktop::ask_text("Path of the file on the phone", "/sdcard/Download/") {
-            Ok(Some(r)) => r,
-            Ok(None) => return,
-            Err(e) => {
-                toast(&ctx.app.as_weak(), e);
-                return;
-            }
-        };
+/// What the path prompts start with.
+const PULL_DEFAULT: &str = "/sdcard/Download/";
+
+/// The trimmed path on the phone and the file name to suggest for it, with
+/// the characters Windows forbids in file names (`<>:"/\|?*`, controls)
+/// replaced by `_`; `None` for an empty or blank path.
+fn pull_target(input: &str) -> Option<(&str, String)> {
+    let remote = input.trim();
+    if remote.is_empty() {
+        return None;
+    }
     let base = remote
         .rsplit('/')
         .next()
         .filter(|b| !b.is_empty())
-        .unwrap_or("file");
-    let Some(local) = save_as(base) else { return };
+        .unwrap_or("file")
+        .replace(
+            |c: char| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '\\' | '|' | '?' | '*'),
+            "_",
+        );
+    Some((remote, base))
+}
+
+/// Asks for the path with macOS's native text dialog.
+#[cfg(target_os = "macos")]
+fn pull(ctx: &Rc<Ctx>, serial: &str) {
+    let Some(path) = crate::desktop::ask_text(&tr!("Path of the file on the phone"), PULL_DEFAULT)
+    else {
+        return;
+    };
+    pull_from(ctx, serial, &path);
+}
+
+/// Asks for the path with the in-app sheet; `pull-submit` carries on.
+#[cfg(not(target_os = "macos"))]
+fn pull(ctx: &Rc<Ctx>, serial: &str) {
+    let name = selected(ctx)
+        .map(|p| p.display_name().to_string())
+        .unwrap_or_default();
+    let app = &ctx.app;
+    app.set_pull_serial(serial.into());
+    app.set_pull_name(name.into());
+    app.set_pull_path(PULL_DEFAULT.into());
+    app.set_pull_open(true);
+}
+
+/// Picks where to save, then pulls `input` from the phone `serial`.
+/// A blank path does nothing.
+fn pull_from(ctx: &Rc<Ctx>, serial: &str, input: &str) {
+    let Some((remote, base)) = pull_target(input) else {
+        return;
+    };
+    let Some(local) = save_as(&base) else { return };
     let w = ctx.app.as_weak();
     ctx.bridge.call(
         "physical.pull",
@@ -546,6 +595,25 @@ mod tests {
             Gesture::Tap(1079, 0),
             "clamped to the screen"
         );
+    }
+
+    #[test]
+    fn a_pull_path_is_trimmed_and_named_by_its_last_part() {
+        assert_eq!(
+            pull_target("  /sdcard/DCIM/a.jpg \n"),
+            Some(("/sdcard/DCIM/a.jpg", "a.jpg".to_string()))
+        );
+        assert_eq!(
+            pull_target("/sdcard/Download/"),
+            Some(("/sdcard/Download/", "file".to_string()))
+        );
+        assert_eq!(pull_target("a.txt"), Some(("a.txt", "a.txt".to_string())));
+        assert_eq!(
+            pull_target("/sdcard/Screenshot 10:41:02?*.png").map(|t| t.1),
+            Some("Screenshot 10_41_02__.png".to_string())
+        );
+        assert_eq!(pull_target(""), None);
+        assert_eq!(pull_target(" \t "), None);
     }
 
     #[test]

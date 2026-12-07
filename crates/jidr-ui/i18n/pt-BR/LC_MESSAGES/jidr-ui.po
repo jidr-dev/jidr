@@ -29,10 +29,6 @@ msgstr "Conectando ao daemon…"
 msgid "Reconnecting to the daemon…"
 msgstr "Reconectando ao daemon…"
 
-#: src/desktop.rs
-msgid "Install zenity or kdialog to type a path here"
-msgstr "Instale o zenity ou o kdialog para digitar um caminho aqui"
-
 #: src/device_form/mod.rs src/wizard/mod.rs
 msgid "Installed · {}"
 msgstr "Instalado · {}"
@@ -581,6 +577,10 @@ msgid "Appearance"
 msgstr "Aparência"
 
 #: src/phones.rs
+msgid "Path of the file on the phone"
+msgstr "Caminho do arquivo no celular"
+
+#: src/phones.rs
 msgid "Couldn't open a terminal; run: {}"
 msgstr "Não foi possível abrir um terminal; execute: {}"
 
@@ -852,7 +852,7 @@ msgstr "Salvando…"
 msgid "Save"
 msgstr "Salvar"
 
-#: src/root/props/props.slint src/root/root.slint ui/device_form.slint ui/forms.slint ui/snapshots.slint ui/wizard.slint
+#: src/root/props/props.slint src/root/root.slint ui/device_form.slint ui/forms.slint ui/phones.slint ui/snapshots.slint ui/wizard.slint
 msgid "Cancel"
 msgstr "Cancelar"
 
@@ -2013,6 +2013,18 @@ msgstr "Conectando à tela…"
 #: ui/phones.slint
 msgid "Recording… press the record button again to save it"
 msgstr "Gravando… pressione o botão de gravar de novo para salvar"
+
+#: ui/phones.slint
+msgid "Pull a file from {}"
+msgstr "Copiar um arquivo de {}"
+
+#: ui/phones.slint
+msgid "Path on the phone"
+msgstr "Caminho no celular"
+
+#: ui/phones.slint
+msgid "Pull"
+msgstr "Copiar"
 
 #: ui/player.slint
 msgid "Filter tag, pid or text"

@@ -12,6 +12,7 @@ pub mod grpc;
 pub mod ports;
 pub mod testing;
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -108,17 +109,41 @@ pub fn valid_camera(v: &str) -> bool {
 pub const SOFTWARE_GPU: &str = "swiftshader";
 
 /// The `-gpu` mode used when a launch doesn't pick one: [`gpu_for`] this
-/// host, with a display when `DISPLAY` or `WAYLAND_DISPLAY` is set.
+/// host, with a display as [`has_display`] reads it from the environment.
 pub fn default_gpu() -> &'static str {
-    let display = ["DISPLAY", "WAYLAND_DISPLAY"]
-        .iter()
-        .any(|v| std::env::var_os(v).is_some_and(|s| !s.is_empty()));
+    let display = has_display(std::env::consts::OS, |v| std::env::var_os(v));
     gpu_for(std::env::consts::OS, display)
 }
 
-/// `host` on macOS (ADR-0001) and on desktops with a display, where the
-/// GPU drivers are real; [`SOFTWARE_GPU`] on headless hosts such as
-/// servers and CI. A `host` launch that fails on the GPU is retried once
+/// Whether this host is a desktop with a display, read through `lookup`
+/// (the environment, in [`default_gpu`]).
+///
+/// On Windows that is an interactive session: `SESSIONNAME` is `Console`
+/// at the desk and `RDP-Tcp#<n>` over Remote Desktop, and is not set in a
+/// service session. `CI` and `GITHUB_ACTIONS` (GitHub sets both on every
+/// hosted runner) rule it out whatever `SESSIONNAME` says, so a CI runner
+/// never gets `host` by mistake; a value of `0` or `false` (any case) counts
+/// as unset. Elsewhere it is `DISPLAY` or
+/// `WAYLAND_DISPLAY`.
+pub fn has_display(os: &str, lookup: impl Fn(&str) -> Option<OsString>) -> bool {
+    let set = |v: &str| lookup(v).is_some_and(|s| !s.is_empty());
+    if os == "windows" {
+        let ci = |v: &str| {
+            lookup(v).is_some_and(|s| {
+                let s = s.to_string_lossy();
+                let s = s.trim();
+                !s.is_empty() && s != "0" && !s.eq_ignore_ascii_case("false")
+            })
+        };
+        set("SESSIONNAME") && !ci("CI") && !ci("GITHUB_ACTIONS")
+    } else {
+        set("DISPLAY") || set("WAYLAND_DISPLAY")
+    }
+}
+
+/// `host` on macOS (ADR-0001) and on desktops with a display (Linux, and
+/// Windows in an interactive session), where the GPU drivers are real;
+/// [`SOFTWARE_GPU`] on headless hosts such as servers and CI. A `host` launch that fails on the GPU is retried once
 /// in software (D55).
 pub fn gpu_for(os: &str, display: bool) -> &'static str {
     if os == "macos" || display {
@@ -274,6 +299,75 @@ mod tests {
             }
         }
         assert!(!default_gpu().contains("indirect"));
+    }
+
+    fn env<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
+        move |k| {
+            vars.iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| OsString::from(v))
+        }
+    }
+
+    fn gpu_in(os: &str, vars: &[(&str, &str)]) -> &'static str {
+        gpu_for(os, has_display(os, env(vars)))
+    }
+
+    /// D54 / GAPS Q4: an interactive Windows desktop gets the host GPU.
+    #[test]
+    fn gpu_windows_console_session_is_host() {
+        assert_eq!(gpu_in("windows", &[("SESSIONNAME", "Console")]), "host");
+    }
+
+    #[test]
+    fn gpu_windows_rdp_session_is_host() {
+        assert_eq!(gpu_in("windows", &[("SESSIONNAME", "RDP-Tcp#3")]), "host");
+    }
+
+    #[test]
+    fn gpu_windows_without_a_session_is_software() {
+        assert_eq!(gpu_in("windows", &[]), SOFTWARE_GPU);
+        assert_eq!(gpu_in("windows", &[("SESSIONNAME", "")]), SOFTWARE_GPU);
+        // Unix display variables mean nothing on Windows.
+        assert_eq!(gpu_in("windows", &[("DISPLAY", ":0")]), SOFTWARE_GPU);
+    }
+
+    /// The CI runner must never get `host`, even if it had a session name.
+    #[test]
+    fn gpu_windows_ci_is_software_even_with_a_session() {
+        for guard in [("CI", "true"), ("GITHUB_ACTIONS", "true")] {
+            assert_eq!(
+                gpu_in("windows", &[("SESSIONNAME", "Console"), guard]),
+                SOFTWARE_GPU
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_windows_ci_false_or_zero_is_not_ci() {
+        for off in ["false", "FALSE", "0", " false "] {
+            for var in ["CI", "GITHUB_ACTIONS"] {
+                assert_eq!(
+                    gpu_in("windows", &[("SESSIONNAME", "Console"), (var, off)]),
+                    "host",
+                    "{var}={off}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_linux_follows_the_display_variables() {
+        assert_eq!(gpu_in("linux", &[("DISPLAY", ":0")]), "host");
+        assert_eq!(gpu_in("linux", &[("WAYLAND_DISPLAY", "wayland-0")]), "host");
+        assert_eq!(gpu_in("linux", &[]), SOFTWARE_GPU);
+        assert_eq!(gpu_in("linux", &[("DISPLAY", "")]), SOFTWARE_GPU);
+        assert_eq!(gpu_in("linux", &[("SESSIONNAME", "Console")]), SOFTWARE_GPU);
+    }
+
+    #[test]
+    fn gpu_macos_is_always_host() {
+        assert_eq!(gpu_in("macos", &[]), "host");
     }
 
     #[test]

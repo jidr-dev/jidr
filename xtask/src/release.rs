@@ -703,7 +703,7 @@ fn deb_control(version: &str, depends: &str, size_kb: u64) -> Result<String> {
          Maintainer: Jidr contributors <https://github.com/jidr-dev/jidr>\n\
          Installed-Size: {size_kb}\n\
          Depends: {depends}\n\
-         Recommends: xdg-desktop-portal, xdg-utils, zenity | kdialog\n\
+         Recommends: xdg-desktop-portal, xdg-utils\n\
          Section: devel\n\
          Priority: optional\n\
          Homepage: https://jidr.ly\n\
