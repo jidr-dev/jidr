@@ -478,8 +478,8 @@ jobs:
           "JIDR_FAKE_TOOL=$PWD\target\debug\jidr-fake-tool.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Emulator tests
         # Only this shard's tests, all of which boot a device. No GPU variable:
-        # `jidr_backend::default_gpu()` picks swiftshader when no display
-        # variable is set, which is the case on the runner. `--retries 1`
+        # `jidr_backend::default_gpu()` picks swiftshader on Windows whenever
+        # `CI` or `GITHUB_ACTIONS` is set, as on every runner. `--retries 1`
         # because the emulator occasionally dies while booting; a test that
         # passes on the retry is reported as FLAKY in the log.
         env:
