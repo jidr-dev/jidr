@@ -105,6 +105,19 @@ impl Prepared {
         &self.params
     }
 
+    /// The server paths of the `out` files the caller named, for a command
+    /// that is still running: they stay there (until the 24 h expiry) and can
+    /// be fetched with `transfer.get`.
+    pub fn server_outputs(&self) -> Vec<String> {
+        self.outputs
+            .iter()
+            .filter_map(|o| match o {
+                Output::Given { server, .. } => Some(server.clone()),
+                Output::Omitted { .. } => None,
+            })
+            .collect()
+    }
+
     /// Fetches the `out` files to the local paths the caller gave (or, for an
     /// output the caller left out, into the client's own capture folder under
     /// the server's file name), deletes the server's copies that were sent or

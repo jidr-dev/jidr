@@ -231,6 +231,12 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: RemoteCmd,
     },
+    /// Run this computer as a Jidr server for remote hosts (D53): check how
+    /// it is set up.
+    Server {
+        #[command(subcommand)]
+        cmd: ServerCmd,
+    },
     /// Check that this computer can run devices: the emulator, hardware
     /// virtualization (HVF, KVM or the Windows Hypervisor Platform) and how
     /// to fix it. Runs without the daemon.
@@ -251,7 +257,8 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: JobsCmd,
     },
-    /// Serve MCP on stdio for AI agents (add to Claude: `claude mcp add jidr -- jidr mcp`).
+    /// Serve MCP on stdio for AI agents (add to Claude: `claude mcp add jidr -- jidr mcp`;
+    /// for a saved remote host, `jidr mcp --host <name>`).
     Mcp {
         /// Allow destructive commands (reset, delete…) on devices the agent didn't create (D5).
         #[arg(long)]
@@ -287,6 +294,20 @@ pub enum DaemonCmd {
     Stop,
     /// Daemon version, uptime and device counts.
     Status,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ServerCmd {
+    /// Show whether the daemon runs in server mode, the hypervisor (KVM) or
+    /// Xcode, the SDK and images, the RAM budget, remote connections and the
+    /// transfers folder. With `--host` it checks that host's daemon.
+    Status,
+    /// Run the daemon in server mode as a service of this user (a systemd
+    /// user unit on Linux, a LaunchAgent on a Mac), start it now and at every
+    /// login or boot. Needs no root. Runs on this machine only.
+    Install,
+    /// Stop the service and remove its file. Runs on this machine only.
+    Uninstall,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1392,6 +1413,7 @@ impl Cmd {
             | Cmd::Pool { .. }
             | Cmd::Settings { .. }
             | Cmd::Remote { .. }
+            | Cmd::Server { .. }
             | Cmd::Doctor
             | Cmd::Uninstall { .. }
             | Cmd::Jobs { .. }
@@ -1449,6 +1471,7 @@ impl Cmd {
             | Cmd::Base { .. }
             | Cmd::Settings { .. }
             | Cmd::Remote { .. }
+            | Cmd::Server { .. }
             | Cmd::Doctor
             | Cmd::Uninstall { .. }
             | Cmd::Jobs { .. }

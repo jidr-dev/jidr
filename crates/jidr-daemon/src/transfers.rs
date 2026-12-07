@@ -197,7 +197,7 @@ fn check_hash(hash: &str) -> JidrResult<String> {
 }
 
 /// Bytes of every regular file under `dir` (symlinks aren't followed).
-fn dir_size(dir: &Path) -> u64 {
+pub(crate) fn dir_size(dir: &Path) -> u64 {
     let Ok(entries) = fs::read_dir(dir) else {
         return 0;
     };

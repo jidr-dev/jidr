@@ -58,7 +58,7 @@ pub struct Daemon {
     pub(crate) version: String,
     clients: AtomicUsize,
     /// Open connections that sent `dial` (D53).
-    remote_clients: AtomicUsize,
+    remote_clients: Arc<AtomicUsize>,
     pub(crate) audit: audit::AuditLog,
     pub(crate) host: jidr_core::rpc::HostInfo,
     next_conn: AtomicU64,
@@ -127,9 +127,13 @@ impl DaemonBuilder {
             version: version.clone(),
         };
         let audit = audit::AuditLog::new(state.paths.audit_log());
+        let remote_clients = Arc::new(AtomicUsize::new(0));
         let mut registry = Registry::new();
-        let core: Arc<dyn CommandProvider> =
-            Arc::new(core_provider::CoreProvider::new(state.clone()));
+        let core: Arc<dyn CommandProvider> = Arc::new(core_provider::CoreProvider::new(
+            state.clone(),
+            self.server,
+            remote_clients.clone(),
+        ));
         registry.register(core)?;
         registry.register(Arc::new(jobs::JobsProvider::new(jobs.clone())))?;
         registry.register(Arc::new(pool::PoolProvider::new(state.clone())))?;
@@ -151,7 +155,7 @@ impl DaemonBuilder {
             registry,
             version,
             clients: AtomicUsize::new(0),
-            remote_clients: AtomicUsize::new(0),
+            remote_clients,
             audit,
             host,
             next_conn: AtomicU64::new(0),

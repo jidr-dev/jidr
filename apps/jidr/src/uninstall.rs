@@ -215,6 +215,8 @@ fn remove(
 pub struct Report {
     pub stopped_devices: Vec<String>,
     pub daemon_stopped: bool,
+    /// The server's service file `jidr server uninstall` removed first.
+    pub server_service: Option<PathBuf>,
     pub killed_emulators: Vec<u32>,
     pub mcp: Vec<McpCleanup>,
     pub removed: Vec<PathBuf>,

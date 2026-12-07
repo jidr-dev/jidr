@@ -80,7 +80,22 @@ impl TestDaemon {
 
     /// Like [`start`](Self::start), on a host with this much RAM.
     pub async fn start_with_memory(root: &Path, memory: HostMemory) -> JidrResult<Self> {
-        Self::start_inner(root, memory, Vec::new()).await
+        Self::start_inner(root, memory, Vec::new(), false).await
+    }
+
+    /// Like [`start`](Self::start), built with the server flag
+    /// (`jidr daemon --server`, D53).
+    pub async fn start_in_server_mode(root: &Path) -> JidrResult<Self> {
+        Self::start_inner(
+            root,
+            HostMemory {
+                total_mb: 1 << 20,
+                available_mb: 1 << 19,
+            },
+            Vec::new(),
+            true,
+        )
+        .await
     }
 
     /// Like [`start`](Self::start), with extra command providers (e.g. the
@@ -96,6 +111,7 @@ impl TestDaemon {
                 available_mb: 1 << 19,
             },
             providers,
+            false,
         )
         .await
     }
@@ -104,6 +120,7 @@ impl TestDaemon {
         root: &Path,
         memory: HostMemory,
         providers: Vec<Arc<dyn CommandProvider>>,
+        server: bool,
     ) -> JidrResult<Self> {
         let paths = JidrPaths::under(root.join("j"));
         let studio = fake_studio(&root.join("studio"))
@@ -128,7 +145,8 @@ impl TestDaemon {
             },
             backend.clone(),
         )
-        .host_memory(memory);
+        .host_memory(memory)
+        .server(server);
         for p in providers {
             builder = builder.provider(p);
         }

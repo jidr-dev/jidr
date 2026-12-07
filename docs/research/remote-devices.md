@@ -122,7 +122,7 @@ Input goes the other way on the same stream connection (touches and keys; the pl
 
 ### iOS simulators on a remote Mac
 
-- Booting simulators and running Jidr's XCTest runner need a logged-in GUI session. Apple's forums and CI write-ups agree that a LaunchDaemon or a bare SSH session can't reliably drive the Simulator, while a LaunchAgent in the user's Aqua session can. So a Mac server runs `jidr daemon` as a **LaunchAgent, with automatic login** for that account. SSH then only carries the `dial` bridge; the work happens in the agent's session.
+- Booting simulators and running Jidr's XCTest runner need a GUI session when nobody is logged in. Apple's forums and CI write-ups agree that a LaunchDaemon or a bare SSH session can't reliably drive the Simulator, while a LaunchAgent in the user's Aqua session can. So a Mac server runs `jidr daemon` as a **LaunchAgent, with automatic login** for that account. SSH then only carries the `dial` bridge; the work happens in the agent's session. Gate 0a (2026-12-07) found a daemon started from a bare SSH session did drive simulators while the owner was logged in at the console; the nobody-logged-in case is untested (gate 0b, EC2 Mac).
 - The runner keeps listening on the Mac's `127.0.0.1`. Simulator input already goes through `simulator.tap` and the others, so it works remotely as soon as the transport does.
 - Builds: Xcode on the laptop can't target a simulator on another Mac. The user builds the simulator `.app` on the laptop (same CPU architecture as the Mac mini, normally arm64), and `jidr sim install` uploads it first. An agent on the laptop does the same.
 - Licence: Apple's licence keeps simulators on Apple hardware, which a Mac mini is. Cloud Macs have their own rules (AWS bills an EC2 Mac host for at least 24 hours, citing the macOS licence); Jidr needs nothing special for them.
@@ -188,7 +188,7 @@ jidr server status     # daemon, KVM, SDK, images, budget
 **Mac mini:**
 
 - Install Jidr.app (or the `jidr` binary from the MCP bundle), turn on Remote Login in System Settings › General › Sharing, set automatic login for the account that owns the devices, and stop the Mac from sleeping.
-- `jidr server install` writes `~/Library/LaunchAgents/dev.jidr.daemon.plist` (`RunAtLoad`, `KeepAlive`), so the daemon lives in the GUI session simulators need.
+- `jidr server install` writes `~/Library/LaunchAgents/ly.jidr.daemon.plist` (`RunAtLoad`, `KeepAlive`), so the daemon lives in the GUI session simulators need.
 - Xcode, its licence and its runtimes are installed by the user on the Mac mini, as D50 says.
 
 `jidr server install` turns on a daemon setting, `server_mode`: no idle exit (amending D4 for servers only), and remote connections allowed. Without it, `jidr daemon dial` still works, but the daemon may exit when idle and `dial` simply starts it again.
