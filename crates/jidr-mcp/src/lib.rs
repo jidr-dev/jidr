@@ -10,7 +10,7 @@
 
 pub mod device;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -59,6 +59,82 @@ enum Ran {
 pub struct JidrMcp {
     client: Arc<Client>,
     opts: McpOptions,
+    /// Connection leases this session holds, renewed after a reconnect (D53).
+    leases: Arc<Mutex<Vec<HeldLease>>>,
+}
+
+/// A lease taken through MCP: a pool clone or an iOS simulator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HeldLease {
+    id: String,
+    simulator: bool,
+}
+
+impl HeldLease {
+    fn renew_command(&self) -> &'static str {
+        if self.simulator {
+            "simulator.renew"
+        } else {
+            "pool.renew"
+        }
+    }
+}
+
+fn held(leases: &Mutex<Vec<HeldLease>>) -> MutexGuard<'_, Vec<HeldLease>> {
+    leases.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// How often a renew refused as `busy` (the server hasn't noticed the old
+/// connection is gone yet) is tried, and the pause between tries.
+const RENEW_TRIES: u32 = 10;
+const RENEW_PAUSE: Duration = Duration::from_millis(300);
+
+/// Renews the held leases each time the client reconnects, until it is gone.
+async fn renew_after_reconnects(
+    client: Weak<Client>,
+    mut reconnects: tokio::sync::watch::Receiver<u64>,
+    leases: Arc<Mutex<Vec<HeldLease>>>,
+) {
+    while reconnects.changed().await.is_ok() {
+        let Some(client) = client.upgrade() else {
+            return;
+        };
+        renew_leases(&client, &leases).await;
+    }
+}
+
+/// Moves every held lease to the client's new connection. Renews without
+/// `ttl_s`, so a lease in its grace period is re-bound (R6); one the server no
+/// longer has is forgotten.
+async fn renew_leases(client: &Client, leases: &Mutex<Vec<HeldLease>>) {
+    let all = held(leases).clone();
+    if all.iter().any(|l| l.simulator)
+        && let Err(e) = client.require_command("simulator.renew").await
+    {
+        tracing::warn!("simulator leases not renewed after the reconnect: {e}");
+    }
+    for lease in all {
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            match client
+                .call(lease.renew_command(), json!({ "lease": lease.id }))
+                .await
+            {
+                Ok(_) => break,
+                Err(e) if e.code == ErrorCode::Busy && tries < RENEW_TRIES => {
+                    tokio::time::sleep(RENEW_PAUSE).await;
+                }
+                Err(e) => {
+                    tracing::warn!(lease = %lease.id, "lease not renewed after the reconnect: {e}");
+                    if e.code == ErrorCode::NotFound {
+                        held(leases).retain(|l| *l != lease);
+                    }
+                    break;
+                }
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for JidrMcp {
@@ -370,9 +446,46 @@ fn ok_json(v: Value) -> CallToolResult {
 
 impl JidrMcp {
     pub fn new(client: Client, opts: McpOptions) -> Self {
+        let client = Arc::new(client);
+        let leases = Arc::new(Mutex::new(Vec::new()));
+        // A local connection never reconnects: nothing to watch.
+        if client.is_remote() {
+            tokio::spawn(renew_after_reconnects(
+                Arc::downgrade(&client),
+                client.subscribe_reconnects(),
+                leases.clone(),
+            ));
+        }
         Self {
-            client: Arc::new(client),
+            client,
             opts,
+            leases,
+        }
+    }
+
+    /// Remembers the lease `command` returned, or forgets the one it ended.
+    fn track_lease(&self, command: &str, result: &Value) {
+        let simulator = command.starts_with("simulator.");
+        match command {
+            "pool.get" | "simulator.lease" => {
+                let lease = &result["lease"];
+                // A TTL lease is not tied to the connection.
+                if lease["holder"]["kind"] != "connection" {
+                    return;
+                }
+                if let Some(id) = lease["id"].as_str() {
+                    held(&self.leases).push(HeldLease {
+                        id: id.to_string(),
+                        simulator,
+                    });
+                }
+            }
+            "pool.release" | "simulator.release" => {
+                if let Some(id) = result["released"].as_str() {
+                    held(&self.leases).retain(|l| l.id != id || l.simulator != simulator);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -622,7 +735,10 @@ impl JidrMcp {
             .run_command(&spec.id, prepared.params().clone(), args.timeout_s)
             .await
         {
-            Ok(Ran::Done(v)) => prepared.finish(&self.client, v).await,
+            Ok(Ran::Done(v)) => {
+                self.track_lease(&spec.id, &v);
+                prepared.finish(&self.client, v).await
+            }
             // The job still uses its files: the server removes them when it ends.
             Ok(Ran::Pending(v)) => Ok(v),
             Err(e) => {

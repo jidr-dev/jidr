@@ -408,6 +408,9 @@ mod remote_hosts {
 
     use super::*;
 
+    /// Creating this file in the test's folder kills the fake `ssh`.
+    const KILL_SSH: &str = "kill-ssh";
+
     const DIAL: &str = r#"{"jsonrpc":"2.0","method":"dial","params":{"ssh_client":"10.0.0.2 5000 22","ssh_connection":"10.0.0.2 5000 10.0.0.1 22"}}"#;
 
     /// An MCP server whose client is connected to host `mini`, which is `d`.
@@ -424,12 +427,14 @@ mod remote_hosts {
             FakeSsh::Bridge {
                 socket: &socket,
                 first_line: Some(DIAL),
-                stop_file: None,
+                stop_file: Some(&tmp.join(KILL_SSH)),
             },
         )
         .unwrap();
         let opts = SshOptions {
             program: Some(ssh),
+            reconnect_start: Some(std::time::Duration::from_millis(50)),
+            reconnect_max: Some(std::time::Duration::from_millis(200)),
             ..Default::default()
         };
         let client = Client::connect_host_with(&paths, "mini", "mcp", &opts)
@@ -561,6 +566,64 @@ mod remote_hosts {
         assert_eq!(e["data"]["remote"], true, "{e}");
         // The tap asks for the screen size first.
         assert_eq!(e["data"]["command"], "input.screen", "{e}");
+        drop(mcp);
+        d.stop().await;
+    }
+
+    /// A pool lease taken through MCP is moved to the new connection after the
+    /// `ssh` dies, so it doesn't run into the grace period.
+    #[tokio::test]
+    async fn lease_survives_a_killed_ssh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = TestDaemon::start(tmp.path()).await.unwrap();
+        let human = Client::connect(&d.paths.endpoint(), "test").await.unwrap();
+        human
+            .call(
+                "device.create",
+                json!({ "name": "Src", "image": "35", "profile": "agent-lean" }),
+            )
+            .await
+            .unwrap();
+        human
+            .run("device.start", json!({ "device": "Src" }), |_| {})
+            .await
+            .unwrap();
+        human
+            .run(
+                "base.create",
+                json!({ "from_device": "Src", "name": "Base" }),
+                |_| {},
+            )
+            .await
+            .unwrap();
+        let mcp = remote_mcp(tmp.path(), &d).await;
+
+        let got = mcp.ok("pool_get", json!({ "base": "Base" })).await;
+        let lease = got["lease"]["id"].as_str().unwrap().to_string();
+        let first = got["lease"]["holder"]["id"].as_u64().unwrap();
+
+        std::fs::write(tmp.path().join(KILL_SSH), b"").unwrap();
+        let moved = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let rows = human.call("pool.list", json!({})).await.unwrap();
+                let l = &rows[0]["lease"];
+                // Bound to a new connection, and not counting down a grace period.
+                if l["id"] == lease.as_str()
+                    && l["holder"]["kind"] == "connection"
+                    && l["holder"]["id"].as_u64() != Some(first)
+                    && l["expires_at"].is_null()
+                {
+                    return l.clone();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the lease is renewed on the new connection");
+        assert_eq!(moved["id"], lease.as_str());
+
+        // Released, it isn't renewed any more.
+        mcp.ok("pool_release", json!({ "lease": lease })).await;
         drop(mcp);
         d.stop().await;
     }
