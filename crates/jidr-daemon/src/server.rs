@@ -25,6 +25,7 @@ use crate::rpc::{
     self, HelloParams, HelloResult, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR, Request,
     Response, RpcError,
 };
+use crate::streams::{self, Prepared, STREAM_OPEN};
 use crate::transport::{Listener, Reader, Writer};
 
 /// Longest request line we accept (APK paths, not APK bytes, go over the wire).
@@ -52,6 +53,8 @@ pub(crate) async fn handle_connection(daemon: Arc<Daemon>, r: Reader, mut w: Wri
                 break;
             }
         }
+        // Handed back so `stream.open` can carry on writing frames.
+        w
     });
     let conn = daemon.client_connected();
     let hello = Arc::new(AtomicBool::new(false));
@@ -62,6 +65,10 @@ pub(crate) async fn handle_connection(daemon: Arc<Daemon>, r: Reader, mut w: Wri
     let mut subscription: Option<JoinHandle<()>> = None;
     let mut closing = daemon.closing.subscribe();
     let mut streams: Vec<JoinHandle<()>> = Vec::new();
+    // Requests after `hello`: `stream.open` must be the first.
+    let mut since_hello = 0u32;
+    // Set by a successful `stream.open`: the loop ends and the stream runs.
+    let mut opened: Option<Prepared> = None;
     let mut reader = BufReader::new(r);
     let mut buf = Vec::new();
     loop {
@@ -160,6 +167,9 @@ pub(crate) async fn handle_connection(daemon: Arc<Daemon>, r: Reader, mut w: Wri
             continue;
         }
         if req.method == "hello" {
+            if hello.load(Ordering::Relaxed) {
+                since_hello += 1;
+            }
             let resp = match daemon.hello(req.params, conn, remote.as_deref()) {
                 Ok(r) => {
                     hello.store(true, Ordering::Relaxed);
@@ -177,6 +187,35 @@ pub(crate) async fn handle_connection(daemon: Arc<Daemon>, r: Reader, mut w: Wri
             )));
             continue;
         }
+        if req.method == STREAM_OPEN {
+            if since_hello > 0 {
+                let _ = tx.send(line(&Response::err(
+                    id,
+                    RpcError::from_jidr(&JidrError::usage(
+                        "stream.open must be the first request after hello",
+                    )),
+                )));
+                since_hello += 1;
+                continue;
+            }
+            since_hello += 1;
+            match daemon
+                .stream_prepare(conn, remote.as_deref(), req.params)
+                .await
+            {
+                Ok((result, prepared)) => {
+                    let resp = Response::ok(id, serde_json::to_value(result).unwrap_or_default());
+                    let _ = tx.send(line(&resp));
+                    opened = Some(prepared);
+                    break;
+                }
+                Err(e) => {
+                    let _ = tx.send(line(&Response::err(id, RpcError::from_jidr(&e))));
+                    continue;
+                }
+            }
+        }
+        since_hello += 1;
         // Connection-scoped streams.
         let stream = match req.method.as_str() {
             "events.subscribe" => Some(daemon.subscribe(req.params.clone(), tx.clone())),
@@ -213,7 +252,11 @@ pub(crate) async fn handle_connection(daemon: Arc<Daemon>, r: Reader, mut w: Wri
         t.abort();
     }
     drop(tx);
-    let _ = writer.await;
+    // The writer has flushed every line, `stream.open`'s answer included.
+    if let (Ok(mut w), Some(prepared)) = (writer.await, opened) {
+        // Inline, so the connection counts as open until the stream ends.
+        streams::serve(prepared, &mut reader, &mut w, &mut closing).await;
+    }
     if remote.is_some() {
         daemon.remote_disconnected();
     }

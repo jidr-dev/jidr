@@ -37,6 +37,8 @@ struct FakeState {
     clients: HashMap<String, bool>,
     /// The gRPC port started instances report (default `20000 + n`).
     grpc_port: Option<u16>,
+    /// The adb port started instances report (default console + 1).
+    adb_port: Option<u16>,
 }
 
 #[derive(Debug, Default)]
@@ -125,6 +127,12 @@ impl FakeBackend {
         self.lock().grpc_port = Some(port);
     }
 
+    /// From now on started instances report adb on `port`: a listener of a
+    /// test (stream pipes), or a closed port.
+    pub fn set_adb_port(&self, port: u16) {
+        self.lock().adb_port = Some(port);
+    }
+
     /// What [`Backend::footprint_mb`] reports for AVD `avd` while it runs.
     pub fn set_footprint(&self, avd: &str, mb: u64) {
         self.lock().footprints.insert(avd.to_string(), mb);
@@ -182,7 +190,7 @@ impl Backend for FakeBackend {
             avd: spec.avd.clone(),
             pid,
             console_port: console,
-            adb_port: console + 1,
+            adb_port: s.adb_port.unwrap_or(console + 1),
             grpc_port: s.grpc_port.unwrap_or(20_000 + s.next),
             adb_serial: format!("emulator-{console}"),
             grpc_token: format!("fake-token-{pid}"),

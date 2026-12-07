@@ -60,6 +60,17 @@ impl AuditLog {
         self.append(&entry);
     }
 
+    /// A remote connection opened a stream (a shell pipe runs any command
+    /// on the device).
+    pub(crate) fn stream(&self, conn: u64, remote: &RemoteConn, target: &str, device: &str) {
+        let mut entry = remote.entry("stream", conn);
+        if let Some(obj) = entry.as_object_mut() {
+            obj.insert("target".into(), json!(target));
+            obj.insert("device".into(), json!(device));
+        }
+        self.append(&entry);
+    }
+
     fn append(&self, entry: &Value) {
         let result = (|| {
             if let Some(dir) = self.path.parent() {
