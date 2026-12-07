@@ -1,8 +1,7 @@
 //! The fake `ssh`: the `bridge` rule to a Unix socket and the `exec` rule.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
 
 use jidr_testkit::{FakeSsh, install_fake, install_fake_ssh};
 use serde_json::json;
@@ -12,6 +11,8 @@ mod bridge {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::net::UnixListener;
     use std::path::Path;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
 
     use super::*;
 
