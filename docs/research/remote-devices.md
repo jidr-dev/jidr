@@ -188,7 +188,7 @@ jidr server status     # daemon, KVM, SDK, images, budget
 **Mac mini:**
 
 - Install Jidr.app (or the `jidr` binary from the MCP bundle), turn on Remote Login in System Settings › General › Sharing, set automatic login for the account that owns the devices, and stop the Mac from sleeping.
-- `jidr server install` writes `~/Library/LaunchAgents/dev.jidr.daemon.plist` (`RunAtLoad`, `KeepAlive`), so the daemon lives in the GUI session simulators need.
+- `jidr server install` writes `~/Library/LaunchAgents/ly.jidr.daemon.plist` (`RunAtLoad`, `KeepAlive`), so the daemon lives in the GUI session simulators need.
 - Xcode, its licence and its runtimes are installed by the user on the Mac mini, as D50 says.
 
 `jidr server install` turns on a daemon setting, `server_mode`: no idle exit (amending D4 for servers only), and remote connections allowed. Without it, `jidr daemon dial` still works, but the daemon may exit when idle and `dial` simply starts it again.

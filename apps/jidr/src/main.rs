@@ -531,6 +531,24 @@ async fn before_connect(paths: &JidrPaths, cmd: &Cmd, out: Out) -> JidrResult<bo
         remote::run(paths, cmd, out).await?;
         return Ok(true);
     }
+    if let Cmd::Server {
+        cmd: cmd @ (ServerCmd::Install | ServerCmd::Uninstall),
+    } = cmd
+    {
+        let platform = server::Platform::current()?;
+        let home = dirs_home()?;
+        let tools = server::Tools::from_env();
+        let report = if matches!(cmd, ServerCmd::Install) {
+            let exe = std::env::current_exe()
+                .map_err(|e| JidrError::unexpected(format!("finding this jidr: {e}")))?;
+            server::install(platform, &home, &exe, &tools)?
+        } else {
+            server::uninstall(platform, &home, &tools)?
+        };
+        let v = serde_json::to_value(&report).unwrap_or(Value::Null);
+        out.ok(&v, |_| server::setup_text(&report));
+        return Ok(true);
+    }
     if let Cmd::Doctor = cmd {
         let report = doctor::run(paths);
         let v = serde_json::to_value(&report).unwrap_or(Value::Null);
@@ -701,6 +719,9 @@ async fn dispatch(c: &Client, cmd: Cmd, out: Out) -> JidrResult<()> {
         | Cmd::Remote { .. }
         | Cmd::Doctor
         | Cmd::Uninstall { .. }
+        | Cmd::Server {
+            cmd: ServerCmd::Install | ServerCmd::Uninstall,
+        }
         | Cmd::Daemon {
             action: None | Some(DaemonCmd::Run | DaemonCmd::Stop),
             ..

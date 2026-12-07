@@ -4,8 +4,13 @@
 //! so it describes the daemon the client is connected to, here or on a
 //! `--host`.
 
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
 use jidr_client::Client;
-use jidr_core::JidrResult;
+use jidr_core::{JidrError, JidrResult};
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::output;
@@ -210,6 +215,415 @@ pub fn text(r: &Value) -> String {
     {
         lines.push(format!("Warning: {w}"));
     }
+    lines.join("\n")
+}
+
+// ---- `jidr server install` and `uninstall` (D53) ----------------------
+
+/// The launchd service of a Mac server.
+pub const LAUNCHD_LABEL: &str = "ly.jidr.daemon";
+/// Names the `launchctl` program (tests point it at a fake).
+pub const LAUNCHCTL_ENV: &str = "JIDR_LAUNCHCTL";
+/// Overrides the operating system `install` and `uninstall` set up for
+/// (`linux`, `macos`; anything else is refused). Tests use it to run both
+/// flows on any machine.
+pub const SERVER_OS_ENV: &str = "JIDR_SERVER_OS";
+const SYSTEMCTL_ENV: &str = "JIDR_SYSTEMCTL";
+const LOGINCTL_ENV: &str = "JIDR_LOGINCTL";
+const FDESETUP_ENV: &str = "JIDR_FDESETUP";
+const DEFAULTS_ENV: &str = "JIDR_DEFAULTS";
+const ID_ENV: &str = "JIDR_ID";
+const UNIT_NAME: &str = "jidr.service";
+
+/// The service manager of the machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    Linux,
+    Macos,
+}
+
+impl Platform {
+    /// The platform for `os` (`std::env::consts::OS`, or `JIDR_SERVER_OS`).
+    pub fn parse(os: &str) -> JidrResult<Self> {
+        match os {
+            "linux" => Ok(Self::Linux),
+            "macos" => Ok(Self::Macos),
+            other => Err(JidrError::usage(format!(
+                "servers are Linux and macOS: `jidr server install` and `uninstall` don't support {other}"
+            ))),
+        }
+    }
+
+    /// This machine's platform, or the one `JIDR_SERVER_OS` names.
+    pub fn current() -> JidrResult<Self> {
+        match std::env::var(SERVER_OS_ENV) {
+            Ok(os) if !os.is_empty() => Self::parse(&os),
+            _ => Self::parse(std::env::consts::OS),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Linux => "linux",
+            Self::Macos => "macos",
+        }
+    }
+}
+
+/// The programs `install` and `uninstall` run, each overridable by an
+/// environment variable (tests point them at fakes).
+#[derive(Debug, Clone)]
+pub struct Tools {
+    pub systemctl: OsString,
+    pub loginctl: OsString,
+    pub launchctl: OsString,
+    /// `fdesetup status`: is FileVault on?
+    pub fdesetup: OsString,
+    /// `defaults read … autoLoginUser`: is automatic login on?
+    pub defaults: OsString,
+    /// `id -nG`: the user's groups.
+    pub id: OsString,
+}
+
+impl Tools {
+    pub fn from_env() -> Self {
+        let tool = |var: &str, default: &str| {
+            std::env::var_os(var)
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| default.into())
+        };
+        Self {
+            systemctl: tool(SYSTEMCTL_ENV, "systemctl"),
+            loginctl: tool(LOGINCTL_ENV, "loginctl"),
+            launchctl: tool(LAUNCHCTL_ENV, "launchctl"),
+            fdesetup: tool(FDESETUP_ENV, "fdesetup"),
+            defaults: tool(DEFAULTS_ENV, "defaults"),
+            id: tool(ID_ENV, "id"),
+        }
+    }
+}
+
+/// What `install` or `uninstall` did.
+#[derive(Debug, Clone, Serialize)]
+pub struct SetupReport {
+    pub platform: &'static str,
+    /// The unit file or the plist.
+    pub file: PathBuf,
+    /// `installed`, `updated`, `unchanged`, `removed` or `not_installed`.
+    pub action: &'static str,
+    pub warnings: Vec<String>,
+}
+
+/// The systemd user unit that runs `exe daemon --server`.
+pub fn render_unit(exe: &Path) -> String {
+    format!(
+        "[Unit]\n\
+         Description=Jidr daemon (server mode)\n\
+         After=network.target\n\
+         \n\
+         [Service]\n\
+         Type=simple\n\
+         ExecStart={} daemon --server\n\
+         Restart=on-failure\n\
+         RestartSec=5\n\
+         \n\
+         [Install]\n\
+         WantedBy=default.target\n",
+        systemd_word(&exe.to_string_lossy())
+    )
+}
+
+/// Quotes `s` for an `ExecStart=` line when it needs it.
+fn systemd_word(s: &str) -> String {
+    if s.chars()
+        .any(|c| c.is_whitespace() || "\"'\\%$".contains(c))
+    {
+        let escaped = s
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('%', "%%")
+            .replace('$', "$$");
+        format!("\"{escaped}\"")
+    } else {
+        s.to_owned()
+    }
+}
+
+/// The LaunchAgent plist that runs `exe daemon --server` in the user's GUI
+/// session and keeps it running.
+pub fn render_plist(exe: &Path) -> String {
+    let exe = exe
+        .to_string_lossy()
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n\
+         <dict>\n\
+         \x20 <key>Label</key>\n\
+         \x20 <string>{LAUNCHD_LABEL}</string>\n\
+         \x20 <key>ProgramArguments</key>\n\
+         \x20 <array>\n\
+         \x20   <string>{exe}</string>\n\
+         \x20   <string>daemon</string>\n\
+         \x20   <string>--server</string>\n\
+         \x20 </array>\n\
+         \x20 <key>RunAtLoad</key>\n\
+         \x20 <true/>\n\
+         \x20 <key>KeepAlive</key>\n\
+         \x20 <true/>\n\
+         </dict>\n\
+         </plist>\n"
+    )
+}
+
+/// Where the service file lives under `home`.
+pub fn service_file(platform: Platform, home: &Path) -> PathBuf {
+    match platform {
+        Platform::Linux => home
+            .join(".config")
+            .join("systemd")
+            .join("user")
+            .join(UNIT_NAME),
+        Platform::Macos => home
+            .join("Library")
+            .join("LaunchAgents")
+            .join(format!("{LAUNCHD_LABEL}.plist")),
+    }
+}
+
+/// The uid of the owner of `home`, which is the user whose `gui/<uid>`
+/// launchd domain holds the agent (as `daemon dial` does).
+#[cfg(unix)]
+pub fn home_uid(home: &Path) -> JidrResult<u32> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(home)
+        .map(|m| m.uid())
+        .map_err(|e| JidrError::unexpected(format!("reading {}: {e}", home.display())))
+}
+
+#[cfg(not(unix))]
+pub fn home_uid(_home: &Path) -> JidrResult<u32> {
+    Err(JidrError::usage("servers are Linux and macOS"))
+}
+
+/// Runs a service tool; a failure carries its stderr and `hint`.
+fn run_tool(program: &OsStr, args: &[&str], hint: &str) -> JidrResult<()> {
+    let shown = format!("{} {}", program.to_string_lossy(), args.join(" "));
+    let out = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| JidrError::unexpected(format!("cannot run {shown}: {e}")))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    Err(JidrError::unexpected(format!(
+        "{shown} failed: {}{hint}",
+        stderr.trim()
+    )))
+}
+
+/// The stdout of a probe program, `None` when it can't run or fails.
+fn probe(program: &OsStr, args: &[&str]) -> Option<String> {
+    let out = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// Installs the service for `exe` under `home` and starts it. A second call
+/// with the same `exe` changes nothing.
+pub fn install(
+    platform: Platform,
+    home: &Path,
+    exe: &Path,
+    tools: &Tools,
+) -> JidrResult<SetupReport> {
+    let file = service_file(platform, home);
+    let content = match platform {
+        Platform::Linux => render_unit(exe),
+        Platform::Macos => render_plist(exe),
+    };
+    let existing = std::fs::read_to_string(&file).ok();
+    let warnings = install_warnings(platform, tools);
+    if existing.as_deref() == Some(content.as_str()) {
+        return Ok(SetupReport {
+            platform: platform.name(),
+            file,
+            action: "unchanged",
+            warnings,
+        });
+    }
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| JidrError::unexpected(format!("creating {}: {e}", dir.display())))?;
+    }
+    std::fs::write(&file, &content)
+        .map_err(|e| JidrError::unexpected(format!("writing {}: {e}", file.display())))?;
+    if let Err(e) = start(platform, home, &file, existing.is_some(), tools) {
+        // Otherwise a second `install` would take the file for a finished one.
+        if existing.is_none() {
+            let _ = std::fs::remove_file(&file);
+        }
+        return Err(e);
+    }
+    Ok(SetupReport {
+        platform: platform.name(),
+        file,
+        action: if existing.is_some() {
+            "updated"
+        } else {
+            "installed"
+        },
+        warnings,
+    })
+}
+
+/// Loads and starts the service whose file was just written.
+fn start(
+    platform: Platform,
+    home: &Path,
+    file: &Path,
+    replacing: bool,
+    tools: &Tools,
+) -> JidrResult<()> {
+    match platform {
+        Platform::Linux => {
+            let hint = " (`systemctl --user` needs a login session of this user: log in over ssh or at the console and try again)";
+            run_tool(&tools.systemctl, &["--user", "daemon-reload"], hint)?;
+            run_tool(
+                &tools.systemctl,
+                &["--user", "enable", "--now", UNIT_NAME],
+                hint,
+            )?;
+            if replacing {
+                run_tool(&tools.systemctl, &["--user", "restart", UNIT_NAME], hint)?;
+            }
+            run_tool(&tools.loginctl, &["enable-linger"], "")
+        }
+        Platform::Macos => {
+            let domain = format!("gui/{}", home_uid(home)?);
+            if replacing {
+                // Unloads the old definition; it may not be loaded at all.
+                let _ = run_tool(
+                    &tools.launchctl,
+                    &["bootout", &format!("{domain}/{LAUNCHD_LABEL}")],
+                    "",
+                );
+            }
+            run_tool(
+                &tools.launchctl,
+                &["bootstrap", &domain, &file.to_string_lossy()],
+                " (the agent loads into the user's GUI session: log in to the Mac, or turn on automatic login, then run `jidr server install` again)",
+            )
+        }
+    }
+}
+
+/// Stops the service and removes its file. Nothing installed is a no-op.
+/// Linux keeps lingering on (other services of the user may rely on it).
+pub fn uninstall(platform: Platform, home: &Path, tools: &Tools) -> JidrResult<SetupReport> {
+    let file = service_file(platform, home);
+    let mut report = SetupReport {
+        platform: platform.name(),
+        file: file.clone(),
+        action: "not_installed",
+        warnings: Vec::new(),
+    };
+    if !file.is_file() {
+        return Ok(report);
+    }
+    match platform {
+        Platform::Linux => {
+            // Not enabled or not running is fine; the file goes either way.
+            let _ = run_tool(
+                &tools.systemctl,
+                &["--user", "disable", "--now", UNIT_NAME],
+                "",
+            );
+            remove(&file)?;
+            let _ = run_tool(&tools.systemctl, &["--user", "daemon-reload"], "");
+            report.warnings.push(
+                "Lingering is still on for this user; turn it off with `loginctl disable-linger` if nothing else needs it"
+                    .to_owned(),
+            );
+        }
+        Platform::Macos => {
+            let target = format!("gui/{}/{LAUNCHD_LABEL}", home_uid(home)?);
+            let _ = run_tool(&tools.launchctl, &["bootout", &target], "");
+            remove(&file)?;
+        }
+    }
+    report.action = "removed";
+    Ok(report)
+}
+
+fn remove(file: &Path) -> JidrResult<()> {
+    std::fs::remove_file(file)
+        .map_err(|e| JidrError::unexpected(format!("removing {}: {e}", file.display())))
+}
+
+/// What would stop the service from working unattended, from probes that
+/// are skipped when they can't run.
+fn install_warnings(platform: Platform, tools: &Tools) -> Vec<String> {
+    let mut w = Vec::new();
+    match platform {
+        Platform::Linux => {
+            if let Some(groups) = probe(&tools.id, &["-nG"])
+                && !groups.split_whitespace().any(|g| g == "kvm")
+            {
+                w.push("This user isn't in the kvm group, so emulators can't use KVM: run `sudo usermod -aG kvm $USER`, then log out and back in".to_owned());
+            }
+        }
+        Platform::Macos => {
+            if probe(&tools.fdesetup, &["status"]).is_some_and(|s| s.contains("FileVault is On")) {
+                w.push("FileVault is on: after a restart the Mac waits for a password at the console before anything (ssh, the agent) starts. Turn FileVault off for an unattended server".to_owned());
+            }
+            let auto_login = probe(
+                &tools.defaults,
+                &[
+                    "read",
+                    "/Library/Preferences/com.apple.loginwindow",
+                    "autoLoginUser",
+                ],
+            );
+            if auto_login.is_none_or(|u| u.is_empty()) {
+                w.push("Automatic login is off: after a restart the agent doesn't load until someone logs in at the Mac (System Settings > Users & Groups > Automatic login)".to_owned());
+            }
+        }
+    }
+    w
+}
+
+pub fn setup_text(r: &SetupReport) -> String {
+    let mut lines = vec![match r.action {
+        "installed" => format!(
+            "Installed and started the Jidr server: {}",
+            r.file.display()
+        ),
+        "updated" => format!(
+            "Updated the Jidr server to this jidr and restarted it: {}",
+            r.file.display()
+        ),
+        "unchanged" => format!(
+            "The Jidr server is already installed for this jidr: {} (nothing changed)",
+            r.file.display()
+        ),
+        "removed" => format!("Stopped and removed the Jidr server: {}", r.file.display()),
+        _ => format!(
+            "The Jidr server isn't installed ({} doesn't exist)",
+            r.file.display()
+        ),
+    }];
+    lines.extend(r.warnings.iter().map(|w| format!("Warning: {w}")));
     lines.join("\n")
 }
 

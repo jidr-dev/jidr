@@ -16,12 +16,8 @@ use tokio::sync::mpsc;
 
 /// How long to wait for the daemon to close after stdin closed.
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
-/// The launchd service of a Mac server (`jidr server install`).
 #[cfg(target_os = "macos")]
-const LAUNCHD_LABEL: &str = "ly.jidr.daemon";
-/// Names the `launchctl` program (tests point it at a fake).
-#[cfg(target_os = "macos")]
-const LAUNCHCTL_ENV: &str = "JIDR_LAUNCHCTL";
+use crate::server::{LAUNCHCTL_ENV, LAUNCHD_LABEL, home_uid};
 
 pub fn main() -> u8 {
     let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -153,10 +149,7 @@ fn launch_agent() -> Option<std::path::PathBuf> {
 /// directory's owner.
 #[cfg(target_os = "macos")]
 fn kickstart(home: &std::path::Path) -> JidrResult<()> {
-    use std::os::unix::fs::MetadataExt;
-    let uid = std::fs::metadata(home)
-        .map_err(|e| JidrError::unexpected(format!("reading {}: {e}", home.display())))?
-        .uid();
+    let uid = home_uid(home)?;
     let program = std::env::var_os(LAUNCHCTL_ENV).unwrap_or_else(|| "launchctl".into());
     let target = format!("gui/{uid}/{LAUNCHD_LABEL}");
     let out = std::process::Command::new(&program)

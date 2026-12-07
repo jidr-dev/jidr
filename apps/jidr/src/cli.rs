@@ -302,6 +302,12 @@ pub enum ServerCmd {
     /// Xcode, the SDK and images, the RAM budget, remote connections and the
     /// transfers folder. With `--host` it checks that host's daemon.
     Status,
+    /// Run the daemon in server mode as a service of this user (a systemd
+    /// user unit on Linux, a LaunchAgent on a Mac), start it now and at every
+    /// login or boot. Needs no root. Runs on this machine only.
+    Install,
+    /// Stop the service and remove its file. Runs on this machine only.
+    Uninstall,
 }
 
 #[derive(Debug, Subcommand)]
