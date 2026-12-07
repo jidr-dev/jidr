@@ -50,6 +50,12 @@ pub struct McpOptions {
     pub allow_destructive: bool,
 }
 
+/// How `command_run` left a command.
+enum Ran {
+    Done(Value),
+    Pending(Value),
+}
+
 pub struct JidrMcp {
     client: Arc<Client>,
     opts: McpOptions,
@@ -609,29 +615,55 @@ impl JidrMcp {
             o.entry("agent_owned").or_insert(json!(true));
         }
         self.check_policy(spec, &params).await?;
-        let v = self.client.call(&spec.id, params).await?;
+        // On a remote host `in` files go up first and `out` files come down
+        // after (D53); on a local connection `prepared` is `params` as given.
+        let prepared = self.client.prepare_files(&spec.id, params).await?;
+        match self
+            .run_command(&spec.id, prepared.params().clone(), args.timeout_s)
+            .await
+        {
+            Ok(Ran::Done(v)) => prepared.finish(&self.client, v).await,
+            // The job still uses its files: the server removes them when it ends.
+            Ok(Ran::Pending(v)) => Ok(v),
+            Err(e) => {
+                prepared.discard(&self.client).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Sends `command`; a job it starts is followed for at most `timeout_s`.
+    async fn run_command(
+        &self,
+        command: &str,
+        params: Value,
+        timeout_s: Option<u64>,
+    ) -> JidrResult<Ran> {
+        let v = self.client.call(command, params).await?;
         let Some(job) = jidr_client::pending_job(&v) else {
-            return Ok(v);
+            return Ok(Ran::Done(v));
         };
         let deadline =
-            Instant::now() + Duration::from_secs(args.timeout_s.unwrap_or(DEFAULT_RUN_TIMEOUT_S));
+            Instant::now() + Duration::from_secs(timeout_s.unwrap_or(DEFAULT_RUN_TIMEOUT_S));
         loop {
             let j = self
                 .client
                 .wait_job(job, Some(Duration::from_secs(5)))
                 .await?;
             match j.state {
-                jidr_core::JobState::Succeeded => return Ok(j.result.unwrap_or(Value::Null)),
+                jidr_core::JobState::Succeeded => {
+                    return Ok(Ran::Done(j.result.unwrap_or(Value::Null)));
+                }
                 jidr_core::JobState::Failed => {
                     return Err(j
                         .error
-                        .unwrap_or_else(|| JidrError::unexpected(format!("{} failed", spec.id))));
+                        .unwrap_or_else(|| JidrError::unexpected(format!("{command} failed"))));
                 }
                 jidr_core::JobState::Cancelled => return Err(jidr_core::cancel::cancelled()),
                 _ if Instant::now() >= deadline => {
-                    return Ok(
+                    return Ok(Ran::Pending(
                         json!({ "job": j, "pending": true, "note": "still running; check jobs_list or cancel with jobs_cancel" }),
-                    );
+                    ));
                 }
                 _ => {}
             }

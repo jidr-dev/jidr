@@ -392,3 +392,176 @@ async fn device_tools_call_commands_the_daemon_has() {
     }
     d.stop().await;
 }
+
+/// `jidr mcp --host` (D53): the MCP server over a remote connection, whose
+/// fake `ssh` bridges to a `TestDaemon`'s socket.
+#[cfg(unix)]
+mod remote_hosts {
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+
+    use jidr_client::Client;
+    use jidr_client::hosts::Hosts;
+    use jidr_client::ssh::SshOptions;
+    use jidr_core::{Endpoint, JidrPaths};
+    use jidr_testkit::{FakeSsh, install_fake_fn, install_fake_ssh};
+
+    use super::*;
+
+    const DIAL: &str = r#"{"jsonrpc":"2.0","method":"dial","params":{"ssh_client":"10.0.0.2 5000 22","ssh_connection":"10.0.0.2 5000 10.0.0.1 22"}}"#;
+
+    /// An MCP server whose client is connected to host `mini`, which is `d`.
+    async fn remote_mcp(tmp: &Path, d: &TestDaemon) -> Mcp {
+        let paths = JidrPaths::under(tmp.join("client"));
+        let mut hosts = Hosts::default();
+        hosts.add("mini", "ssh://me@mini.local").unwrap();
+        hosts.save(&paths).unwrap();
+        let Endpoint::Unix(socket) = d.paths.endpoint() else {
+            panic!("a Unix socket");
+        };
+        let ssh = install_fake_ssh(
+            &tmp.join("bin"),
+            FakeSsh::Bridge {
+                socket: &socket,
+                first_line: Some(DIAL),
+                stop_file: None,
+            },
+        )
+        .unwrap();
+        let opts = SshOptions {
+            program: Some(ssh),
+            ..Default::default()
+        };
+        let client = Client::connect_host_with(&paths, "mini", "mcp", &opts)
+            .await
+            .unwrap();
+        assert!(client.is_remote());
+        Mcp::connect(client, McpOptions::default()).await
+    }
+
+    /// A running device `P` on the server.
+    async fn running_device(d: &TestDaemon) {
+        let human = Client::connect(&d.paths.endpoint(), "test").await.unwrap();
+        human
+            .call("device.create", json!({ "name": "P", "image": "35" }))
+            .await
+            .unwrap();
+        human
+            .run("device.start", json!({ "device": "P" }), |_| {})
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_host_lists_commands_takes_screenshots_and_taps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = TestDaemon::start(tmp.path()).await.unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let png = phone_screen_png();
+        install_fake_fn(&d.studio.join("platform-tools"), "adb", move |call, reply| {
+            seen.lock().unwrap().push(call.line());
+            match (call.arg(0), call.arg(1)) {
+                ("devices", _) => reply.out(
+                    "List of devices attached\n\
+                     R5CT1234ABC            device usb:1-1 product:shiba model:Pixel_8 device:shiba transport_id:3\n\n",
+                ),
+                ("track-devices", _) => {
+                    reply.wait(std::time::Duration::from_secs(30));
+                }
+                ("exec-out", _) => reply.out(&png),
+                ("shell", "wm size") => reply.out("Physical size: 1080x2400\n"),
+                _ => {}
+            }
+            0
+        })
+        .unwrap();
+        let mcp = remote_mcp(tmp.path(), &d).await;
+
+        let list = mcp.ok("command_list", json!({ "prefix": "file." })).await;
+        let ids: Vec<&str> = list["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["id"].as_str())
+            .collect();
+        assert!(ids.contains(&"file.install"), "{ids:?}");
+
+        let shot = mcp
+            .call("screenshot", json!({ "device": "R5CT1234ABC" }))
+            .await;
+        assert_ne!(shot.is_error, Some(true), "{shot:?}");
+        assert!(
+            shot.content
+                .iter()
+                .any(|c| matches!(c, ContentBlock::Image(_))),
+            "an inline image"
+        );
+
+        mcp.ok("tap", json!({ "device": "R5CT1234ABC", "x": 10, "y": 20 }))
+            .await;
+        let log = calls.lock().unwrap().join("\n");
+        assert!(log.contains("tap"), "{log}");
+        drop(mcp);
+        d.stop().await;
+    }
+
+    #[tokio::test]
+    async fn remote_host_command_run_uploads_the_apk_it_installs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = TestDaemon::start(tmp.path()).await.unwrap();
+        running_device(&d).await;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        install_fake_fn(
+            &d.studio.join("platform-tools"),
+            "adb",
+            move |call, reply| {
+                seen.lock().unwrap().push(call.line());
+                reply.out("Success\n");
+                0
+            },
+        )
+        .unwrap();
+        let mcp = remote_mcp(tmp.path(), &d).await;
+        let apk = tmp.path().join("app.apk");
+        std::fs::write(&apk, vec![7u8; 100_000]).unwrap();
+
+        mcp.ok(
+            "command_run",
+            json!({ "command": "file.install", "params": { "device": "P", "apk": apk } }),
+        )
+        .await;
+
+        let log = calls.lock().unwrap().join("\n");
+        let line = log.lines().find(|l| l.contains("install")).expect(&log);
+        let inside = d.paths.transfers_dir();
+        assert!(line.contains(&*inside.to_string_lossy()), "{line}");
+        assert!(!line.contains(&*apk.to_string_lossy()), "{line}");
+        let human = Client::connect(&d.paths.endpoint(), "test").await.unwrap();
+        let held = human.call("transfer.list", json!({})).await.unwrap();
+        assert_eq!(held["uploads"], json!([]), "the upload is deleted after");
+        assert_eq!(held["files"], json!([]));
+        drop(mcp);
+        d.stop().await;
+    }
+
+    #[tokio::test]
+    async fn remote_host_without_the_input_commands_is_daemon_stale() {
+        let tmp = tempfile::tempdir().unwrap();
+        // No widgets provider: this server has no `input.tap`.
+        let d = TestDaemon::start(tmp.path()).await.unwrap();
+        running_device(&d).await;
+        let mcp = remote_mcp(tmp.path(), &d).await;
+
+        let e = mcp
+            .err("tap", json!({ "device": "P", "x": 1, "y": 2 }))
+            .await;
+        assert_eq!(e["code"], "daemon_stale", "{e}");
+        assert_eq!(e["data"]["remote"], true, "{e}");
+        // The tap asks for the screen size first.
+        assert_eq!(e["data"]["command"], "input.screen", "{e}");
+        drop(mcp);
+        d.stop().await;
+    }
+}

@@ -73,6 +73,27 @@ Use a device of your own, never the user's (for example not `emulator-5554`):
 - **Persistent:** `command_run device.create {name, image, profile: "agent-lean"}` (about 4 GB of host RAM instead of ~7.6 GB) and `device.start`; hibernate it with `device.hibernate` when idle.
 - **Full machine:** `pool_get` waits up to `timeout_s` (120 s) for room in the host RAM budget, then fails with `resource_exhausted`. `device.start` fails with it at once; its `data.devices` says what uses the RAM and `data.hibernate_candidates` which running devices are idle longest. Hibernate or release your own devices, or wait; don't hibernate the user's. Booted iOS simulators count against the same budget, at the larger of 1 GB slim or 4 GB stock and what they really use (D51), so a lease past it fails with `resource_exhausted` too; that's one reason `simulator_lease` slims by default.
 
+## Remote hosts
+
+`jidr mcp --host mini` (or `JIDR_HOST=mini`) serves MCP for a [saved host](cli.md#remote-hosts): every tool runs on that machine's devices, over `ssh`. Add it to Claude with the flag in the arguments:
+
+```bash
+claude mcp add jidr-mini -- jidr mcp --host mini
+```
+
+```json
+{
+  "mcpServers": {
+    "jidr-mini": { "command": "/opt/homebrew/bin/jidr", "args": ["mcp", "--host", "mini"] }
+  }
+}
+```
+
+- Screenshots and UI dumps come back inline, as locally.
+- `command_run` and `ca_cert_install` move files for the agent: a local path for a file the command reads (`file.install`'s `apk`, `file.push`, a certificate) is uploaded to the server first and deleted after the command; a file the command writes is downloaded to the local path the agent gave (or to this machine's capture folder). A command that is still running when `timeout_s` ends returns the job, and its files stay on the server until the job ends (the server's 24-hour clean-up removes leftovers).
+- The server may run an older release. `tap`, `swipe`, `type_text` and `ui_dump` check that it has `input.*` and `ui.dump`, and fail with `daemon_stale` (`data.remote: true`, `data.needs_version`) when it doesn't.
+- The server confines a remote connection to its transfers folder, so use a key limited to `command="jidr daemon dial",restrict` in the server's `authorized_keys`; a full login could run `jidr` there without that confinement.
+
 ## Safety policy (D5)
 
 By default an agent can read, interact, start and stop. Commands flagged destructive (`device.delete`, `device.reset`, …) are refused unless:
