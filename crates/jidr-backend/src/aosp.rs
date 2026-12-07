@@ -453,7 +453,19 @@ impl Backend for AospBackend {
                 .is_ok(),
             Err(_) => false,
         };
-        if !(graceful && self.wait_exit(instance, SHUTDOWN_TIMEOUT).await) {
+        // On Windows `instance.pid` is the launcher and QEMU its child: the
+        // stop isn't done until every process of the tree is gone.
+        let tree = process_tree(instance.pid).await;
+        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+        let exited = graceful
+            && self.wait_exit(instance, SHUTDOWN_TIMEOUT).await
+            && wait_all_gone(
+                &tree,
+                deadline.saturating_duration_since(Instant::now()),
+                process_alive,
+            )
+            .await;
+        if !exited {
             // Then the console's `kill`, which ends QEMU from the inside
             // (Windows has no SIGTERM), then the process tree.
             let console = console_kill(instance).await;
@@ -463,9 +475,13 @@ impl Backend for AospBackend {
                 console,
                 "emulator did not shut down; killing"
             );
-            if !(console && self.wait_exit(instance, KILL_WAIT).await) {
-                kill_tree(instance.pid).await;
+            if !(console
+                && self.wait_exit(instance, KILL_WAIT).await
+                && wait_all_gone(&tree, KILL_WAIT, process_alive).await)
+            {
+                kill_all(instance.pid, &tree).await;
                 self.wait_exit(instance, KILL_WAIT).await;
+                wait_all_gone(&tree, KILL_WAIT, process_alive).await;
             }
         }
         if !instance.ports().auto_discovered() {
@@ -529,8 +545,10 @@ impl Backend for AospBackend {
         }
         // The launcher's QEMU child first: killing only the launcher would
         // orphan it.
-        kill_tree(instance.pid).await;
+        let tree = process_tree(instance.pid).await;
+        kill_all(instance.pid, &tree).await;
         self.wait_exit(instance, Duration::from_secs(10)).await;
+        wait_all_gone(&tree, KILL_WAIT, process_alive).await;
         self.exits
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -681,9 +699,57 @@ pub async fn process_alive(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
+/// `pid` and its descendants; just `[pid]` if the lookup fails.
+async fn process_tree(pid: u32) -> Vec<u32> {
+    tokio::task::spawn_blocking(move || process::tree(pid))
+        .await
+        .unwrap_or_else(|_| vec![pid])
+}
+
 /// Kills `pid`'s children, then `pid`.
 async fn kill_tree(pid: u32) {
     let _ = tokio::task::spawn_blocking(move || process::terminate_tree(pid, Kill::Hard)).await;
+}
+
+/// Kills `pid`'s children, then `pid`, then any process of `tree` still
+/// alive (the QEMU child outlives a launcher that already exited).
+async fn kill_all(pid: u32, tree: &[u32]) {
+    let tree = tree.to_vec();
+    let _ = tokio::task::spawn_blocking(move || {
+        process::terminate_tree(pid, Kill::Hard);
+        for p in tree.into_iter().rev() {
+            if process::alive(p) {
+                process::terminate_tree(p, Kill::Hard);
+            }
+        }
+    })
+    .await;
+}
+
+/// Waits until none of `pids` is alive; false if some still are after
+/// `within`. `alive` says whether a pid still runs.
+async fn wait_all_gone<F, Fut>(pids: &[u32], within: Duration, alive: F) -> bool
+where
+    F: Fn(u32) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = Instant::now() + within;
+    loop {
+        let mut any = false;
+        for &p in pids {
+            if alive(p).await {
+                any = true;
+                break;
+            }
+        }
+        if !any {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// Sends `kill` to the emulator's console; true if it was sent.
@@ -768,6 +834,34 @@ mod tests {
             adb: PathBuf::from("/sdk/platform-tools/adb"),
             log_dir: PathBuf::from("/logs"),
         }
+    }
+
+    /// The launcher (pid 1) is gone but its QEMU child (pid 2) lives on:
+    /// the stop must keep waiting until the child is gone too.
+    #[tokio::test]
+    async fn wait_all_gone_waits_for_a_child_outliving_the_launcher() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let child_alive = Arc::new(AtomicBool::new(true));
+        let flag = child_alive.clone();
+        let alive = move |pid: u32| {
+            let flag = flag.clone();
+            async move { pid == 2 && flag.load(Ordering::SeqCst) }
+        };
+        // Still alive after the wait: reported as not gone.
+        assert!(!wait_all_gone(&[1, 2], Duration::from_millis(250), &alive).await);
+        // The child exits while we wait: reported as gone.
+        let flag = child_alive.clone();
+        tokio::spawn(async move {
+            sleep(Duration::from_millis(300)).await;
+            flag.store(false, Ordering::SeqCst);
+        });
+        assert!(wait_all_gone(&[1, 2], Duration::from_secs(10), &alive).await);
+    }
+
+    #[tokio::test]
+    async fn wait_all_gone_returns_at_once_when_nothing_runs() {
+        assert!(wait_all_gone(&[1, 2], Duration::ZERO, |_| async { false }).await);
+        assert!(wait_all_gone(&[], Duration::ZERO, |_| async { true }).await);
     }
 
     #[test]
