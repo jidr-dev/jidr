@@ -213,8 +213,14 @@ impl Emu {
 
 impl Drop for Emu {
     fn drop(&mut self) {
+        let pids = process::tree(self.child.id());
         process::terminate_tree(self.child.id(), Kill::Hard);
         let _ = self.child.wait();
+        // On Windows QEMU outlives its launcher and holds the AVD lock until it exits.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while pids.iter().any(|&p| process::alive(p)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 }
 
