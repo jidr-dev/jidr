@@ -95,7 +95,13 @@ async fn hibernate_resume_and_quick_boot() {
     let after = top_activity(&info);
     println!("on top after: {after}");
     assert_eq!(after, before, "the same activity is on top");
-    assert!(resumed <= 15.0, "resume took {resumed:.1} s (> 15 s)");
+    // Windows: software GPU under WHPX on a 4-vCPU hosted runner; measured 21.1 s.
+    let bound = if cfg!(windows) { 30.0 } else { 15.0 };
+    println!("resume bound: {bound:.0} s");
+    assert!(
+        resumed <= bound,
+        "resume took {resumed:.1} s (> {bound:.0} s)"
+    );
 
     // Regression: a plain stop saves quick-boot state, and the next start
     // loads it instead of cold booting.
