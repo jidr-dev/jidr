@@ -444,6 +444,10 @@ impl Backend for AospBackend {
     }
 
     async fn stop(&self, instance: &InstanceInfo) -> JidrResult<()> {
+        // On Windows `instance.pid` is the launcher and QEMU its child: the
+        // stop isn't done until every process of the tree is gone. Record the
+        // tree before the shutdown request, since the launcher may exit early.
+        let tree = process_tree(instance.pid).await;
         let graceful = match grpc::connect(instance).await {
             Ok((mut c, _)) => c
                 .set_vm_state(VmRunState {
@@ -453,9 +457,6 @@ impl Backend for AospBackend {
                 .is_ok(),
             Err(_) => false,
         };
-        // On Windows `instance.pid` is the launcher and QEMU its child: the
-        // stop isn't done until every process of the tree is gone.
-        let tree = process_tree(instance.pid).await;
         let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
         let exited = graceful
             && self.wait_exit(instance, SHUTDOWN_TIMEOUT).await
