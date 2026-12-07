@@ -12,6 +12,7 @@ mod sim;
 mod uninstall;
 
 use std::io::{BufRead, IsTerminal, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -539,8 +540,7 @@ async fn before_connect(paths: &JidrPaths, cmd: &Cmd, out: Out) -> JidrResult<bo
         let home = dirs_home()?;
         let tools = server::Tools::from_env();
         let report = if matches!(cmd, ServerCmd::Install) {
-            let exe = std::env::current_exe()
-                .map_err(|e| JidrError::unexpected(format!("finding this jidr: {e}")))?;
+            let exe = server::service_exe(platform)?;
             server::install(platform, &home, &exe, &tools)?
         } else {
             server::uninstall(platform, &home, &tools)?
@@ -563,10 +563,16 @@ async fn before_connect(paths: &JidrPaths, cmd: &Cmd, out: Out) -> JidrResult<bo
         };
         confirm(out, *yes, what)?;
         let home = dirs_home()?;
-        let report = uninstall::run(paths, &home, *purge).await?;
+        // First, or the service would restart the daemon this stops.
+        let server_service = remove_server_service(&home)?;
+        let mut report = uninstall::run(paths, &home, *purge).await?;
+        report.server_service = server_service;
         let v = serde_json::to_value(&report).unwrap_or(Value::Null);
         out.ok(&v, |_| {
             let mut lines = Vec::new();
+            if let Some(f) = &report.server_service {
+                lines.push(format!("Removed the Jidr server service {}.", f.display()));
+            }
             if !report.stopped_devices.is_empty() {
                 lines.push(format!("Stopped {}.", report.stopped_devices.join(", ")));
             }
@@ -589,6 +595,20 @@ async fn before_connect(paths: &JidrPaths, cmd: &Cmd, out: Out) -> JidrResult<bo
         return Ok(true);
     }
     Ok(false)
+}
+
+/// `jidr uninstall`: runs `jidr server uninstall` when this machine has the
+/// server's service file, and returns that file. Windows and other platforms
+/// have none.
+fn remove_server_service(home: &Path) -> JidrResult<Option<PathBuf>> {
+    let Ok(platform) = server::Platform::current() else {
+        return Ok(None);
+    };
+    if !server::service_file(platform, home).is_file() {
+        return Ok(None);
+    }
+    let report = server::uninstall(platform, home, &server::Tools::from_env())?;
+    Ok((report.action == "removed").then_some(report.file))
 }
 
 /// `jidr sync …` (#27).

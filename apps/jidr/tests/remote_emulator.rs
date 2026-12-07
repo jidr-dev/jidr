@@ -27,6 +27,9 @@ fn home() -> PathBuf {
     PathBuf::from(std::env::var_os("HOME").unwrap())
 }
 
+/// `JIDR_TEST_SDK`, else Android Studio's default as the daemon's emulator
+/// tests have it (`crates/jidr-daemon/tests/common/emulator.rs`; this file is
+/// unix-only, so it has no Windows branch).
 fn test_sdk() -> PathBuf {
     std::env::var_os("JIDR_TEST_SDK")
         .map(PathBuf::from)

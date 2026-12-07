@@ -85,20 +85,22 @@ fn status_text_lists_the_checks() {
 
 // ---- `server install` and `uninstall` ----------------------------------
 
+#[cfg(unix)]
 const UNIT_GOLDEN: &str = "[Unit]
 Description=Jidr daemon (server mode)
-After=network.target
 
 [Service]
 Type=simple
 ExecStart={EXE} daemon --server
 Restart=on-failure
 RestartSec=5
+KillMode=process
 
 [Install]
 WantedBy=default.target
 ";
 
+#[cfg(unix)]
 const PLIST_GOLDEN: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -114,6 +116,11 @@ const PLIST_GOLDEN: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>AbandonProcessGroup</key>
   <true/>
 </dict>
 </plist>
@@ -126,6 +133,8 @@ struct Setup {
     env: Env,
     home: PathBuf,
     log: PathBuf,
+    /// The fake programs by name (`systemctl`, `loginctl`, `launchctl`, …).
+    fakes: Vec<(&'static str, PathBuf)>,
 }
 
 impl Setup {
@@ -163,16 +172,23 @@ impl Setup {
                 json!([{ "exit": 1, "stderr": "does not exist\n" }]),
             ),
         ];
+        let mut fakes = Vec::new();
         for (name, var, rules) in tools {
             let fake = install_fake(&bin, name, &rules).unwrap();
-            env.set_env(var, fake);
+            env.set_env(var, &fake);
+            fakes.push((name, fake));
         }
         Self {
             _tmp: tmp,
             env,
             home,
             log,
+            fakes,
         }
+    }
+
+    fn fake(&self, name: &str) -> &Path {
+        &self.fakes.iter().find(|(n, _)| *n == name).unwrap().1
     }
 
     fn calls(&self) -> Vec<String> {
@@ -185,6 +201,7 @@ impl Setup {
 }
 
 /// The file with the `jidr` binary's path replaced by `{EXE}`.
+#[cfg(unix)]
 fn golden_form(file: &Path) -> String {
     let content = std::fs::read_to_string(file).unwrap();
     let exe = Path::new(env!("CARGO_BIN_EXE_jidr"));
@@ -194,6 +211,16 @@ fn golden_form(file: &Path) -> String {
         .replace(canonical.to_string_lossy().as_ref(), "{EXE}")
 }
 
+/// A fake tool whose `fail_args` call fails (exit 1, `boom`) while `flag`
+/// exists, and that logs every call to `log`.
+fn fail_while(flag: &Path, log: &Path, fail_args: &[&str]) -> serde_json::Value {
+    json!([
+        { "args": fail_args, "if_exists": flag, "log_args_to": log, "exit": 1, "stderr": "boom\n" },
+        { "log_args_to": log, "exit": 0 },
+    ])
+}
+
+#[cfg(unix)]
 #[test]
 fn linux_install_then_uninstall_writes_and_removes_the_unit() {
     let s = Setup::new("linux");
@@ -207,8 +234,8 @@ fn linux_install_then_uninstall_writes_and_removes_the_unit() {
         s.calls(),
         [
             "--user daemon-reload",
+            "enable-linger",
             "--user enable --now jidr.service",
-            "enable-linger"
         ]
     );
     assert!(r["warnings"].to_string().contains("kvm group"), "{r}");
@@ -303,4 +330,106 @@ fn install_and_uninstall_refuse_host() {
         s.env.fail(&["--host", "mini", "server", verb], 2);
     }
     assert!(s.calls().is_empty());
+}
+
+#[test]
+fn a_failed_update_restores_the_old_unit_so_a_rerun_starts_the_service() {
+    let s = Setup::new("linux");
+    let unit = s.home.join(".config/systemd/user/jidr.service");
+    std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+    // A unit of another `jidr`, as left by an earlier install.
+    let old = "[Unit]\nDescription=old\n";
+    std::fs::write(&unit, old).unwrap();
+
+    // `enable --now` fails while the flag exists.
+    let flag = s.home.join("fail");
+    std::fs::write(&flag, "").unwrap();
+    jidr_testkit::set_rules(
+        s.fake("systemctl"),
+        &fail_while(&flag, &s.log, &["--user", "enable", "*"]),
+    )
+    .unwrap();
+    let (code, v) = s.env.json(&["server", "install"]);
+    assert_ne!(code, 0, "{v}");
+    assert_eq!(std::fs::read_to_string(&unit).unwrap(), old);
+
+    // The rerun sees a different unit, so it installs and starts it again.
+    std::fs::remove_file(&flag).unwrap();
+    let r = s.env.ok(&["server", "install"]);
+    assert_eq!(r["action"], "updated", "{r}");
+    assert!(
+        s.calls().iter().any(|c| c == "--user restart jidr.service"),
+        "{:?}",
+        s.calls()
+    );
+    assert_ne!(std::fs::read_to_string(&unit).unwrap(), old);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_linger_leaves_no_unit_and_nothing_running() {
+    let s = Setup::new("linux");
+    let flag = s.home.join("fail");
+    std::fs::write(&flag, "").unwrap();
+    jidr_testkit::set_rules(
+        s.fake("loginctl"),
+        &fail_while(&flag, &s.log, &["enable-linger"]),
+    )
+    .unwrap();
+    let (code, v) = s.env.json(&["server", "install"]);
+    assert_ne!(code, 0, "{v}");
+    assert!(!s.home.join(".config/systemd/user/jidr.service").exists());
+    // The unit is never enabled or started.
+    assert!(
+        !s.calls().iter().any(|c| c.contains("enable --now")),
+        "{:?}",
+        s.calls()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_mac_update_retries_bootstrap_after_bootout() {
+    let s = Setup::new("macos");
+    let plist = s.home.join("Library/LaunchAgents/ly.jidr.daemon.plist");
+    std::fs::create_dir_all(plist.parent().unwrap()).unwrap();
+    std::fs::write(&plist, "old").unwrap();
+    // The first `bootstrap` fails (launchd is still unloading), the next works.
+    let marker = s.home.join("tried");
+    jidr_testkit::set_rules(
+        s.fake("launchctl"),
+        &json!([
+            { "args": ["bootstrap"], "unless_exists": marker, "touch": marker,
+              "log_args_to": s.log, "exit": 5, "stderr": "Bootstrap failed: 5\n" },
+            { "log_args_to": s.log, "exit": 0 },
+        ]),
+    )
+    .unwrap();
+    let r = s.env.ok(&["server", "install"]);
+    assert_eq!(r["action"], "updated", "{r}");
+    let calls = s.calls();
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert!(calls[0].starts_with("bootout "), "{calls:?}");
+    assert!(calls[1].starts_with("bootstrap "), "{calls:?}");
+    assert!(calls[2].starts_with("bootstrap "), "{calls:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn jidr_uninstall_removes_the_server_service_first() {
+    let s = Setup::new("linux");
+    let unit = s.home.join(".config/systemd/user/jidr.service");
+    s.env.ok(&["server", "install"]);
+    assert!(unit.is_file());
+    let (code, v) = s.env.json(&["uninstall", "--yes"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["result"]["server_service"], json!(unit), "{v}");
+    assert!(!unit.exists());
+    assert!(
+        s.calls()
+            .iter()
+            .any(|c| c == "--user disable --now jidr.service"),
+        "{:?}",
+        s.calls()
+    );
 }

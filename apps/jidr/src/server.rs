@@ -41,11 +41,14 @@ pub fn report(
     budget: &Value,
     xcode: Option<Result<Value, String>>,
 ) -> Value {
+    // A daemon from before D53 lacks `os` and `server`: both are unknown then.
+    let older = daemon.get("os").is_none() || daemon.get("server").is_none();
     let hypervisor = json!({
         "kind": match daemon["os"].as_str() {
             Some("macos") => "hvf",
             Some("windows") => "whpx",
-            _ => "kvm",
+            Some(_) => "kvm",
+            None => "unknown",
         },
         "ready": sdk["hypervisor"].as_bool().unwrap_or(false),
         "problem": sdk["hypervisor_problem"],
@@ -67,7 +70,7 @@ pub fn report(
             "socket": daemon["socket"],
             "os": daemon["os"],
         },
-        "server": daemon["server"].as_bool().unwrap_or(false),
+        "server": daemon["server"].as_bool().map_or(Value::Null, Value::Bool),
         "hypervisor": hypervisor,
         "xcode": xcode,
         "sdk": {
@@ -80,13 +83,17 @@ pub fn report(
         "transfers": daemon["transfers"],
         "gui_session": daemon["gui_session"],
     });
-    r["warnings"] = json!(warnings(&r));
+    let mut w = warnings(&r);
+    if older {
+        w.insert(0, "The jidr on that machine is older than this one: its daemon.status doesn't report the operating system or server mode, so those checks are skipped. Update jidr there".to_owned());
+    }
+    r["warnings"] = json!(w);
     r
 }
 
 fn warnings(r: &Value) -> Vec<String> {
     let mut w = Vec::new();
-    if r["server"] != true {
+    if r["server"] == false {
         w.push(
             "The daemon isn't in server mode, so it exits when idle; run `jidr daemon --server`"
                 .to_owned(),
@@ -134,12 +141,15 @@ fn warnings(r: &Value) -> Vec<String> {
     w
 }
 
+fn yes_no(b: bool) -> &'static str {
+    if b { "yes" } else { "no" }
+}
+
 fn mb(bytes: &Value) -> String {
     format!("{} MB", bytes.as_u64().unwrap_or(0) / (1024 * 1024))
 }
 
 pub fn text(r: &Value) -> String {
-    let yes_no = |b: bool| if b { "yes" } else { "no" };
     let mut lines = vec![
         format!(
             "Daemon: {} (pid {}, up {} s, {})",
@@ -148,7 +158,10 @@ pub fn text(r: &Value) -> String {
             r["daemon"]["uptime_s"],
             r["daemon"]["os"].as_str().unwrap_or("?"),
         ),
-        format!("Server mode: {}", yes_no(r["server"] == true)),
+        format!(
+            "Server mode: {}",
+            r["server"].as_bool().map_or("unknown", yes_no)
+        ),
     ];
     let h = &r["hypervisor"];
     lines.push(format!(
@@ -233,6 +246,7 @@ const LOGINCTL_ENV: &str = "JIDR_LOGINCTL";
 const FDESETUP_ENV: &str = "JIDR_FDESETUP";
 const DEFAULTS_ENV: &str = "JIDR_DEFAULTS";
 const ID_ENV: &str = "JIDR_ID";
+const KVM_DEVICE_ENV: &str = "JIDR_KVM_DEVICE";
 const UNIT_NAME: &str = "jidr.service";
 
 /// The service manager of the machine.
@@ -283,6 +297,8 @@ pub struct Tools {
     pub defaults: OsString,
     /// `id -nG`: the user's groups.
     pub id: OsString,
+    /// The KVM device; world-writable means no group is needed.
+    pub kvm_device: PathBuf,
 }
 
 impl Tools {
@@ -299,6 +315,7 @@ impl Tools {
             fdesetup: tool(FDESETUP_ENV, "fdesetup"),
             defaults: tool(DEFAULTS_ENV, "defaults"),
             id: tool(ID_ENV, "id"),
+            kvm_device: PathBuf::from(tool(KVM_DEVICE_ENV, "/dev/kvm")),
         }
     }
 }
@@ -314,18 +331,22 @@ pub struct SetupReport {
     pub warnings: Vec<String>,
 }
 
-/// The systemd user unit that runs `exe daemon --server`.
+/// The systemd user unit that runs `exe daemon --server`. `KillMode=process`
+/// and the plist's `AbandonProcessGroup` keep the emulators, which the daemon
+/// spawns into its own process group, running when the service stops (D4).
+/// `Restart=on-failure` and `KeepAlive` `SuccessfulExit` false both restart a
+/// crash but not the clean exit of `jidr daemon stop`.
 pub fn render_unit(exe: &Path) -> String {
     format!(
         "[Unit]\n\
          Description=Jidr daemon (server mode)\n\
-         After=network.target\n\
          \n\
          [Service]\n\
          Type=simple\n\
          ExecStart={} daemon --server\n\
          Restart=on-failure\n\
          RestartSec=5\n\
+         KillMode=process\n\
          \n\
          [Install]\n\
          WantedBy=default.target\n",
@@ -350,7 +371,7 @@ fn systemd_word(s: &str) -> String {
 }
 
 /// The LaunchAgent plist that runs `exe daemon --server` in the user's GUI
-/// session and keeps it running.
+/// session and restarts it after a crash (see [`render_unit`]).
 pub fn render_plist(exe: &Path) -> String {
     let exe = exe
         .to_string_lossy()
@@ -373,6 +394,11 @@ pub fn render_plist(exe: &Path) -> String {
          \x20 <key>RunAtLoad</key>\n\
          \x20 <true/>\n\
          \x20 <key>KeepAlive</key>\n\
+         \x20 <dict>\n\
+         \x20   <key>SuccessfulExit</key>\n\
+         \x20   <false/>\n\
+         \x20 </dict>\n\
+         \x20 <key>AbandonProcessGroup</key>\n\
          \x20 <true/>\n\
          </dict>\n\
          </plist>\n"
@@ -470,9 +496,15 @@ pub fn install(
         .map_err(|e| JidrError::unexpected(format!("writing {}: {e}", file.display())))?;
     if let Err(e) = start(platform, home, &file, existing.is_some(), tools) {
         // Otherwise a second `install` would take the file for a finished one.
-        if existing.is_none() {
-            let _ = std::fs::remove_file(&file);
+        match &existing {
+            None => {
+                let _ = std::fs::remove_file(&file);
+            }
+            Some(old) => {
+                let _ = std::fs::write(&file, old);
+            }
         }
+        reload_after_rollback(platform, home, &file, existing.is_some(), tools);
         return Err(e);
     }
     Ok(SetupReport {
@@ -487,6 +519,11 @@ pub fn install(
     })
 }
 
+/// How often `launchctl bootstrap` is tried after a `bootout`, and the pause
+/// between tries: launchd may still be tearing the old agent down.
+const BOOTSTRAP_TRIES: u32 = 5;
+const BOOTSTRAP_PAUSE: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Loads and starts the service whose file was just written.
 fn start(
     platform: Platform,
@@ -499,6 +536,8 @@ fn start(
         Platform::Linux => {
             let hint = " (`systemctl --user` needs a login session of this user: log in over ssh or at the console and try again)";
             run_tool(&tools.systemctl, &["--user", "daemon-reload"], hint)?;
+            // Before the unit starts, so a failure leaves nothing running.
+            run_tool(&tools.loginctl, &["enable-linger"], "")?;
             run_tool(
                 &tools.systemctl,
                 &["--user", "enable", "--now", UNIT_NAME],
@@ -507,7 +546,7 @@ fn start(
             if replacing {
                 run_tool(&tools.systemctl, &["--user", "restart", UNIT_NAME], hint)?;
             }
-            run_tool(&tools.loginctl, &["enable-linger"], "")
+            Ok(())
         }
         Platform::Macos => {
             let domain = format!("gui/{}", home_uid(home)?);
@@ -519,11 +558,50 @@ fn start(
                     "",
                 );
             }
-            run_tool(
-                &tools.launchctl,
-                &["bootstrap", &domain, &file.to_string_lossy()],
-                " (the agent loads into the user's GUI session: log in to the Mac, or turn on automatic login, then run `jidr server install` again)",
-            )
+            let hint = " (the agent loads into the user's GUI session: log in to the Mac, or turn on automatic login, then run `jidr server install` again)";
+            let tries = if replacing { BOOTSTRAP_TRIES } else { 1 };
+            let mut last = Ok(());
+            for attempt in 0..tries {
+                if attempt > 0 {
+                    std::thread::sleep(BOOTSTRAP_PAUSE);
+                }
+                last = run_tool(
+                    &tools.launchctl,
+                    &["bootstrap", &domain, &file.to_string_lossy()],
+                    hint,
+                );
+                if last.is_ok() {
+                    break;
+                }
+            }
+            last
+        }
+    }
+}
+
+/// After a failed start whose file was put back (or removed), tells the
+/// service manager what is on disk again, as far as it can: Linux reloads its
+/// units, and a Mac loads the previous agent again, which `bootout` took
+/// down. Failures here are ignored; the start's error is what the user sees.
+fn reload_after_rollback(
+    platform: Platform,
+    home: &Path,
+    file: &Path,
+    restored: bool,
+    tools: &Tools,
+) {
+    match platform {
+        Platform::Linux => {
+            let _ = run_tool(&tools.systemctl, &["--user", "daemon-reload"], "");
+        }
+        Platform::Macos => {
+            if restored && let Ok(uid) = home_uid(home) {
+                let _ = run_tool(
+                    &tools.launchctl,
+                    &["bootstrap", &format!("gui/{uid}"), &file.to_string_lossy()],
+                    "",
+                );
+            }
         }
     }
 }
@@ -578,10 +656,8 @@ fn install_warnings(platform: Platform, exe: &Path, tools: &Tools) -> Vec<String
     w.extend(ssh_path_warning(platform, exe));
     match platform {
         Platform::Linux => {
-            if let Some(groups) = probe(&tools.id, &["-nG"])
-                && !groups.split_whitespace().any(|g| g == "kvm")
-            {
-                w.push("This user isn't in the kvm group, so emulators can't use KVM: run `sudo usermod -aG kvm $USER`, then log out and back in".to_owned());
+            if let Some(groups) = probe(&tools.id, &["-nG"]) {
+                w.extend(kvm_group_warning(&groups, device_mode(&tools.kvm_device)));
             }
         }
         Platform::Macos => {
@@ -604,6 +680,32 @@ fn install_warnings(platform: Platform, exe: &Path, tools: &Tools) -> Vec<String
     w
 }
 
+/// The permission bits of the device at `path`, `None` when it isn't there.
+#[cfg(unix)]
+fn device_mode(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .ok()
+        .map(|m| m.permissions().mode() & 0o777)
+}
+
+#[cfg(not(unix))]
+fn device_mode(_path: &Path) -> Option<u32> {
+    None
+}
+
+/// A warning when the user (whose `groups` are given) isn't in the `kvm`
+/// group, unless the device is readable and writable by everyone
+/// (`kvm_mode`, its permission bits). With lingering on, the user's systemd
+/// manager outlives logins, so it must be restarted to learn the new group.
+pub fn kvm_group_warning(groups: &str, kvm_mode: Option<u32>) -> Option<String> {
+    if groups.split_whitespace().any(|g| g == "kvm") || kvm_mode.is_some_and(|m| m & 0o006 == 0o006)
+    {
+        return None;
+    }
+    Some("This user isn't in the kvm group, so emulators can't use KVM: run `sudo usermod -aG kvm $USER`, then restart your user manager (`sudo systemctl restart user@$(id -u).service`) or reboot; logging out and in again isn't enough while lingering keeps it running".to_owned())
+}
+
 /// The `PATH` a non-interactive `ssh host command` gets by default. macOS is
 /// what gate 0a (2026-12-07) saw on an M1 Mac. Linux is the usual
 /// Debian/Ubuntu default as documented: gate 0a only checked that
@@ -620,6 +722,43 @@ fn default_ssh_path(platform: Platform) -> &'static [&'static str] {
             "/bin",
         ],
     }
+}
+
+/// The path to pin the service to. `current_exe()` is the real file (on
+/// Linux `/proc/self/exe` resolves symlinks), so a symlinked install such as
+/// `/usr/local/bin/jidr` would otherwise be pinned to a versioned path that
+/// moves on upgrade. This prefers a `jidr` entry of a default ssh `PATH`
+/// folder, then of `path_dirs`, that `canonical` resolves to the same file as
+/// `current`; else `current`.
+pub fn choose_exe(
+    platform: Platform,
+    current: &Path,
+    path_dirs: &[PathBuf],
+    canonical: impl Fn(&Path) -> Option<PathBuf>,
+) -> PathBuf {
+    let Some(real) = canonical(current) else {
+        return current.to_path_buf();
+    };
+    let name = format!("jidr{}", std::env::consts::EXE_SUFFIX);
+    default_ssh_path(platform)
+        .iter()
+        .map(PathBuf::from)
+        .chain(path_dirs.iter().cloned())
+        .map(|dir| dir.join(&name))
+        .find(|c| canonical(c).is_some_and(|r| r == real))
+        .unwrap_or_else(|| current.to_path_buf())
+}
+
+/// [`choose_exe`] for the running `jidr`, with the real `PATH`.
+pub fn service_exe(platform: Platform) -> JidrResult<PathBuf> {
+    let current = std::env::current_exe()
+        .map_err(|e| JidrError::unexpected(format!("finding this jidr: {e}")))?;
+    let dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    Ok(choose_exe(platform, &current, &dirs, |p| {
+        std::fs::canonicalize(p).ok()
+    }))
 }
 
 /// A warning when the folder of `exe` isn't on the default non-interactive
@@ -708,6 +847,51 @@ mod tests {
         assert!(t.contains("Remote connections: 2"), "{t}");
         assert!(t.contains("Transfers folder: 3 MB of 8192 MB"), "{t}");
         assert!(!t.contains("GUI session"), "{t}");
+    }
+
+    #[test]
+    fn an_older_daemon_status_is_unknown_not_a_plain_linux_daemon() {
+        let old = json!({ "version": "0.9.0", "pid": 7, "uptime_s": 3, "socket": "/s" });
+        let r = report(&old, &sdk(true), &json!({}), None);
+        assert!(r["server"].is_null(), "{r}");
+        assert_eq!(r["hypervisor"]["kind"], "unknown");
+        let w = r["warnings"].to_string();
+        assert!(w.contains("older than this one"), "{w}");
+        assert!(!w.contains("server mode, so it exits"), "{w}");
+        assert!(text(&r).contains("Server mode: unknown"));
+    }
+
+    #[test]
+    fn the_kvm_warning_needs_no_group_when_the_device_is_open_to_everyone() {
+        assert!(kvm_group_warning("me staff", None).is_some());
+        assert!(kvm_group_warning("me staff", Some(0o660)).is_some());
+        assert!(kvm_group_warning("me staff", Some(0o666)).is_none());
+        assert!(kvm_group_warning("me kvm", Some(0o660)).is_none());
+        let w = kvm_group_warning("me", None).unwrap();
+        assert!(w.contains("user@"), "{w}");
+    }
+
+    #[test]
+    fn the_service_pins_the_symlink_on_path_not_its_target() {
+        let real = PathBuf::from("/opt/jidr/1.2.3/jidr");
+        let link = PathBuf::from("/usr/local/bin/jidr");
+        let canonical = |p: &Path| {
+            let p = p.to_path_buf();
+            (p == real || p == link).then(|| real.clone())
+        };
+        // The symlink in a default ssh folder wins over the real file.
+        assert_eq!(choose_exe(Platform::Linux, &real, &[], canonical), link);
+        // A folder of $PATH counts too.
+        let elsewhere = [PathBuf::from("/usr/local/bin")];
+        assert_eq!(
+            choose_exe(Platform::Macos, &real, &elsewhere, canonical),
+            link
+        );
+        // No entry points at it: the running file.
+        let none = |p: &Path| (p == real).then(|| real.clone());
+        assert_eq!(choose_exe(Platform::Linux, &real, &elsewhere, none), real);
+        // Nothing resolves (a deleted binary): the running file, unchecked.
+        assert_eq!(choose_exe(Platform::Linux, &real, &[], |_| None), real);
     }
 
     #[test]

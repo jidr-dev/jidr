@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use jidr_adb::{Adb, InstallOptions};
@@ -30,6 +31,26 @@ pub struct CoreProvider {
     server: bool,
     /// The daemon's count of open remote connections.
     remote_clients: Arc<AtomicUsize>,
+    /// The two slow parts of `daemon.status`, which the GUI asks for every
+    /// 3 s: see [`STATUS_CACHE`].
+    transfers_bytes: Mutex<Option<(Instant, u64)>>,
+    gui_session: Mutex<Option<(Instant, Option<bool>)>>,
+}
+
+/// How long `daemon.status` reuses the size of the transfers folder and the
+/// GUI-session probe.
+const STATUS_CACHE: Duration = Duration::from_secs(30);
+
+/// The value in `slot` when it is younger than [`STATUS_CACHE`].
+fn fresh<T: Copy>(slot: &Mutex<Option<(Instant, T)>>) -> Option<T> {
+    slot.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .filter(|(at, _)| at.elapsed() < STATUS_CACHE)
+        .map(|(_, v)| v)
+}
+
+fn remember<T>(slot: &Mutex<Option<(Instant, T)>>, value: T) {
+    *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), value));
 }
 
 impl CoreProvider {
@@ -38,6 +59,8 @@ impl CoreProvider {
             state,
             server,
             remote_clients,
+            transfers_bytes: Mutex::new(None),
+            gui_session: Mutex::new(None),
         }
     }
 
@@ -45,14 +68,28 @@ impl CoreProvider {
     /// server side (D53).
     async fn daemon_status(&self) -> JidrResult<Value> {
         let devices = self.state.devices().await;
-        let transfers = self.state.paths.transfers_dir();
-        let bytes = tokio::task::spawn_blocking(move || crate::transfers::dir_size(&transfers))
-            .await
-            .unwrap_or(0);
-        let data = self.state.paths.data.clone();
-        let gui_session = tokio::task::spawn_blocking(move || gui_session(&data))
-            .await
-            .unwrap_or(None);
+        let bytes = match fresh(&self.transfers_bytes) {
+            Some(b) => b,
+            None => {
+                let transfers = self.state.paths.transfers_dir();
+                let b = tokio::task::spawn_blocking(move || crate::transfers::dir_size(&transfers))
+                    .await
+                    .unwrap_or(0);
+                remember(&self.transfers_bytes, b);
+                b
+            }
+        };
+        let gui_session = match fresh(&self.gui_session) {
+            Some(g) => g,
+            None => {
+                let data = self.state.paths.data.clone();
+                let g = tokio::task::spawn_blocking(move || gui_session(&data))
+                    .await
+                    .unwrap_or(None);
+                remember(&self.gui_session, g);
+                g
+            }
+        };
         Ok(json!({
             "version": env!("CARGO_PKG_VERSION"),
             "protocol": crate::rpc::PROTOCOL_VERSION,
@@ -89,7 +126,7 @@ fn gui_session(data: &std::path::Path) -> Option<bool> {
         use std::os::unix::fs::MetadataExt;
         let uid = std::fs::metadata(data).ok()?.uid();
         let program = std::env::var_os(LAUNCHCTL_ENV).unwrap_or_else(|| "launchctl".into());
-        probe_gui_session(&program, uid)
+        probe_gui_session(&program, uid, PROBE_TIMEOUT)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -98,16 +135,36 @@ fn gui_session(data: &std::path::Path) -> Option<bool> {
     }
 }
 
+/// The longest the GUI-session probe may run.
 #[cfg(target_os = "macos")]
-fn probe_gui_session(program: &std::ffi::OsStr, uid: u32) -> Option<bool> {
-    std::process::Command::new(program)
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// `Some(true)` when `launchctl print gui/<uid>` succeeds, `Some(false)` when
+/// it fails, `None` when it can't run or doesn't finish within `timeout`
+/// (the child is killed).
+#[cfg(target_os = "macos")]
+fn probe_gui_session(program: &std::ffi::OsStr, uid: u32, timeout: Duration) -> Option<bool> {
+    let mut child = std::process::Command::new(program)
         .args(["print", &format!("gui/{uid}")])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status()
-        .ok()
-        .map(|s| s.success())
+        .spawn()
+        .ok()?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status.success()),
+            Ok(None) if start.elapsed() < timeout => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
 }
 
 // ---- params -------------------------------------------------------------
@@ -1458,6 +1515,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn the_gui_session_probe_follows_launchctl_print() {
+        let secs = Duration::from_secs(5);
         let tmp = tempfile::tempdir().unwrap();
         let log = tmp.path().join("args.log");
         let ok = jidr_testkit::install_fake(
@@ -1466,7 +1524,7 @@ mod tests {
             &json!([{ "log_args_to": log, "exit": 0 }]),
         )
         .unwrap();
-        assert_eq!(probe_gui_session(ok.as_os_str(), 501), Some(true));
+        assert_eq!(probe_gui_session(ok.as_os_str(), 501, secs), Some(true));
         assert_eq!(
             std::fs::read_to_string(&log).unwrap().trim(),
             "print gui/501"
@@ -1477,10 +1535,23 @@ mod tests {
             &json!([{ "exit": 113 }]),
         )
         .unwrap();
-        assert_eq!(probe_gui_session(no.as_os_str(), 501), Some(false));
+        assert_eq!(probe_gui_session(no.as_os_str(), 501, secs), Some(false));
         assert_eq!(
-            probe_gui_session(std::ffi::OsStr::new("/nonexistent/launchctl"), 501),
+            probe_gui_session(std::ffi::OsStr::new("/nonexistent/launchctl"), 501, secs),
             None
         );
+        // A probe that hangs is killed and counts as unknown.
+        let slow = jidr_testkit::install_fake(
+            &tmp.path().join("slow"),
+            "launchctl",
+            &json!([{ "sleep_ms": 5000 }]),
+        )
+        .unwrap();
+        let started = Instant::now();
+        assert_eq!(
+            probe_gui_session(slow.as_os_str(), 501, Duration::from_millis(200)),
+            None
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 }

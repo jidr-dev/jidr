@@ -31,7 +31,9 @@ The service runs the absolute path of the `jidr` you ran `install` with, so inst
 
 ### Linux
 
-`install` writes the systemd user unit `~/.config/systemd/user/jidr.service`, runs `systemctl --user enable --now jidr.service` and `loginctl enable-linger`, so the daemon runs at boot without anyone logged in. It warns when your user isn't in the `kvm` group; add it (`sudo usermod -aG kvm $USER`) and log in again, since emulators need KVM. `uninstall` disables the unit and removes the file; it leaves lingering on, because other services of yours may use it (`loginctl disable-linger` turns it off).
+`install` writes the systemd user unit `~/.config/systemd/user/jidr.service`, runs `systemctl --user enable --now jidr.service` and `loginctl enable-linger`, so the daemon runs at boot without anyone logged in. It warns when your user isn't in the `kvm` group (and `/dev/kvm` isn't open to everyone); add it (`sudo usermod -aG kvm $USER`), then restart your user manager (`sudo systemctl restart user@$(id -u).service`) or reboot, since emulators need KVM. Logging out and in again isn't enough: lingering keeps the manager, and so the service, running with the groups it started with. `uninstall` disables the unit and removes the file; it leaves lingering on, because other services of yours may use it (`loginctl disable-linger` turns it off). `jidr uninstall` runs it first when the unit exists.
+
+The unit has `Restart=on-failure` and `KillMode=process`: a crash restarts the daemon after 5 s, `jidr daemon stop` (a clean exit) leaves it stopped until the next boot or `systemctl --user start jidr`, and stopping the service doesn't kill running emulators, which outlive the daemon (D4). If the daemon crashes or is stopped with `jidr daemon stop`, the emulators keep running; the next daemon adopts them.
 
 Gate 0a (2026-12-07) ran on an AWS `m8i.2xlarge` in `eu-central-1` (Ubuntu 24.04, 8 vCPU, KVM inside the EC2 VM, so nested virtualization): the daemon answered over `ssh <host> jidr daemon dial`, and an API 33 `google_apis` `x86_64` emulator booted under `-gpu swiftshader` in 39 s. That run used a debug build linked into `/usr/local/bin` and the daemon `dial` started itself, not the `jidr.service` unit. Not checked yet: that the unit starts at boot with lingering on, and the Linux release tarball.
 
@@ -39,7 +41,7 @@ Gate 0a (2026-12-07) ran on an AWS `m8i.2xlarge` in `eu-central-1` (Ubuntu 24.04
 
 ### macOS
 
-`install` writes the LaunchAgent `~/Library/LaunchAgents/ly.jidr.daemon.plist` (`RunAtLoad` and `KeepAlive`, so launchd starts the daemon when you log in and restarts it if it stops) and loads it with `launchctl bootstrap gui/<uid>`, where `<uid>` is the owner of your home directory. An agent belongs to a user's GUI session: the iOS simulator and its input runner are meant to be started from that session. `uninstall` runs `launchctl bootout` and removes the plist.
+`install` writes the LaunchAgent `~/Library/LaunchAgents/ly.jidr.daemon.plist` (`RunAtLoad` and `KeepAlive` with `SuccessfulExit` false, so launchd starts the daemon when you log in and restarts it after a crash, but not after `jidr daemon stop`, which exits cleanly; `AbandonProcessGroup`, so emulators keep running when the agent is unloaded) and loads it with `launchctl bootstrap gui/<uid>`, where `<uid>` is the owner of your home directory. An agent belongs to a user's GUI session: the iOS simulator and its input runner are meant to be started from that session. `uninstall` runs `launchctl bootout` and removes the plist; `jidr uninstall` runs it first when the plist exists. When `install` replaces a running agent it retries `launchctl bootstrap` a few times, since launchd can still be unloading the old one.
 
 You need the agent when nobody is logged in: it starts the daemon at login and keeps it alive. Gate 0a (2026-12-07, an M1 Pro MacBook over `ssh localhost`, Xcode 27.1, iOS 26.1 simulator) found that a daemon started from a bare SSH session, with no LaunchAgent, also booted simulators and tapped while its owner was logged in at the console: the simulator service runs in the owner's GUI session and any session of the same user reaches it. With the agent, `dial` kickstarted `ly.jidr.daemon`, a simulator was created and booted in 98 s, and taps worked. That run used a hand-made plist, not `jidr server install`. **The same with nobody logged in is untested** (gate 0b, an EC2 Mac; GAPS N10).
 
@@ -99,7 +101,7 @@ It reports what a server needs, from the daemon that answers:
 - **RAM budget**: what running devices use of the budget.
 - **Remote connections**: the open connections that arrived over `ssh` (`jidr daemon dial`).
 - **Transfers folder**: how much of the `transfers_max_mb` cap the files uploaded by remote clients use.
-- **GUI session** (Mac only): whether the daemon's user has a GUI session. Emulators and simulators on a Mac need one, so a Mac server needs a logged-in user (or automatic login). The check runs `launchctl print gui/<uid>` (the program in `JIDR_LAUNCHCTL`, if set).
+- **GUI session** (Mac only): whether the daemon's user has a GUI session. Simulators are expected to need one, and emulators probably do too, so a Mac server needs a logged-in user (or automatic login). Gate 0a never tested a Mac with nobody logged in (gate 0b, GAPS N10), so that need is untested. The check runs `launchctl print gui/<uid>` (the program in `JIDR_LAUNCHCTL`, if set).
 
 Anything that would stop remote use is listed as a `Warning:` line (and in `warnings` with `--json`). The command works whether or not a daemon was running: it starts one as every command does, but a daemon it starts is not in server mode, so on a server check the one the service manager keeps running.
 
@@ -216,7 +218,7 @@ Install an APK, tap, take a screenshot and pull a file worked on both servers.
 |---|---|
 | `install` of an 8.5 KB APK | 1.23 s |
 | `input tap` | 0.49 s |
-| screenshot (1080x2400 PNG, 1.8 MB, downloaded) | 1.90 s |
+| screenshot (`jidr call media.screenshot`; 1080x2400 PNG, 1.8 MB, downloaded) | 1.90 s |
 
 On the Mac server, with an Android emulator: `install` 3.13 s, `input tap` 0.32 s, `push` of 100 MB 12.2 s and `pull` 8.4 s. On the simulator only tap and screenshot were run; `sim install`, `push` and `pull` were not.
 
