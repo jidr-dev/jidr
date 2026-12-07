@@ -31,7 +31,7 @@ pub fn unique_avd(base: &str) -> String {
 /// Pids of processes running AVD `avd` (`-avd <avd>` in their command line:
 /// the `emulator` launcher or qemu). Test AVD names are unique per process,
 /// so an exact match can't hit anyone else's emulator.
-fn emulator_pids(avd: &str) -> Vec<u32> {
+pub fn emulator_pids(avd: &str) -> Vec<u32> {
     process::list()
         .into_iter()
         .filter(|p| runs_avd(&p.args, |a| a == avd))
@@ -44,10 +44,13 @@ fn runs_avd(args: &[String], matches: impl Fn(&str) -> bool) -> bool {
     args.windows(2).any(|w| w[0] == "-avd" && matches(&w[1]))
 }
 
-/// Kills every emulator running `avd` (SIGKILL: tests don't need a snapshot).
+/// Kills every emulator running `avd`, with its child processes (SIGKILL:
+/// tests don't need a snapshot). On Windows qemu's own children
+/// (`crashpad_handler`, `netsimd`) carry no `-avd` and would otherwise keep
+/// files of the test's temp dir open.
 pub fn kill_avd(avd: &str) {
     for pid in emulator_pids(avd) {
-        process::terminate(pid, Kill::Hard);
+        process::terminate_tree(pid, Kill::Hard);
     }
 }
 
