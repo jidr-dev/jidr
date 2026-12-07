@@ -739,12 +739,13 @@ pub fn choose_exe(
     let Some(real) = canonical(current) else {
         return current.to_path_buf();
     };
-    let name = format!("jidr{}", std::env::consts::EXE_SUFFIX);
+    // Servers are Linux and macOS, so the binary is `jidr` whatever the host
+    // running this (a Windows test run included).
     default_ssh_path(platform)
         .iter()
         .map(PathBuf::from)
         .chain(path_dirs.iter().cloned())
-        .map(|dir| dir.join(&name))
+        .map(|dir| dir.join("jidr"))
         .find(|c| canonical(c).is_some_and(|r| r == real))
         .unwrap_or_else(|| current.to_path_buf())
 }
