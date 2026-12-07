@@ -877,8 +877,9 @@ mod tests {
         assert_eq!(again.console % 2, 0);
     }
 
-    /// Linux without KVM (#50): the emulator quits at once, and start says
-    /// it needs KVM instead of only "exited".
+    /// Linux without KVM, Windows without the Windows Hypervisor Platform
+    /// (#50): the emulator quits at once, and start says what it needs
+    /// instead of only "exited".
     #[tokio::test]
     async fn a_kvm_failure_is_named() {
         let dir = tempfile::tempdir().unwrap();
@@ -902,8 +903,20 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::Sdk, "{err}");
-        assert!(err.message.contains("it needs KVM"), "{err}");
-        assert!(err.message.contains("/dev/kvm"), "{err}");
+        if cfg!(windows) {
+            assert!(
+                err.message
+                    .contains("it needs the Windows Hypervisor Platform"),
+                "{err}"
+            );
+            assert!(
+                err.message.contains("\"Windows Hypervisor Platform\""),
+                "{err}"
+            );
+        } else {
+            assert!(err.message.contains("it needs KVM"), "{err}");
+            assert!(err.message.contains("/dev/kvm"), "{err}");
+        }
         assert!(!mentions_kvm(&["FATAL: no such AVD".to_string()]));
         assert!(mentions_kvm(&[
             "This user doesn't have permissions to use KVM".to_string()

@@ -177,12 +177,9 @@ async fn phones_are_listed_without_emulators_and_with_their_details() {
         .ok("physical.connect_info", json!({ "device": "R5CT1234ABC" }))
         .await;
     assert_eq!(info["serial"], "R5CT1234ABC");
-    assert!(
-        info["adb_path"]
-            .as_str()
-            .unwrap()
-            .ends_with("platform-tools/adb")
-    );
+    assert!(Path::new(info["adb_path"].as_str().unwrap()).ends_with(
+        Path::new("platform-tools").join(format!("adb{}", std::env::consts::EXE_SUFFIX))
+    ));
 
     let e = c
         .err("physical.details", json!({ "device": "emulator-5554" }))

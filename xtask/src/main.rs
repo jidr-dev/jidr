@@ -25,7 +25,7 @@ tasks:
   fingerprint-dex build the fingerprint scenario injector for the guest (D52)
   sim-runner      build the XCTest input runner for iOS Simulators and print its .xctestrun
   e2e-mac         full arm64 end-to-end gate on Apple Silicon (release gate, D28)
-  release         build the release artifacts: the macOS DMG, or the Linux x86_64 tarball (#50)";
+  release         build the release artifacts: the macOS DMG, the Linux x86_64 tarball or the Windows x86_64 zip (#50)";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();

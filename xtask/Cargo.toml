@@ -19,6 +19,8 @@ serde.workspace = true
 serde_json.workspace = true
 # fingerprint-dex checks the pinned R8 jar.
 sha2.workspace = true
+# release writes the Windows zip (no zip CLI on Windows).
+zip.workspace = true
 
 [lints]
 workspace = true

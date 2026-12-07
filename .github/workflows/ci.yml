@@ -88,6 +88,37 @@ jobs:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
+  # Windows compile, lint and test gate (#50, D54). Not in branch protection
+  # (Q18) until the suite is green. fmt, the licence, skills and i18n checks stay
+  # on Linux: they aren't OS-specific. The tests that boot an emulator are not
+  # run here; they need the `emulator` feature.
+  windows:
+    name: build, clippy, tests (Windows)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: windows-latest
+    steps:
+      - name: Allow long paths (deep AVD trees in tests' temp dirs)
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@v4
+      - name: Install Rust (from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build the tests' fake tools once (jidr-fake-tool)
+        # Without JIDR_FAKE_TOOL, jidr-testkit builds it in every test process.
+        run: |
+          cargo build -p jidr-fake-tool --locked
+          "JIDR_FAKE_TOOL=$PWD\target\debug\jidr-fake-tool.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - run: cargo build --workspace
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo nextest run --workspace --no-fail-fast
+
   # The check job already builds and tests `jidr` on Linux. This one runs the
   # release packaging (`cargo xtask release` on Linux: release build, x86_64
   # helper, tarball, .deb, AppImage, scan) when that code changes, so a broken
@@ -118,6 +149,75 @@ jobs:
         run: packaging/linux/appimage-tools.sh "$RUNNER_TEMP/appimage" >> "$GITHUB_ENV"
       - run: cargo xtask release --scan --out dist
       - run: packaging/linux/smoke.sh dist
+
+  # The Windows zip ships the Linux x86_64 helper and the fingerprint injector
+  # (a Windows host can't build them), so a small Linux job builds them for
+  # `windows-zip`, as release.yml's Linux job does for its Windows job.
+  windows-helper:
+    name: helper and injector for the Windows zip
+    needs: changes
+    if: needs.changes.outputs.release == 'true'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust (from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v4
+        # The fingerprint scenario injector is a dex (D52): javac, then D8 from
+        # R8's Maven release. Nothing from the Android SDK is needed.
+        with:
+          distribution: temurin
+          java-version: "17"
+      - run: cargo xtask helper --arch x86_64
+      - run: cargo xtask fingerprint-dex
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-helper
+          path: |
+            target/jidr-helper/x86_64/jidr-helper
+            target/jidr-helper/jidr-fingerprint.dex
+          if-no-files-found: error
+
+  # Runs the Windows branch of `cargo xtask release` (the preview zip, #50,
+  # D54) when the release code changes, so a broken zip shows up on the pull
+  # request rather than on release day.
+  windows-zip:
+    name: Windows x86_64 zip
+    needs: [changes, windows-helper]
+    if: needs.changes.outputs.release == 'true'
+    runs-on: windows-latest
+    steps:
+      - name: Allow long paths
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@v4
+      - name: Install Rust (from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-helper
+          path: windows-helper
+      - run: cargo xtask release --scan --out dist --helper windows-helper/x86_64/jidr-helper --dex windows-helper/jidr-fingerprint.dex
+      - name: Smoke test the zip
+        run: |
+          Expand-Archive -Path (Get-ChildItem dist/jidr-*-x86_64-pc-windows-msvc.zip).FullName -DestinationPath unzipped
+          $exe = (Get-ChildItem unzipped -Recurse -Filter jidr.exe | Select-Object -First 1).FullName
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { throw "jidr.exe --version exited with $LASTEXITCODE" }
+          # The runner has Visual Studio, so the run above can't show a missing
+          # Visual C++ Redistributable. The import table names its DLLs in
+          # ASCII: read the bytes (dumpbin needs the VS environment) and fail
+          # if the Visual C++ runtime is among them.
+          $text = [System.Text.Encoding]::Latin1.GetString([System.IO.File]::ReadAllBytes($exe))
+          foreach ($dll in 'VCRUNTIME', 'MSVCP') {
+            if ($text.IndexOf($dll, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+              throw "jidr.exe depends on $dll*.dll: build with +crt-static (.cargo/config.toml)"
+            }
+          }
 
   emulator:
     # Emulator integration tests on Linux KVM with x86_64 images (D28).

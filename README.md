@@ -52,7 +52,17 @@ On x86_64 Linux with KVM, Jidr ships the desktop app and the `jidr` binary (the 
 - **Debian and Ubuntu:** `jidr_<version>_amd64.deb`. Install it with `sudo apt install ./jidr_<version>_amd64.deb`; it puts `jidr` and `jidr-gui` on your `PATH` and Jidr in your app menu.
 - **Tarball:** `jidr-<version>-x86_64-unknown-linux-gnu.tar.gz`, for any distribution with glibc 2.35 or later.
 
-The app uses your desktop's title bar and shortcuts with Ctrl. Screen recordings are WebM and stop at 180 s, the emulator's limit. [docs/cli.md](docs/cli.md#linux) has the steps, the KVM setup and what differs from the Mac. Windows is tracked in [#50](https://github.com/jidr-dev/jidr/issues/50). iOS simulators need a Mac with Xcode.
+The app uses your desktop's title bar and shortcuts with Ctrl. Screen recordings are WebM and stop at 180 s, the emulator's limit. [docs/cli.md](docs/cli.md#linux) has the steps, the KVM setup and what differs from the Mac. iOS simulators need a Mac with Xcode.
+
+### Windows (preview)
+
+On Windows 11 on x64, Jidr ships the CLI, the daemon and the MCP server as one `jidr.exe`. There is no desktop app, installer or winget package for Windows yet, and the zip is unsigned, so Windows SmartScreen may warn the first time you run it. It's a preview: GitHub releases carry the Windows zip from the first release after Windows support landed, so check the release's assets. You need:
+
+- Windows 11 on x64 (Windows 10 22H2 isn't blocked, but it's untested);
+- the Windows Hypervisor Platform turned on in Windows Features, and virtualization turned on in the BIOS/UEFI;
+- for USB phones, the maker's USB driver.
+
+From the [latest release](https://github.com/jidr-dev/jidr/releases/latest), take `jidr-<version>-x86_64-pc-windows-msvc.zip` (it has a `.sha256`), unzip it, and put its folder on your `PATH`. Then run `jidr doctor` to check the hypervisor. [docs/cli.md](docs/cli.md#windows-preview) has the steps and what differs from the Mac. iOS simulators need a Mac with Xcode.
 
 ## Quick start (CLI)
 

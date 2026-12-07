@@ -288,9 +288,47 @@ async fn the_pipe_admits_only_the_current_user() {
     );
     assert_eq!(dacl.matches("(A;").count(), 1, "one allow entry: {dacl}");
     assert!(
-        dacl.contains(&sid),
-        "the allow entry is the current user: {dacl}"
+        allow_entry_grants_full_access_to(&dacl, &sid),
+        "the allow entry gives the current user full access: {dacl}"
     );
+}
+
+/// Whether the one `(A;…)` entry of an SDDL DACL grants `FA` (full access) to
+/// `sid`. SDDL rendering abbreviates well-known SIDs, so a machine or domain
+/// account with RID 500 (the built-in Administrator, which the GitHub runner
+/// uses) shows up as `LA`.
+fn allow_entry_grants_full_access_to(dacl: &str, sid: &str) -> bool {
+    let Some(start) = dacl.find("(A;") else {
+        return false;
+    };
+    let entry = &dacl[start + 1..];
+    let entry = entry.split(')').next().unwrap_or_default();
+    let fields: Vec<&str> = entry.split(';').collect();
+    let (Some(rights), Some(trustee)) = (fields.get(2), fields.last()) else {
+        return false;
+    };
+    let is_admin_account = sid.starts_with("S-1-5-21-") && sid.ends_with("-500");
+    *rights == "FA" && (*trustee == sid || (is_admin_account && *trustee == "LA"))
+}
+
+#[test]
+fn the_dacl_trustee_matches_the_sid_or_its_sddl_alias() {
+    let admin = "S-1-5-21-1-2-3-500";
+    let user = "S-1-5-21-1-2-3-1001";
+    assert!(allow_entry_grants_full_access_to("D:P(A;;FA;;;LA)", admin));
+    assert!(!allow_entry_grants_full_access_to("D:P(A;;FA;;;LA)", user));
+    assert!(allow_entry_grants_full_access_to(
+        &format!("D:P(A;;FA;;;{user})"),
+        user
+    ));
+    assert!(!allow_entry_grants_full_access_to(
+        &format!("D:P(A;;FA;;;{admin})"),
+        user
+    ));
+    assert!(!allow_entry_grants_full_access_to(
+        &format!("D:P(A;;GR;;;{user})"),
+        user
+    ));
 }
 
 /// Regression guard: a client that connects while the daemon is between pipe

@@ -1,2 +1,8 @@
 [alias]
 xtask = "run --package xtask --quiet --"
+
+# The Windows zip's `jidr.exe` must start on a machine without the Visual C++
+# Redistributable, so the CRT is linked in rather than loaded from
+# VCRUNTIME140.dll (#50, D54).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

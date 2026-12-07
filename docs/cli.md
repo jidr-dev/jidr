@@ -74,6 +74,46 @@ jidr device start Phone
 
 **MCP.** Add Jidr to Claude Code with `claude mcp add jidr -- jidr mcp` (or the full path, `~/.local/bin/jidr`, if Claude Code doesn't see your `PATH`). The `.mcpb` bundle for Claude Desktop is macOS-only, since Claude Desktop has no official Linux build. See [mcp.md](mcp.md).
 
+## Windows (preview)
+
+On x86_64 Windows, Jidr ships `jidr.exe`: the CLI, the daemon and the MCP server (D54). There is no desktop app, installer or winget package yet. The zip is unsigned and marked preview. GitHub releases carry it from the first release after Windows support landed; check the release's assets for the `x86_64-pc-windows-msvc` zip. Everything in the Quick start above works the same way.
+
+You need:
+
+- Windows 11 on x64 (Windows 10 22H2 isn't blocked, but it's untested);
+- the Windows Hypervisor Platform turned on in Windows Features, and virtualization turned on in the BIOS/UEFI;
+- about 10 GB of free disk space for the SDK and one system image;
+- for USB phones, the maker's USB driver.
+
+The [latest release](https://github.com/jidr-dev/jidr/releases/latest) has `jidr-<version>-x86_64-pc-windows-msvc.zip` and its `.sha256`. In PowerShell:
+
+```powershell
+$version = "X.Y.Z"   # the latest release, without the v
+$name = "jidr-$version-x86_64-pc-windows-msvc"
+Invoke-WebRequest "https://github.com/jidr-dev/jidr/releases/download/v$version/$name.zip" -OutFile "$name.zip"
+Invoke-WebRequest "https://github.com/jidr-dev/jidr/releases/download/v$version/$name.zip.sha256" -OutFile "$name.zip.sha256"
+Get-FileHash "$name.zip" -Algorithm SHA256   # compare with the .sha256 file
+Expand-Archive "$name.zip" -DestinationPath "$env:TEMP\jidr-unpack" -Force
+$bin = "$HOME\Jidr\bin"
+New-Item -ItemType Directory -Force $bin | Out-Null
+Copy-Item "$env:TEMP\jidr-unpack\$name\*" $bin -Recurse -Force
+$userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+if (($userPath -split ";") -notcontains $bin) { [Environment]::SetEnvironmentVariable("Path", "$userPath;$bin", "User") }
+# open a new terminal, then:
+jidr --version
+jidr doctor
+```
+
+`jidr.exe` and its `helper\` folder must stay together in `$HOME\Jidr\bin`: the daemon finds the on-device helper in `helper\` next to it. To upgrade, run the same steps with the new version: they overwrite the files in that folder and add nothing to `Path` twice, so the new version is the one that runs. Stop the daemon first (`jidr daemon stop`; devices keep running), because Windows won't overwrite a running `jidr.exe`. A daemon of the old version that is still running is reported by the next command, and `--restart-stale` replaces it. The path to `jidr.exe` stays `C:\Users\<you>\Jidr\bin\jidr.exe` across upgrades.
+
+The zip isn't signed, so SmartScreen may say "Windows protected your PC" the first time `jidr.exe` runs. Choose "More info", then "Run anyway", or check the `.sha256` first as above.
+
+**Hypervisor.** The emulator needs the Windows Hypervisor Platform. `jidr doctor` and `jidr sdk status` report `"hypervisor": true` once it works, or say what to fix in `hypervisor_problem`. Jidr never changes Windows settings for you.
+
+**SDK and images.** Jidr's own SDK is in `%LOCALAPPDATA%\Jidr\data\sdk` (devices and other data are next to it in `%LOCALAPPDATA%\Jidr\data`), downloads are cached in `%LOCALAPPDATA%\Jidr\cache`, and logs are in `%LOCALAPPDATA%\Jidr\logs`. Android Studio's SDK (`%LOCALAPPDATA%\Android\Sdk`) is only read, never written (D3). Images are x86_64 (`--image 35`). Devices render in software (`-gpu swiftshader`) on Windows for now, so they need no GL drivers.
+
+**What's different from the Mac.** iOS simulators need a Mac: `jidr sim` commands are there but fail with an `sdk` error, because there are no simulators to list. Game controllers aren't on Windows yet: `jidr gamepad` fails with a `usage` error. Screen recordings of a device (`jidr record`, `media.record`) are WebM, as on Linux (D55). `jidr mcp` is `jidr.exe mcp`; see [mcp.md](mcp.md) for Claude Code's and Claude Desktop's setup.
+
 ## Commands
 
 | Command | What it does |
@@ -91,7 +131,7 @@ jidr device start Phone
 | `logcat <name> [-n N] [--filter spec…] [-f] [--clear]` | Dump, follow (`-f`) or clear the log. |
 | `flash <name> <zip>` | Flash a zip (`file.flash`, ADR-0004). A Magisk or Zygisk module installs on a running Full-root device, which reboots; Jidr then checks that Magisk loaded it. Recovery (TWRP, GApps), Riru and OTA/factory image zips are refused with exit 2 and the reason; a module zip with `module.prop` in a subfolder or an invalid id is refused with the fix. A module on a device without Full root, and any other zip, is copied to `/sdcard/Download`. See [root.md](root.md#flashable-zips). |
 | `phone list`, `phone details <phone>` | USB phones adb sees (USB debugging on, #92): serial, state (`ready`, `unauthorized`, `offline`, `no_permissions`…), model, Android version and battery; `details` adds the screen size. A phone that isn't ready gets a hint (unlock it and tap Allow on the USB debugging prompt…). See [Phones](#phones). |
-| `record <name> [-o path] [--seconds N] [--fps N] [--no-audio]` | Record a running device's screen and audio to MP4 (H.264 + AAC, `media.record`, default `~/Movies/Jidr`) until Ctrl-C or `--seconds` (default 3600). On Linux it's WebM (VP9 + Vorbis, default `~/Videos/Jidr`), made by the emulator and stopped at 180 s; there `--no-audio` has no effect. The audio is what the device plays, from the emulator (48 kHz stereo), with silence while it plays nothing. `--no-audio` records video only; a device that starts with `-no-audio` (the `agent-lean` profile) or an audio stream that fails also gives a video-only file, and the result says `no audio`. |
+| `record <name> [-o path] [--seconds N] [--fps N] [--no-audio]` | Record a running device's screen and audio to MP4 (H.264 + AAC, `media.record`, default `~/Movies/Jidr`) until Ctrl-C or `--seconds` (default 3600). On Linux and Windows it's WebM (VP9 + Vorbis, default `~/Videos/Jidr`, in your home folder on Windows), made by the emulator and stopped at 180 s; there `--no-audio` has no effect. The audio is what the device plays, from the emulator (48 kHz stereo), with silence while it plays nothing. `--no-audio` records video only; a device that starts with `-no-audio` (the `agent-lean` profile) or an audio stream that fails also gives a video-only file, and the result says `no audio`. |
 | `phone screenshot <phone> [-o path]`, `phone record <phone> [-o path] [--seconds N]` | A PNG of the screen (default `~/Pictures/Jidr`), or an MP4 (`screenrecord`, default `~/Movies/Jidr`) until Ctrl-C or `--seconds` (Android stops it at 180 s). |
 | `phone install <phone> <apk> [--no-replace] [--grant] [--downgrade]`, `phone push <phone> <local> [remote]`, `phone pull <phone> <remote> <local>` | Apps and files, as `install`, `push` and `pull` do for devices. |
 | `phone logcat <phone> [-n N] [--filter spec…] [-f]`, `phone shell <phone> [command…]`, `phone reboot <phone>` | The log, a shell command (an interactive `adb shell` without one; exit 1 when the command fails) and a reboot. |
@@ -158,7 +198,7 @@ jidr (Phone)> exit
 
 **Completion and history.** Tab completes builtins, subcommands, flags, value choices (`root set Phone <Tab>`), device names, protocol methods from `commands.list` after `call`, and file paths. History is kept in `shell_history` in Jidr's data directory (`~/Library/Application Support/Jidr`, or `$JIDR_HOME/data`). Ctrl-C stops the running command (a job it started keeps running in the daemon, as when Ctrl-C ends a one-shot `jidr`; `jobs cancel` stops it) and the shell carries on.
 
-**Scripts.** `jidr shell setup.jidr`, piped input (`jidr shell < setup.jidr`, or `-` for stdin) and `source` run the lines in order, skipping blank lines and `#` comments, so `#!/usr/bin/env -S jidr shell` works as a first line. The first failing line stops the script: stderr says `setup.jidr:5: stopped here (exit code 3)` and `jidr shell` exits with that command's [exit code](#exit-codes). `exit <code>` ends a script early. `--json` and `-q` given before `shell` apply to every line; with `--json`, each command prints its own envelope line.
+**Scripts.** `jidr shell setup.jidr`, piped input (`jidr shell < setup.jidr`, or `-` for stdin) and `source` run the lines in order, skipping blank lines and `#` comments, so `#!/usr/bin/env -S jidr shell` works as a first line. The first failing line stops the script: stderr says `setup.jidr:5: stopped here (exit code 3)` and `jidr shell` exits with that command's [exit code](#exit-codes). `exit <code>` ends a script early. `--json` and `-q` given before `shell` apply to every line; with `--json`, each command prints its own envelope line. On Windows a backslash outside quotes is a plain character, so paths need no quotes unless they contain spaces (`source C:\Users\me\setup.jidr`); elsewhere it escapes the next character as in a POSIX shell.
 
 ```bash
 # setup.jidr

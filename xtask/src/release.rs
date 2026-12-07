@@ -1,6 +1,7 @@
 //! `cargo xtask release`: the macOS release artifacts (Phases 12a and 12b),
 //! or, on x86_64 Linux, the tarball, the AppImage and the `.deb` (#50, D55,
-//! see [`run_linux`]).
+//! see [`run_linux`]), or, on x86_64 Windows, the preview zip (#50, D54, see
+//! [`run_windows`]).
 //!
 //! Builds `jidr` and `jidr-gui` in release mode and the arm64 on-device
 //! helper (`cargo xtask helper`, ADR-0003) and the fingerprint scenario
@@ -28,11 +29,13 @@ use anyhow::{Context, Result, bail};
 use crate::{cargo, workspace_root};
 
 const USAGE: &str = "\
-usage: cargo xtask release [--dry-run] [--scan] [--out <dir>]
+usage: cargo xtask release [--dry-run] [--scan] [--out <dir>] [--helper <path>] [--dex <path>]
 
-  --dry-run   build and package locally; never sign, even if secrets exist
-  --scan      fail if the artifacts contain Google SDK binaries, system images or Magisk
-  --out DIR   output directory (default: <target>/release-artifacts)";
+  --dry-run      build and package locally; never sign, even if secrets exist
+  --scan         fail if the artifacts contain Google SDK binaries, system images or Magisk
+  --out DIR      output directory (default: <target>/release-artifacts)
+  --helper PATH  the x86_64 on-device helper to ship instead of building it (Windows only)
+  --dex PATH     the fingerprint injector to ship instead of building it (Windows only)";
 
 /// Env var with the Developer ID identity, e.g.
 /// `Developer ID Application: Name (TEAMID)` (Phase 12b).
@@ -43,6 +46,8 @@ struct Options {
     dry_run: bool,
     scan: bool,
     out: Option<PathBuf>,
+    helper: Option<PathBuf>,
+    dex: Option<PathBuf>,
     help: bool,
 }
 
@@ -57,11 +62,45 @@ fn parse_args(args: &[String]) -> Result<Options> {
                 let dir = it.next().context("--out needs a directory")?;
                 opts.out = Some(PathBuf::from(dir));
             }
+            "--helper" => {
+                let path = it.next().context("--helper needs a path")?;
+                opts.helper = Some(PathBuf::from(path));
+            }
+            "--dex" => {
+                let path = it.next().context("--dex needs a path")?;
+                opts.dex = Some(PathBuf::from(path));
+            }
             "-h" | "--help" => opts.help = true,
             other => bail!("unknown argument `{other}`\n{USAGE}"),
         }
     }
     Ok(opts)
+}
+
+/// `--helper` and `--dex` only feed the Windows zip; elsewhere they would be
+/// ignored without a word, so they are an error.
+fn windows_only_options(opts: &Options, windows: bool) -> Result<()> {
+    if !windows {
+        for (option, set) in [("--helper", &opts.helper), ("--dex", &opts.dex)] {
+            if set.is_some() {
+                bail!("{option} is for the Windows zip only (Windows only)");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The release clears `out` before assembling, so a prebuilt file inside it
+/// would be gone by then.
+fn refuse_inside_out(out: &Path, prebuilt: Option<&Path>, option: &str) -> Result<()> {
+    match prebuilt {
+        Some(path) if path.starts_with(out) => bail!(
+            "{option}: {} is inside --out {}, which is cleared first; put it elsewhere",
+            path.display(),
+            out.display()
+        ),
+        _ => Ok(()),
+    }
 }
 
 pub fn run(args: &[String]) -> Result<()> {
@@ -70,12 +109,17 @@ pub fn run(args: &[String]) -> Result<()> {
         println!("{USAGE}");
         return Ok(());
     }
+    let windows = cfg!(windows) && cfg!(target_arch = "x86_64");
+    windows_only_options(&opts, windows)?;
     if cfg!(target_os = "linux") && cfg!(target_arch = "x86_64") {
         return run_linux(&opts);
     }
+    if windows {
+        return run_windows(&opts);
+    }
     if !cfg!(target_os = "macos") {
         bail!(
-            "release builds the macOS app and DMG on macOS, or the Linux packages on x86_64 Linux (D15, D55)"
+            "release builds the macOS app and DMG on macOS, the Linux packages on x86_64 Linux, or the zip on x86_64 Windows (D15, D54, D55)"
         );
     }
     let root = workspace_root();
@@ -131,7 +175,7 @@ pub fn run(args: &[String]) -> Result<()> {
         &out.join(&mcpb_name),
         &version,
     )?;
-    std::os::unix::fs::symlink("/Applications", staging.join("Applications"))
+    symlink("/Applications", &staging.join("Applications"))
         .context("linking /Applications into the DMG")?;
 
     let dmg_name = format!("Jidr-{version}-arm64.dmg");
@@ -419,6 +463,195 @@ fn assemble_linux(root: &Path, bin: &Path, helper: &Path, dex: &Path, dir: &Path
     linux_desktop_files(root, &dir.join("share"))
 }
 
+/// The Rust target the Windows zip is built for and named after.
+const WINDOWS_TRIPLE: &str = "x86_64-pc-windows-msvc";
+
+/// The PEs the Windows zip may hold, relative to its folder. The only one
+/// today is the CLI (the app comes with the MSI).
+const WINDOWS_OWN_PES: [&str; 1] = ["jidr.exe"];
+
+/// The Windows preview release (#50, D54): `jidr.exe` (CLI, daemon and MCP),
+/// the x86_64 on-device helper, the fingerprint scenario injector, the
+/// licences and a `README.txt`, in
+/// `jidr-<version>-x86_64-pc-windows-msvc.zip` with a `.sha256`;
+/// `SHA256SUMS.txt` lists it. No GUI (it comes with the MSI) and no signing.
+///
+/// The helper and the injector are Linux and Android builds: CI passes the
+/// Linux job's files with `--helper` and `--dex`; without them they are
+/// built here, which a Windows host may not manage.
+fn run_windows(opts: &Options) -> Result<()> {
+    let root = workspace_root();
+    let helper = prebuilt(&root, opts.helper.as_deref(), "--helper")?;
+    let dex = prebuilt(&root, opts.dex.as_deref(), "--dex")?;
+    let version = workspace_version()?;
+    let target = target_dir(&root);
+    let out = opts
+        .out
+        .clone()
+        .map(|o| if o.is_absolute() { o } else { root.join(o) })
+        .unwrap_or_else(|| target.join("release-artifacts"));
+    refuse_inside_out(&out, helper.as_deref(), "--helper")?;
+    refuse_inside_out(&out, dex.as_deref(), "--dex")?;
+    println!("xtask: release {version} (Windows) → {}", out.display());
+
+    crate::run(&cargo(), &["build", "--release", "--locked", "-p", "jidr"])?;
+    let bin = target.join("release");
+    let helper = match helper {
+        Some(path) => path,
+        None => crate::helper::build(&[LINUX_HELPER])?
+            .into_iter()
+            .next()
+            .map(|(_, path)| path)
+            .context("the helper build returned nothing")?,
+    };
+    let dex = match dex {
+        Some(path) => path,
+        None => crate::fingerprint_dex::build()?,
+    };
+
+    if out.exists() {
+        std::fs::remove_dir_all(&out).with_context(|| format!("clearing {}", out.display()))?;
+    }
+    let staging = out.join("staging");
+    let name = format!("jidr-{version}-{WINDOWS_TRIPLE}");
+    let dir = staging.join(&name);
+    assemble_windows(&root, &bin, &helper, &dex, &dir, &version)?;
+    let findings = if opts.scan {
+        scan_windows(&dir)?
+    } else {
+        Vec::new()
+    };
+    let zip = format!("{name}.zip");
+    zip_tree(&dir, &name, &out.join(&zip))?;
+    std::fs::remove_dir_all(&staging).ok();
+
+    let sum = sha256_line(&out.join(&zip), &zip)?;
+    std::fs::write(out.join(format!("{zip}.sha256")), &sum)?;
+    std::fs::write(out.join("SHA256SUMS.txt"), &sum)?;
+    std::fs::write(out.join("VERSION"), format!("{version}\n"))?;
+    print!("{sum}");
+
+    if !findings.is_empty() {
+        for f in &findings {
+            println!("xtask: scan: {}: {}", f.path.display(), f.reason);
+        }
+        bail!(
+            "{} forbidden file(s) in the Windows zip (Google SDK, system images or Magisk)",
+            findings.len()
+        );
+    }
+    if opts.scan {
+        println!("xtask: scan ok: no Google SDK binaries, system images or Magisk");
+    }
+    println!("xtask: release ok: {zip}");
+    Ok(())
+}
+
+/// A file given with `option` (`--helper`, `--dex`), relative to the
+/// workspace when not absolute; an error naming the option when it's missing.
+fn prebuilt(root: &Path, path: Option<&Path>, option: &str) -> Result<Option<PathBuf>> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    };
+    if !path.is_file() {
+        bail!("{option}: {} is not a file", path.display());
+    }
+    Ok(Some(path))
+}
+
+/// The zip's folder: `jidr.exe`, `helper/x86_64/jidr-helper` and
+/// `helper/jidr-fingerprint.dex` next to it (where the daemon looks,
+/// `jidr_helper::host::search_dirs`), the licences and `README.txt`. There
+/// is no GUI, so no `LICENSE-GPL`.
+fn assemble_windows(
+    root: &Path,
+    bin: &Path,
+    helper: &Path,
+    dex: &Path,
+    dir: &Path,
+    version: &str,
+) -> Result<()> {
+    copy(&bin.join("jidr.exe"), &dir.join("jidr.exe"))?;
+    copy(helper, &dir.join(helper_path(LINUX_HELPER)))?;
+    copy(dex, &dir.join(dex_path()))?;
+    for name in ["LICENSE-APACHE", "NOTICE"] {
+        copy(&root.join(name), &dir.join(name))?;
+    }
+    std::fs::write(dir.join("README.txt"), windows_readme(version))?;
+    Ok(())
+}
+
+fn windows_readme(version: &str) -> String {
+    format!(
+        "Jidr {version} for Windows (preview)\r\n\
+         \r\n\
+         jidr.exe is the command line, the daemon and the MCP server. This preview is\r\n\
+         unsigned, so Windows SmartScreen may warn the first time you run it. There\r\n\
+         is no desktop app in this zip yet.\r\n\
+         \r\n\
+         Install: unzip this folder anywhere and put it on your PATH, then run\r\n\
+         `jidr doctor`.\r\n\
+         \r\n\
+         Requirements: Windows 11 on x64 with Windows Hypervisor Platform turned on\r\n\
+         (Windows Features) and virtualization turned on in the BIOS/UEFI. Phones\r\n\
+         over USB also need the maker's USB driver.\r\n\
+         \r\n\
+         Jidr downloads the Android emulator and system images from Google on first\r\n\
+         use, after you accept Google's licence. https://jidr.ly\r\n"
+    )
+}
+
+/// [`scan_linux`] for the Windows zip: `jidr.exe` is the one PE let through.
+fn scan_windows(dir: &Path) -> Result<Vec<Finding>> {
+    scan_linux(dir, &WINDOWS_OWN_PES)
+}
+
+/// Writes the regular files under `dir` to a zip as `<top>/<relative path>`,
+/// with forward slashes, in path order.
+fn zip_tree(dir: &Path, top: &str, zip: &Path) -> Result<()> {
+    let mut files = Vec::new();
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel) = stack.pop() {
+        for e in std::fs::read_dir(dir.join(&rel))? {
+            let e = e?;
+            let rel = rel.join(e.file_name());
+            if e.file_type()?.is_dir() {
+                stack.push(rel);
+            } else if e.file_type()?.is_file() {
+                files.push(rel);
+            }
+        }
+    }
+    files.sort();
+    let file = std::fs::File::create(zip).with_context(|| format!("creating {}", zip.display()))?;
+    let mut writer = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default();
+    for rel in files {
+        let parts: Vec<_> = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect();
+        writer.start_file(format!("{top}/{}", parts.join("/")), options)?;
+        let mut src = std::fs::File::open(dir.join(&rel))
+            .with_context(|| format!("reading {}", dir.join(&rel).display()))?;
+        std::io::copy(&mut src, &mut writer)?;
+    }
+    writer.finish()?;
+    Ok(())
+}
+
+/// `<sha-256>  <name>\n`, the line `sha256sum` writes.
+fn sha256_line(path: &Path, name: &str) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    Ok(format!("{}  {name}\n", hex::encode(Sha256::digest(bytes))))
+}
+
 /// The `.deb`'s tree: the binaries in `/usr/lib/jidr`, linked from
 /// `/usr/bin`, the desktop files in `/usr/share`, the licences in
 /// `/usr/share/doc/jidr` and `DEBIAN/control`.
@@ -434,9 +667,9 @@ fn assemble_deb(
     linux_binaries(bin, helper, dex, &lib)?;
     std::fs::create_dir_all(dir.join("usr/bin"))?;
     for name in ["jidr", "jidr-gui"] {
-        std::os::unix::fs::symlink(
-            format!("../lib/jidr/{name}"),
-            dir.join("usr/bin").join(name),
+        symlink(
+            &format!("../lib/jidr/{name}"),
+            &dir.join("usr/bin").join(name),
         )
         .with_context(|| format!("linking /usr/bin/{name}"))?;
     }
@@ -518,6 +751,33 @@ fn tempdir_in_target() -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// Symlinks `link` to `target`. Only the macOS DMG and Linux packages need
+/// it, and they are only built on Unix.
+#[cfg(unix)]
+fn symlink(target: &str, link: &Path) -> Result<()> {
+    Ok(std::os::unix::fs::symlink(target, link)?)
+}
+
+#[cfg(not(unix))]
+fn symlink(_target: &str, _link: &Path) -> Result<()> {
+    anyhow::bail!("this packaging step needs macOS or Linux")
+}
+
+/// Marks `path` executable (0755). Unix only, like [`symlink`].
+#[cfg(unix)]
+fn make_executable(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    Ok(std::fs::set_permissions(
+        path,
+        std::fs::Permissions::from_mode(0o755),
+    )?)
+}
+
+#[cfg(not(unix))]
+fn make_executable(_path: &Path) -> Result<()> {
+    anyhow::bail!("this packaging step needs macOS or Linux")
+}
+
 /// Bytes in the regular files under `dir` (symlinks not followed).
 fn tree_size(dir: &Path) -> Result<u64> {
     let mut total = 0;
@@ -554,10 +814,7 @@ fn assemble_appdir(
         .context("reading packaging/linux/AppRun")?;
     let apprun = dir.join("AppRun");
     std::fs::write(&apprun, render_version(&template, version, "AppRun")?)?;
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&apprun, std::fs::Permissions::from_mode(0o755))?;
-    }
+    make_executable(&apprun)?;
     copy(
         &root.join(format!("packaging/linux/{LINUX_APP_ID}.desktop")),
         &dir.join(format!("{LINUX_APP_ID}.desktop")),
@@ -976,7 +1233,17 @@ fn classify_name(name: &str) -> Option<&'static str> {
     if name.contains("magisk") {
         return Some("Magisk (GPL-3.0, downloaded at runtime, never bundled)");
     }
-    if SDK_TOOLS.contains(&name) || name.starts_with("qemu-system") || name.starts_with("libqemu") {
+    // Windows spellings: `adb.exe`, `sdkmanager.bat`, `AdbWinApi.dll`,
+    // `qemu-system-x86_64.exe`.
+    let tool = [".exe", ".bat", ".cmd"]
+        .iter()
+        .find_map(|ext| name.strip_suffix(ext))
+        .unwrap_or(name);
+    if SDK_TOOLS.contains(&tool)
+        || name.starts_with("qemu-system")
+        || name.starts_with("libqemu")
+        || (name.starts_with("adbwin") && name.ends_with(".dll"))
+    {
         return Some(
             "Android SDK / emulator binary (downloaded on the user's machine, never bundled)",
         );
@@ -994,11 +1261,15 @@ fn classify_name(name: &str) -> Option<&'static str> {
 }
 
 /// Forbidden by content: formats that only Android payloads use. Jidr's own
-/// binaries are Mach-O, so any ELF in a macOS bundle is foreign.
+/// binaries are Mach-O, so any ELF in a macOS bundle is foreign; on Windows
+/// they are PEs, and the scan lets only the named ones through.
 fn classify_content(head: &[u8]) -> Option<&'static str> {
     let starts = |magic: &[u8]| head.starts_with(magic);
     if starts(b"\x7fELF") {
-        return Some("ELF binary (Android/Linux code has no place in the macOS app)");
+        return Some("ELF binary (Android/Linux code, outside helper/<arch>/jidr-helper)");
+    }
+    if starts(b"MZ") {
+        return Some("Windows executable or DLL (PE)");
     }
     if starts(b"ANDROID!") || starts(b"VNDRBOOT") {
         return Some("Android boot image");
@@ -1076,12 +1347,50 @@ mod tests {
                 dry_run: true,
                 scan: true,
                 out: Some(PathBuf::from("dist")),
+                helper: None,
+                dex: None,
                 help: false
             }
         );
+        let o = parse_args(&args(&["--helper", "h/jidr-helper", "--dex", "d.dex"])).unwrap();
+        assert_eq!(o.helper, Some(PathBuf::from("h/jidr-helper")));
+        assert_eq!(o.dex, Some(PathBuf::from("d.dex")));
+        assert!(parse_args(&args(&["--helper"])).is_err());
+        assert!(parse_args(&args(&["--dex"])).is_err());
         assert!(parse_args(&args(&["--out"])).is_err());
         assert!(parse_args(&args(&["--sign"])).is_err());
         assert!(parse_args(&args(&["-h"])).unwrap().help);
+    }
+
+    #[test]
+    fn helper_and_dex_are_errors_off_windows() {
+        let opts = |helper: Option<&str>, dex: Option<&str>| Options {
+            helper: helper.map(PathBuf::from),
+            dex: dex.map(PathBuf::from),
+            ..Options::default()
+        };
+        let err = windows_only_options(&opts(Some("h"), None), false).unwrap_err();
+        assert!(err.to_string().contains("--helper"), "{err}");
+        let err = windows_only_options(&opts(None, Some("d")), false).unwrap_err();
+        assert!(err.to_string().contains("--dex"), "{err}");
+        assert!(windows_only_options(&opts(None, None), false).is_ok());
+        assert!(windows_only_options(&opts(Some("h"), Some("d")), true).is_ok());
+    }
+
+    #[test]
+    fn a_prebuilt_file_inside_out_is_refused() {
+        let out = Path::new("/w/windows-helper");
+        let err = refuse_inside_out(
+            out,
+            Some(Path::new("/w/windows-helper/x86_64/jidr-helper")),
+            "--helper",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("--helper"), "{err}");
+        assert!(
+            refuse_inside_out(out, Some(Path::new("/w/dist-helper/jidr-helper")), "--dex").is_ok()
+        );
+        assert!(refuse_inside_out(out, None, "--dex").is_ok());
     }
 
     #[test]
@@ -1092,6 +1401,14 @@ mod tests {
             "libmagisk64.so",
             "emulator",
             "adb",
+            "adb.exe",
+            "emulator.exe",
+            "sdkmanager.bat",
+            "avdmanager.bat",
+            "sdkmanager.cmd",
+            "adbwinapi.dll",
+            "adbwinusbapi.dll",
+            "qemu-system-x86_64.exe",
             "qemu-system-aarch64-headless",
             "kernel-ranchu",
             "system.img",
@@ -1106,6 +1423,8 @@ mod tests {
             "jidr.icns",
             "info.plist",
             "license-gpl",
+            "jidr.exe",
+            "readme.txt",
             "notice",
             "disk.img",
         ] {
@@ -1116,6 +1435,7 @@ mod tests {
     #[test]
     fn forbidden_content() {
         assert!(classify_content(b"\x7fELF\x02\x01\x01").is_some());
+        assert!(classify_content(b"MZ\x90\0\x03").is_some());
         assert!(classify_content(b"ANDROID!....").is_some());
         assert!(classify_content(&[0x3a, 0xff, 0x26, 0xed, 0, 0]).is_some());
         assert!(classify_content(&[0x02, 0x21, 0x4c, 0x18, 1, 2, 3, 4]).is_some());
@@ -1165,6 +1485,8 @@ mod tests {
         )
         .unwrap();
         std::fs::write(app.join("Resources/classes.dex"), b"dex\n035").unwrap();
+        // Unix only: creating a symlink on Windows needs Developer Mode.
+        #[cfg(unix)]
         std::os::unix::fs::symlink("/Applications", tmp.join("Applications")).unwrap();
         let found = scan_tree(&tmp).unwrap();
         std::fs::remove_dir_all(&tmp).unwrap();
@@ -1205,6 +1527,134 @@ mod tests {
             [PathBuf::from("bin/jidr"), PathBuf::from("emulator")]
         );
         assert_eq!(deb.len(), 4, "the .deb's own binaries live in usr/lib/jidr");
+    }
+
+    /// A temp tree shaped like the Windows zip's folder.
+    fn windows_tree(tag: &str) -> (PathBuf, PathBuf) {
+        let tmp =
+            std::env::temp_dir().join(format!("jidr-scan-windows-{tag}-{}", std::process::id()));
+        std::fs::remove_dir_all(&tmp).ok();
+        let dir = tmp.join("jidr-0.1.0-x86_64-pc-windows-msvc");
+        std::fs::create_dir_all(dir.join("helper/x86_64")).unwrap();
+        std::fs::write(dir.join("jidr.exe"), b"MZ\x90\0").unwrap();
+        std::fs::write(dir.join("helper/x86_64/jidr-helper"), b"\x7fELF\x02").unwrap();
+        std::fs::write(dir.join("helper/jidr-fingerprint.dex"), b"dex\n035").unwrap();
+        std::fs::write(dir.join("NOTICE"), b"notice").unwrap();
+        std::fs::write(dir.join("README.txt"), b"readme").unwrap();
+        (tmp, dir)
+    }
+
+    /// The Windows zip (#50, D54): the allowed tree passes.
+    #[test]
+    fn scan_windows_allows_the_shipped_tree() {
+        let (tmp, dir) = windows_tree("ok");
+        let found = scan_windows(&dir).unwrap();
+        std::fs::remove_dir_all(&tmp).unwrap();
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    /// The Windows zip (#50, D54): SDK tools and a second PE or ELF each
+    /// produce a finding; `jidr.exe` and the helper only count at their paths.
+    #[test]
+    fn scan_windows_flags_foreign_payloads() {
+        let (tmp, dir) = windows_tree("bad");
+        std::fs::write(dir.join("adb.exe"), b"MZ\x90\0").unwrap();
+        std::fs::write(dir.join("AdbWinApi.dll"), b"MZ\x90\0").unwrap();
+        std::fs::write(dir.join("extra.dll"), b"MZ\x90\0").unwrap();
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::write(dir.join("bin/jidr.exe"), b"MZ\x90\0").unwrap();
+        std::fs::write(dir.join("payload.bin"), b"\x7fELF\x02").unwrap();
+        std::fs::write(dir.join("helper/jidr-helper"), b"\x7fELF\x02").unwrap();
+        let found = scan_windows(&dir).unwrap();
+        std::fs::remove_dir_all(&tmp).unwrap();
+        let paths: Vec<_> = found
+            .iter()
+            .map(|f| f.path.strip_prefix(&dir).unwrap().to_path_buf())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                PathBuf::from("AdbWinApi.dll"),
+                PathBuf::from("adb.exe"),
+                PathBuf::from("bin/jidr.exe"),
+                PathBuf::from("extra.dll"),
+                PathBuf::from("helper/jidr-helper"),
+                PathBuf::from("payload.bin"),
+            ]
+        );
+    }
+
+    /// The zip's entries sit under one folder, with forward slashes, and the
+    /// assembled tree is what the daemon looks for.
+    #[test]
+    fn windows_zip_has_one_folder_with_forward_slashes() {
+        let root = workspace_root();
+        let tmp = std::env::temp_dir().join(format!("jidr-zip-windows-{}", std::process::id()));
+        std::fs::remove_dir_all(&tmp).ok();
+        let bin = tmp.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("jidr.exe"), b"MZ\x90\0").unwrap();
+        std::fs::write(tmp.join("helper"), b"\x7fELF\x02").unwrap();
+        std::fs::write(tmp.join("fp.dex"), b"dex\n035").unwrap();
+        let name = "jidr-0.1.0-x86_64-pc-windows-msvc";
+        let dir = tmp.join(name);
+        assemble_windows(
+            &root,
+            &bin,
+            &tmp.join("helper"),
+            &tmp.join("fp.dex"),
+            &dir,
+            "0.1.0",
+        )
+        .unwrap();
+        assert!(scan_windows(&dir).unwrap().is_empty());
+        let zip = tmp.join(format!("{name}.zip"));
+        zip_tree(&dir, name, &zip).unwrap();
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(&zip).unwrap()).unwrap();
+        let names: Vec<_> = archive
+            .file_names()
+            .map(|n| n.unwrap().into_owned())
+            .collect();
+        let mut readme = String::new();
+        std::io::Read::read_to_string(
+            &mut archive.by_name(&format!("{name}/README.txt")).unwrap(),
+            &mut readme,
+        )
+        .unwrap();
+        let line = sha256_line(&zip, "x.zip").unwrap();
+        std::fs::remove_dir_all(&tmp).unwrap();
+        for expected in [
+            "helper/jidr-fingerprint.dex",
+            "helper/x86_64/jidr-helper",
+            "jidr.exe",
+            "LICENSE-APACHE",
+            "NOTICE",
+            "README.txt",
+        ] {
+            assert!(
+                names.contains(&format!("{name}/{expected}")),
+                "{expected}: {names:?}"
+            );
+        }
+        assert_eq!(names.len(), 6, "{names:?}");
+        assert!(readme.contains("Jidr 0.1.0 for Windows (preview)"));
+        assert!(
+            line.ends_with("  x.zip\n") && line.len() == 64 + 2 + 5 + 1,
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn a_missing_helper_names_its_option() {
+        let root = workspace_root();
+        let err = prebuilt(&root, Some(Path::new("nope/jidr-helper")), "--helper").unwrap_err();
+        assert!(err.to_string().starts_with("--helper: "), "{err}");
+        assert_eq!(prebuilt(&root, None, "--dex").unwrap(), None);
+        assert!(
+            prebuilt(&root, Some(Path::new("NOTICE")), "--dex")
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
