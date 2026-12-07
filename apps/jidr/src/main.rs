@@ -6,11 +6,13 @@ mod doctor;
 mod output;
 mod phone;
 mod remote;
+mod server;
 mod shell;
 mod sim;
 mod uninstall;
 
 use std::io::{BufRead, IsTerminal, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,7 +21,7 @@ use clap::{CommandFactory, Parser};
 use cli::{
     AudioCmd, BaseCmd, CacheCmd, CertCmd, Cli, Cmd, DaemonCmd, DeviceCmd, FingerCmd, GamepadCmd,
     Hardware, ImageCmd, InputCmd, JobsCmd, NetworkCmd, PoolCmd, ProfileCmd, ProxyCmd, RootCmd,
-    SdkCmd, Selection, SettingsCmd, SnapshotCmd, SyncCmd,
+    SdkCmd, Selection, ServerCmd, SettingsCmd, SnapshotCmd, SyncCmd,
 };
 use jidr_client::{Client, SpawnOptions};
 use jidr_core::{ErrorCode, JidrError, JidrPaths, JidrResult, Job, JobState};
@@ -530,6 +532,23 @@ async fn before_connect(paths: &JidrPaths, cmd: &Cmd, out: Out) -> JidrResult<bo
         remote::run(paths, cmd, out).await?;
         return Ok(true);
     }
+    if let Cmd::Server {
+        cmd: cmd @ (ServerCmd::Install | ServerCmd::Uninstall),
+    } = cmd
+    {
+        let platform = server::Platform::current()?;
+        let home = dirs_home()?;
+        let tools = server::Tools::from_env();
+        let report = if matches!(cmd, ServerCmd::Install) {
+            let exe = server::service_exe(platform)?;
+            server::install(platform, &home, &exe, &tools)?
+        } else {
+            server::uninstall(platform, &home, &tools)?
+        };
+        let v = serde_json::to_value(&report).unwrap_or(Value::Null);
+        out.ok(&v, |_| server::setup_text(&report));
+        return Ok(true);
+    }
     if let Cmd::Doctor = cmd {
         let report = doctor::run(paths);
         let v = serde_json::to_value(&report).unwrap_or(Value::Null);
@@ -544,10 +563,16 @@ async fn before_connect(paths: &JidrPaths, cmd: &Cmd, out: Out) -> JidrResult<bo
         };
         confirm(out, *yes, what)?;
         let home = dirs_home()?;
-        let report = uninstall::run(paths, &home, *purge).await?;
+        // First, or the service would restart the daemon this stops.
+        let server_service = remove_server_service(&home)?;
+        let mut report = uninstall::run(paths, &home, *purge).await?;
+        report.server_service = server_service;
         let v = serde_json::to_value(&report).unwrap_or(Value::Null);
         out.ok(&v, |_| {
             let mut lines = Vec::new();
+            if let Some(f) = &report.server_service {
+                lines.push(format!("Removed the Jidr server service {}.", f.display()));
+            }
             if !report.stopped_devices.is_empty() {
                 lines.push(format!("Stopped {}.", report.stopped_devices.join(", ")));
             }
@@ -570,6 +595,20 @@ async fn before_connect(paths: &JidrPaths, cmd: &Cmd, out: Out) -> JidrResult<bo
         return Ok(true);
     }
     Ok(false)
+}
+
+/// `jidr uninstall`: runs `jidr server uninstall` when this machine has the
+/// server's service file, and returns that file. Windows and other platforms
+/// have none.
+fn remove_server_service(home: &Path) -> JidrResult<Option<PathBuf>> {
+    let Ok(platform) = server::Platform::current() else {
+        return Ok(None);
+    };
+    if !server::service_file(platform, home).is_file() {
+        return Ok(None);
+    }
+    let report = server::uninstall(platform, home, &server::Tools::from_env())?;
+    Ok((report.action == "removed").then_some(report.file))
 }
 
 /// `jidr sync …` (#27).
@@ -700,6 +739,9 @@ async fn dispatch(c: &Client, cmd: Cmd, out: Out) -> JidrResult<()> {
         | Cmd::Remote { .. }
         | Cmd::Doctor
         | Cmd::Uninstall { .. }
+        | Cmd::Server {
+            cmd: ServerCmd::Install | ServerCmd::Uninstall,
+        }
         | Cmd::Daemon {
             action: None | Some(DaemonCmd::Run | DaemonCmd::Stop),
             ..
@@ -733,6 +775,12 @@ async fn dispatch(c: &Client, cmd: Cmd, out: Out) -> JidrResult<()> {
                     v["socket"].as_str().unwrap_or("?")
                 )
             });
+        }
+        Cmd::Server {
+            cmd: ServerCmd::Status,
+        } => {
+            let report = server::status(c).await?;
+            out.ok(&report, server::text);
         }
         Cmd::Device { cmd } => device(c, out, cmd).await?,
         Cmd::Install {

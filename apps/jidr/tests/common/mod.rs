@@ -19,9 +19,26 @@ pub struct Env {
 
 impl Env {
     pub fn new() -> Self {
+        Self::with_server_flag(false)
+    }
+
+    /// Like `new`, with a daemon built with the server flag (`jidr daemon --server`).
+    pub fn new_server() -> Self {
+        Self::with_server_flag(true)
+    }
+
+    fn with_server_flag(server: bool) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let daemon = rt.block_on(TestDaemon::start(tmp.path())).unwrap();
+        let daemon = rt
+            .block_on(async {
+                if server {
+                    TestDaemon::start_in_server_mode(tmp.path()).await
+                } else {
+                    TestDaemon::start(tmp.path()).await
+                }
+            })
+            .unwrap();
         let home = tmp.path().join("j");
         Self {
             _tmp: tmp,

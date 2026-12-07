@@ -5,7 +5,8 @@
 //! emulator gRPC or adb of its own, so it works the same against a daemon on
 //! another machine.
 
-use std::sync::{Arc, OnceLock};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use base64::Engine;
 use jidr_client::Client;
@@ -44,21 +45,48 @@ pub struct DeviceIo {
     device: String,
     /// A simulator's full screen size, once a screenshot has shown it.
     sim_size: OnceLock<(u32, u32)>,
+    /// Commands a remote server is known to have (`require_command`), shared
+    /// by every tool call of one MCP server.
+    checked: Checked,
 }
 
+/// The commands a remote server is known to have.
+pub type Checked = Arc<Mutex<HashSet<&'static str>>>;
+
 impl DeviceIo {
-    pub fn new(client: Arc<Client>, kind: Kind, device: impl Into<String>) -> Self {
+    pub fn new(
+        client: Arc<Client>,
+        kind: Kind,
+        device: impl Into<String>,
+        checked: Checked,
+    ) -> Self {
         Self {
             client,
             kind,
             device: device.into(),
             sim_size: OnceLock::new(),
+            checked,
         }
     }
 
     async fn call(&self, what: Op, mut params: Value) -> JidrResult<Value> {
         params["device"] = json!(self.device);
-        self.client.call(method(self.kind, what), params).await
+        let method = method(self.kind, what);
+        self.require(method).await?;
+        self.client.call(method, params).await
+    }
+
+    /// On a remote host, which may run an older release, checks (once) that
+    /// the server has the input and UI commands (D53).
+    async fn require(&self, method: &'static str) -> JidrResult<()> {
+        let input = method.starts_with("input.") || method == "ui.dump";
+        let known = || self.checked.lock().unwrap_or_else(|e| e.into_inner());
+        if !input || !self.client.is_remote() || known().contains(method) {
+            return Ok(());
+        }
+        self.client.require_command(method).await?;
+        known().insert(method);
+        Ok(())
     }
 
     /// The current screen size in device pixels, rotation applied.

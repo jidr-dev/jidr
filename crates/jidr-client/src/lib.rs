@@ -329,7 +329,7 @@ fn forward_event(v: &Value, events: &broadcast::Sender<Event>) -> bool {
 }
 
 /// Whether `e` is the error of a call that met a lost remote connection.
-fn is_lost(e: &JidrError) -> bool {
+pub fn is_lost(e: &JidrError) -> bool {
     e.data.as_ref().and_then(|d| d.get("lost")) == Some(&Value::Bool(true))
 }
 
@@ -504,7 +504,7 @@ impl Client {
     /// Waits until the connection is up (at once for a local one). Fails with
     /// the last reconnect error when a retry can't fix it, or when the
     /// connection is still down after the wait (default 2 minutes).
-    async fn wait_connected(&self) -> JidrResult<()> {
+    pub async fn wait_connected(&self) -> JidrResult<()> {
         let mut up = self.connected.subscribe();
         let mut failed = self.failure.subscribe();
         let waiting = async {

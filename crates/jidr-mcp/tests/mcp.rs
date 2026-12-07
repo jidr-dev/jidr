@@ -392,3 +392,340 @@ async fn device_tools_call_commands_the_daemon_has() {
     }
     d.stop().await;
 }
+
+/// `jidr mcp --host` (D53): the MCP server over a remote connection, whose
+/// fake `ssh` bridges to a `TestDaemon`'s socket.
+#[cfg(unix)]
+mod remote_hosts {
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+
+    use jidr_client::Client;
+    use jidr_client::hosts::Hosts;
+    use jidr_client::ssh::SshOptions;
+    use jidr_core::{Endpoint, JidrPaths};
+    use jidr_testkit::{FakeSsh, install_fake_fn, install_fake_ssh};
+
+    use super::*;
+
+    /// Creating this file in the test's folder kills the fake `ssh`.
+    const KILL_SSH: &str = "kill-ssh";
+
+    const DIAL: &str = r#"{"jsonrpc":"2.0","method":"dial","params":{"ssh_client":"10.0.0.2 5000 22","ssh_connection":"10.0.0.2 5000 10.0.0.1 22"}}"#;
+
+    /// An MCP server whose client is connected to host `mini`, which is `d`.
+    async fn remote_mcp(tmp: &Path, d: &TestDaemon) -> Mcp {
+        let paths = JidrPaths::under(tmp.join("client"));
+        let mut hosts = Hosts::default();
+        hosts.add("mini", "ssh://me@mini.local").unwrap();
+        hosts.save(&paths).unwrap();
+        let Endpoint::Unix(socket) = d.paths.endpoint() else {
+            panic!("a Unix socket");
+        };
+        let ssh = install_fake_ssh(
+            &tmp.join("bin"),
+            FakeSsh::Bridge {
+                socket: &socket,
+                first_line: Some(DIAL),
+                stop_file: Some(&tmp.join(KILL_SSH)),
+            },
+        )
+        .unwrap();
+        let opts = SshOptions {
+            program: Some(ssh),
+            reconnect_start: Some(std::time::Duration::from_millis(50)),
+            reconnect_max: Some(std::time::Duration::from_millis(200)),
+            ..Default::default()
+        };
+        let client = Client::connect_host_with(&paths, "mini", "mcp", &opts)
+            .await
+            .unwrap();
+        assert!(client.is_remote());
+        Mcp::connect(client, McpOptions::default()).await
+    }
+
+    /// A running device `P` on the server.
+    async fn running_device(d: &TestDaemon) {
+        let human = Client::connect(&d.paths.endpoint(), "test").await.unwrap();
+        human
+            .call("device.create", json!({ "name": "P", "image": "35" }))
+            .await
+            .unwrap();
+        human
+            .run("device.start", json!({ "device": "P" }), |_| {})
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_host_lists_commands_takes_screenshots_and_taps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = TestDaemon::start(tmp.path()).await.unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let png = phone_screen_png();
+        install_fake_fn(&d.studio.join("platform-tools"), "adb", move |call, reply| {
+            seen.lock().unwrap().push(call.line());
+            match (call.arg(0), call.arg(1)) {
+                ("devices", _) => reply.out(
+                    "List of devices attached\n\
+                     R5CT1234ABC            device usb:1-1 product:shiba model:Pixel_8 device:shiba transport_id:3\n\n",
+                ),
+                ("track-devices", _) => {
+                    reply.wait(std::time::Duration::from_secs(30));
+                }
+                ("exec-out", _) => reply.out(&png),
+                ("shell", "wm size") => reply.out("Physical size: 1080x2400\n"),
+                _ => {}
+            }
+            0
+        })
+        .unwrap();
+        let mcp = remote_mcp(tmp.path(), &d).await;
+
+        let list = mcp.ok("command_list", json!({ "prefix": "file." })).await;
+        let ids: Vec<&str> = list["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["id"].as_str())
+            .collect();
+        assert!(ids.contains(&"file.install"), "{ids:?}");
+
+        let shot = mcp
+            .call("screenshot", json!({ "device": "R5CT1234ABC" }))
+            .await;
+        assert_ne!(shot.is_error, Some(true), "{shot:?}");
+        assert!(
+            shot.content
+                .iter()
+                .any(|c| matches!(c, ContentBlock::Image(_))),
+            "an inline image"
+        );
+
+        mcp.ok("tap", json!({ "device": "R5CT1234ABC", "x": 10, "y": 20 }))
+            .await;
+        let log = calls.lock().unwrap().join("\n");
+        assert!(log.contains("tap"), "{log}");
+        drop(mcp);
+        d.stop().await;
+    }
+
+    #[tokio::test]
+    async fn remote_host_command_run_uploads_the_apk_it_installs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = TestDaemon::start(tmp.path()).await.unwrap();
+        running_device(&d).await;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        install_fake_fn(
+            &d.studio.join("platform-tools"),
+            "adb",
+            move |call, reply| {
+                seen.lock().unwrap().push(call.line());
+                reply.out("Success\n");
+                0
+            },
+        )
+        .unwrap();
+        let mcp = remote_mcp(tmp.path(), &d).await;
+        let apk = tmp.path().join("app.apk");
+        std::fs::write(&apk, vec![7u8; 100_000]).unwrap();
+
+        mcp.ok(
+            "command_run",
+            json!({ "command": "file.install", "params": { "device": "P", "apk": apk } }),
+        )
+        .await;
+
+        let log = calls.lock().unwrap().join("\n");
+        let line = log.lines().find(|l| l.contains("install")).expect(&log);
+        let inside = d.paths.transfers_dir();
+        assert!(line.contains(&*inside.to_string_lossy()), "{line}");
+        assert!(!line.contains(&*apk.to_string_lossy()), "{line}");
+        let human = Client::connect(&d.paths.endpoint(), "test").await.unwrap();
+        let held = human.call("transfer.list", json!({})).await.unwrap();
+        assert_eq!(held["uploads"], json!([]), "the upload is deleted after");
+        assert_eq!(held["files"], json!([]));
+        drop(mcp);
+        d.stop().await;
+    }
+
+    #[tokio::test]
+    async fn remote_host_without_the_input_commands_is_daemon_stale() {
+        let tmp = tempfile::tempdir().unwrap();
+        // No widgets provider: this server has no `input.tap`.
+        let d = TestDaemon::start(tmp.path()).await.unwrap();
+        running_device(&d).await;
+        let mcp = remote_mcp(tmp.path(), &d).await;
+
+        let e = mcp
+            .err("tap", json!({ "device": "P", "x": 1, "y": 2 }))
+            .await;
+        assert_eq!(e["code"], "daemon_stale", "{e}");
+        assert_eq!(e["data"]["remote"], true, "{e}");
+        // The tap asks for the screen size first.
+        assert_eq!(e["data"]["command"], "input.screen", "{e}");
+        drop(mcp);
+        d.stop().await;
+    }
+
+    /// A long-running command with an `in` file: it waits to be released, then
+    /// notes whether its file is still there.
+    struct SlowProvider {
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        file_was_there: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[derive(serde::Deserialize, schemars::JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    struct SlowParams {
+        path: std::path::PathBuf,
+    }
+
+    #[async_trait::async_trait]
+    impl jidr_core::provider::CommandProvider for SlowProvider {
+        fn name(&self) -> &str {
+            "slow"
+        }
+        fn commands(&self) -> Vec<jidr_core::provider::CommandSpec> {
+            vec![
+                jidr_core::provider::CommandSpec::new::<SlowParams>(
+                    "slow.use",
+                    "Use a file slowly",
+                )
+                .long_running()
+                .path_in("path"),
+            ]
+        }
+        async fn call(
+            &self,
+            _: &jidr_core::provider::CallCtx,
+            _: &str,
+            params: serde_json::Value,
+        ) -> jidr_core::JidrResult<serde_json::Value> {
+            let p: SlowParams = serde_json::from_value(params).unwrap();
+            self.started.notify_one();
+            self.release.notified().await;
+            self.file_was_there
+                .store(p.path.is_file(), std::sync::atomic::Ordering::SeqCst);
+            Ok(json!({ "used": true }))
+        }
+    }
+
+    /// A job that outlives the `ssh` link: `command_run` waits for the
+    /// reconnect and follows the same job, and the file it uploaded is not
+    /// deleted while the job still uses it (it is, once the job ended).
+    #[tokio::test]
+    async fn command_run_follows_its_job_through_a_killed_ssh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (started, release) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let file_was_there = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let d = TestDaemon::start_with_providers(
+            tmp.path(),
+            vec![Arc::new(SlowProvider {
+                started: started.clone(),
+                release: release.clone(),
+                file_was_there: file_was_there.clone(),
+            })],
+        )
+        .await
+        .unwrap();
+        let mcp = remote_mcp(tmp.path(), &d).await;
+        let file = tmp.path().join("in.bin");
+        std::fs::write(&file, vec![3u8; 50_000]).unwrap();
+
+        let kill = tmp.path().join(KILL_SSH);
+        let driver = async {
+            started.notified().await;
+            std::fs::write(&kill, b"").unwrap();
+            // Long enough for the link to drop and come back.
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            release.notify_one();
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            tokio::join!(
+                mcp.ok(
+                    "command_run",
+                    json!({ "command": "slow.use", "params": { "path": file } }),
+                ),
+                driver
+            )
+        })
+        .await
+        .expect("the call ends");
+
+        assert_eq!(result["used"], true, "{result}");
+        assert!(
+            file_was_there.load(std::sync::atomic::Ordering::SeqCst),
+            "the uploaded file was deleted while the job ran"
+        );
+        let human = Client::connect(&d.paths.endpoint(), "test").await.unwrap();
+        let held = human.call("transfer.list", json!({})).await.unwrap();
+        assert_eq!(held["uploads"], json!([]), "deleted once the job ended");
+        drop(mcp);
+        d.stop().await;
+    }
+
+    /// A pool lease taken through MCP is moved to the new connection after the
+    /// `ssh` dies, so it doesn't run into the grace period.
+    #[tokio::test]
+    async fn lease_survives_a_killed_ssh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = TestDaemon::start(tmp.path()).await.unwrap();
+        let human = Client::connect(&d.paths.endpoint(), "test").await.unwrap();
+        human
+            .call(
+                "device.create",
+                json!({ "name": "Src", "image": "35", "profile": "agent-lean" }),
+            )
+            .await
+            .unwrap();
+        human
+            .run("device.start", json!({ "device": "Src" }), |_| {})
+            .await
+            .unwrap();
+        human
+            .run(
+                "base.create",
+                json!({ "from_device": "Src", "name": "Base" }),
+                |_| {},
+            )
+            .await
+            .unwrap();
+        let mcp = remote_mcp(tmp.path(), &d).await;
+
+        let got = mcp.ok("pool_get", json!({ "base": "Base" })).await;
+        let lease = got["lease"]["id"].as_str().unwrap().to_string();
+        let first = got["lease"]["holder"]["id"].as_u64().unwrap();
+
+        std::fs::write(tmp.path().join(KILL_SSH), b"").unwrap();
+        let moved = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let rows = human.call("pool.list", json!({})).await.unwrap();
+                let l = &rows[0]["lease"];
+                // Bound to a new connection, and not counting down a grace period.
+                if l["id"] == lease.as_str()
+                    && l["holder"]["kind"] == "connection"
+                    && l["holder"]["id"].as_u64() != Some(first)
+                    && l["expires_at"].is_null()
+                {
+                    return l.clone();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the lease is renewed on the new connection");
+        assert_eq!(moved["id"], lease.as_str());
+
+        // Released, it isn't renewed any more.
+        mcp.ok("pool_release", json!({ "lease": lease })).await;
+        drop(mcp);
+        d.stop().await;
+    }
+}

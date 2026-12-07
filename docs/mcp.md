@@ -73,6 +73,29 @@ Use a device of your own, never the user's (for example not `emulator-5554`):
 - **Persistent:** `command_run device.create {name, image, profile: "agent-lean"}` (about 4 GB of host RAM instead of ~7.6 GB) and `device.start`; hibernate it with `device.hibernate` when idle.
 - **Full machine:** `pool_get` waits up to `timeout_s` (120 s) for room in the host RAM budget, then fails with `resource_exhausted`. `device.start` fails with it at once; its `data.devices` says what uses the RAM and `data.hibernate_candidates` which running devices are idle longest. Hibernate or release your own devices, or wait; don't hibernate the user's. Booted iOS simulators count against the same budget, at the larger of 1 GB slim or 4 GB stock and what they really use (D51), so a lease past it fails with `resource_exhausted` too; that's one reason `simulator_lease` slims by default.
 
+## Remote hosts
+
+`jidr mcp --host mini` (or `JIDR_HOST=mini`) serves MCP for a [saved host](cli.md#remote-hosts): every tool runs on that machine's devices, over `ssh`. Add it to Claude with the flag in the arguments:
+
+```bash
+claude mcp add jidr-mini -- jidr mcp --host mini
+```
+
+```json
+{
+  "mcpServers": {
+    "jidr-mini": { "command": "/opt/homebrew/bin/jidr", "args": ["mcp", "--host", "mini"] }
+  }
+}
+```
+
+- Screenshots and UI dumps come back inline, as locally.
+- `command_run` and `ca_cert_install` move files for the agent: a local path for a file the command reads (`file.install`'s `apk`, `file.push`, a certificate) is uploaded to the server first and deleted after the command; a file the command writes is downloaded to the local path the agent gave (or to this machine's capture folder). A command that is still running when `timeout_s` ends returns the job, and its files stay on the server until the job ends (the server's 24-hour clean-up removes leftovers).
+- Leases survive a dropped connection. `jidr mcp` remembers the connection leases that `pool_get`, `simulator_lease` and `command_run` (`pool.get`, `simulator.lease`) return, and forgets them when `pool_release`, `simulator_release` or `command_run` (`pool.release`, `simulator.release`) ends them. When the `ssh` link comes back, it calls `pool.renew` / `simulator.renew` for each one without `ttl_s`, which moves the lease to the new connection before its 2 minutes of grace run out. Only connection leases recorded when the call returns are renewed: a lease with a `ttl_s` is not tied to the connection and is left alone, and so is one whose job was still running when `command_run` gave up at `timeout_s` (it isn't recorded when the job ends later; call `pool.renew` / `simulator.renew` yourself within the 2 minutes). A job that finishes after the link came back is followed again and recorded. A renew the server refuses as `busy` (it hasn't noticed the old connection is gone) is retried with growing pauses for up to the 2 minutes of grace, then logged. A lease the server no longer has (it was released or reaped in the meantime) is dropped; a call made while the link is down waits for it (up to 2 minutes) or fails with `data.lost: true`.
+- `command_run` follows a job through a dropped link: it waits for the reconnect and asks for the same job again, within `timeout_s`, and files it uploaded stay on the server meanwhile. A command still running at `timeout_s` returns `pending` with the job; its `out` files are not downloaded then and stay on the server (`output_on_server` lists the paths, `transfer.read` reads one; only the server's 24 hour expiry removes them).
+- The server may run an older release. `tap`, `swipe`, `type_text` and `ui_dump` check that it has `input.*` and `ui.dump`, and fail with `daemon_stale` (`data.remote: true`, `data.needs_version`) when it doesn't.
+- The server confines a remote connection to its transfers folder, so use a key limited to `command="/opt/homebrew/bin/jidr daemon dial",restrict` (`/usr/local/bin/jidr` on Linux) in the server's `authorized_keys`: a bare `jidr` doesn't resolve on a Mac's non-interactive `ssh` `PATH` (see [remote hosts](remote.md)); a full login could run `jidr` there without that confinement.
+
 ## Safety policy (D5)
 
 By default an agent can read, interact, start and stop. Commands flagged destructive (`device.delete`, `device.reset`, …) are refused unless:
