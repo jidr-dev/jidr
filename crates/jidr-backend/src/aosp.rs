@@ -46,6 +46,45 @@ fn quick_boot_save_over_grpc(os: &str) -> bool {
     os == "windows"
 }
 
+/// Features turned off on `os` with `-feature -A,-B`.
+///
+/// Windows: the SDK's `advancedFeatures.ini` ships `QuickbootFileBacked = on`,
+/// which maps guest RAM to `default_boot/ram.img`. Killing the emulator leaves
+/// that file dirty (`ram.img.dirty`), and the next start fails with "Failed to
+/// load snapshot" and cold boots (W10b round 4). Named snapshots aren't
+/// file-backed and load fine, so the quick-boot snapshot is made a plain one.
+fn disabled_features(os: &str) -> &'static [&'static str] {
+    if os == "windows" {
+        &["QuickbootFileBacked"]
+    } else {
+        &[]
+    }
+}
+
+/// `extra` with `os`'s disabled features folded into its `-feature` list
+/// (the emulator takes one comma-separated list), or a new `-feature` pair.
+fn merge_features(os: &str, extra: &[String]) -> Vec<String> {
+    let mut args = extra.to_vec();
+    let mut off: Vec<String> = disabled_features(os)
+        .iter()
+        .map(|f| format!("-{f}"))
+        .collect();
+    if off.is_empty() {
+        return args;
+    }
+    match args.iter().position(|a| a == "-feature") {
+        Some(i) if i + 1 < args.len() => {
+            let present: Vec<&str> = args[i + 1].split(',').collect();
+            off.retain(|f| !present.contains(&f.as_str()));
+            if !off.is_empty() {
+                args[i + 1] = format!("{},{}", args[i + 1], off.join(","));
+            }
+        }
+        _ => args.extend(["-feature".into(), off.join(",")]),
+    }
+    args
+}
+
 /// The explicit save only replaces the graceful stop when it worked.
 fn stop_plan(os: &str, saved: bool) -> StopPlan {
     if quick_boot_save_over_grpc(os) && saved {
@@ -98,6 +137,10 @@ impl AospBackend {
 
     /// The emulator command line (without the binary).
     pub fn args(spec: &LaunchSpec, opts: &LaunchOptions, ports: Ports) -> Vec<String> {
+        Self::args_for_os(spec, opts, ports, std::env::consts::OS)
+    }
+
+    fn args_for_os(spec: &LaunchSpec, opts: &LaunchOptions, ports: Ports, os: &str) -> Vec<String> {
         let mut a: Vec<String> = [
             "-avd",
             &spec.avd,
@@ -146,7 +189,7 @@ impl AospBackend {
         if opts.writable_system {
             a.push("-writable-system".into());
         }
-        a.extend(opts.extra_args.iter().cloned());
+        a.extend(merge_features(os, &opts.extra_args));
         a
     }
 
@@ -875,6 +918,37 @@ mod tests {
         assert_eq!(stop_plan("linux", false), StopPlan::Graceful);
     }
 
+    #[test]
+    fn windows_turns_off_file_backed_quick_boot() {
+        let ports = Ports {
+            console: 5556,
+            adb: 5557,
+            grpc: 9000,
+        };
+        let line = |os: &str, extra: &[&str]| {
+            let opts = LaunchOptions {
+                extra_args: extra.iter().map(|s| s.to_string()).collect(),
+                ..LaunchOptions::default()
+            };
+            AospBackend::args_for_os(&spec(), &opts, ports, os).join(" ")
+        };
+        assert!(line("windows", &[]).ends_with("-feature -QuickbootFileBacked"));
+        assert!(!line("macos", &[]).contains("-feature"));
+        assert!(!line("linux", &[]).contains("-feature"));
+        // One list, not a second `-feature` (regression: root modes pass one).
+        let root = ["-feature", "-SystemAsRoot"];
+        let w = line("windows", &root);
+        assert!(
+            w.ends_with("-feature -SystemAsRoot,-QuickbootFileBacked"),
+            "{w}"
+        );
+        assert_eq!(w.matches("-feature").count(), 1, "{w}");
+        assert!(line("macos", &root).ends_with("-feature -SystemAsRoot"));
+        // Already off: not repeated.
+        let twice = ["-feature", "-QuickbootFileBacked"];
+        assert!(line("windows", &twice).ends_with("-feature -QuickbootFileBacked"));
+    }
+
     fn spec() -> LaunchSpec {
         LaunchSpec {
             avd: "dev1".into(),
@@ -922,7 +996,8 @@ mod tests {
             adb: 5557,
             grpc: 9000,
         };
-        let base = AospBackend::args(&spec(), &LaunchOptions::default(), ports).join(" ");
+        let base =
+            AospBackend::args_for_os(&spec(), &LaunchOptions::default(), ports, "linux").join(" ");
         assert!(base.starts_with(
             "-avd dev1 -sysdir /jidr/sdk/system-images/android-35/google_apis/arm64-v8a -no-window -no-boot-anim -grpc-use-token -grpc 9000 -port 5556 -gpu "
         ));
@@ -947,7 +1022,7 @@ mod tests {
             camera_back: Some("webcam0".into()),
             camera_front: Some("emulated".into()),
         };
-        let all = AospBackend::args(&spec(), &opts, ports).join(" ");
+        let all = AospBackend::args_for_os(&spec(), &opts, ports, "linux").join(" ");
         for want in [
             "-gpu swiftshader",
             "-no-snapshot-load",
