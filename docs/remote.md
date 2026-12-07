@@ -161,7 +161,7 @@ Files you name move for you: an input file is uploaded and removed after the com
 Phase 1 is the CLI and MCP only:
 
 - **No desktop app.** Jidr.app doesn't show remote hosts or their devices yet (phase 2, [#140](https://github.com/jidr-dev/jidr/issues/140)). There is no remote video stream, so there is no remote player.
-- **No interactive shells.** `jidr phone shell` without a command and `jidr sync …` are not available on a host (exit 2); give `phone shell` a command to run.
+- **Interactive shells need a macOS or Linux client.** `jidr phone shell mini/<serial>` without a command opens a shell on the phone through a stream (raw terminal, window resizes, the shell's exit code); on a Windows client it is a usage error (exit 2), give it a command. `jidr sync …` is not available on a host (exit 2).
 - **No synced folders.** `jidr sync` doesn't run on a remote host.
 - **adb forwarding is for emulators.** `jidr remote adb` reaches a running emulator's adb port, not its console or gRPC ports, and not a USB phone (use `jidr phone shell` for a phone).
 - **One host per MCP server.** `jidr mcp --host` serves one host; there is no multi-host MCP and no placement across hosts.

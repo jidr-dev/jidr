@@ -3001,6 +3001,7 @@ dependencies = [
  "jidr-testkit",
  "jidr-widgets",
  "predicates",
+ "rustix 1.1.5",
  "rustyline",
  "serde",
  "serde_json",

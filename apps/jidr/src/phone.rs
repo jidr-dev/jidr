@@ -2,12 +2,13 @@
 //! `physical.*` commands.
 
 use jidr_client::Client;
+use jidr_client::stream::StreamOpenParams;
 use jidr_core::{JidrError, JidrResult, PhoneConnectInfo};
 use serde_json::{Value, json};
 
 use crate::cli::PhoneCmd;
 use crate::output::{self, Out};
-use crate::{exec, record};
+use crate::{exec, record, term};
 
 pub async fn run(c: &Client, out: Out, cmd: PhoneCmd) -> JidrResult<()> {
     match cmd {
@@ -140,10 +141,14 @@ pub async fn run(c: &Client, out: Out, cmd: PhoneCmd) -> JidrResult<()> {
             let v = exec(c, out, "physical.logcat", p).await?;
             out.ok(&v, |v| v["text"].as_str().unwrap_or_default().to_string());
         }
-        PhoneCmd::Shell { command, .. } if command.is_empty() && c.is_remote() => {
-            return Err(JidrError::usage(
-                "an interactive `phone shell` is not available on remote hosts yet; give a command",
-            ));
+        PhoneCmd::Shell { phone, command } if command.is_empty() && c.is_remote() => {
+            let params = StreamOpenParams {
+                kind: "pipe".into(),
+                target: "physical.shell".into(),
+                device: phone,
+                ..Default::default()
+            };
+            term::interactive(c, out, params).await?;
         }
         PhoneCmd::Shell { phone, command } if command.is_empty() => {
             interactive_shell(c, &phone).await?;

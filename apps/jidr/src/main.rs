@@ -10,6 +10,7 @@ mod remote;
 mod server;
 mod shell;
 mod sim;
+mod term;
 mod uninstall;
 
 use std::io::{BufRead, IsTerminal, Write};
