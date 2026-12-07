@@ -125,11 +125,8 @@ impl LaptopAdb {
             .env("ANDROID_USER_HOME", &self.home)
             .env_remove("ANDROID_SDK_HOME")
             .env_remove("ADB_VENDOR_KEYS")
-            .env_remove("ANDROID_ADB_SERVER_PORT")
-            .env(
-                "ADB_SERVER_SOCKET",
-                format!("tcp:127.0.0.1:{}", self.server_port),
-            )
+            .env_remove("ADB_SERVER_SOCKET")
+            .env("ANDROID_ADB_SERVER_PORT", self.server_port.to_string())
             .args(args)
             .output()
             .unwrap();
