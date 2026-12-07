@@ -45,19 +45,19 @@ pub fn pick(all: &[Controller], id: Option<usize>) -> JidrResult<Controller> {
     })
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub use imp::{list, open};
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub use unsupported::{list, open};
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 mod unsupported {
     use super::*;
 
     fn refuse() -> jidr_core::JidrError {
         jidr_core::JidrError::usage(
-            "game controllers can only be forwarded from macOS and Linux for now",
+            "game controllers can only be forwarded from macOS, Linux and Windows for now",
         )
     }
 
@@ -74,7 +74,7 @@ mod unsupported {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod imp {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
