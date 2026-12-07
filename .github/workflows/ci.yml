@@ -67,6 +67,7 @@ jobs:
               - 'helpers/jidr-fingerprint/**'
               - 'packaging/linux/**'
               - 'apps/jidr-gui/assets/linux/**'
+              - 'apps/jidr-gui/assets/windows/**'
               - '.github/workflows/release.yml'
               - '.github/workflows/ci.yml'
 
@@ -218,6 +219,22 @@ jobs:
               throw "jidr.exe depends on $dll*.dll: build with +crt-static (.cargo/config.toml)"
             }
           }
+      # The zip has no GUI yet (it comes with the MSI). Until then, hand the
+      # owner jidr-gui.exe next to jidr.exe and the helper folder to try by hand.
+      - name: Build jidr-gui.exe
+        run: cargo build --release --locked -p jidr-gui
+      - name: Stage the app preview
+        run: |
+          $zipDir = (Get-ChildItem unzipped -Recurse -Filter jidr.exe | Select-Object -First 1).Directory.FullName
+          New-Item -ItemType Directory -Force app-preview | Out-Null
+          Copy-Item (Join-Path $zipDir 'jidr.exe') app-preview/
+          Copy-Item target/release/jidr-gui.exe app-preview/
+          Copy-Item (Join-Path $zipDir 'helper') app-preview/helper -Recurse
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-app-preview
+          path: app-preview
+          if-no-files-found: error
 
   emulator:
     # Emulator integration tests on Linux KVM with x86_64 images (D28).
