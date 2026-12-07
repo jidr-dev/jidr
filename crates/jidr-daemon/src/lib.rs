@@ -15,6 +15,8 @@ pub mod locks;
 pub mod physical;
 pub mod pool;
 pub mod protocol_doc;
+#[cfg(unix)]
+pub(crate) mod pty;
 pub mod registry;
 pub use jidr_core::rpc;
 pub mod server;

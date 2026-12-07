@@ -259,7 +259,24 @@ async fn bad_stream_params_are_usage_or_not_found() {
             "usage",
         ),
         (open_params("nope", "E"), "usage"),
-        (open_params("shell", "E"), "usage"),
+        // Zero rows or columns, before anything is started.
+        (
+            json!({ "kind": "pipe", "target": "shell", "device": "E", "rows": 0 }),
+            "usage",
+        ),
+        (
+            json!({ "kind": "pipe", "target": "physical.shell", "device": "E", "cols": 0 }),
+            "usage",
+        ),
+        // Shell streams need a Unix daemon: on Windows both targets are `usage`.
+        (
+            open_params("shell", "S"),
+            if cfg!(windows) { "usage" } else { "not_found" },
+        ),
+        (
+            open_params("physical.shell", "nope"),
+            if cfg!(windows) { "usage" } else { "not_found" },
+        ),
         (
             json!({ "kind": "pipe", "target": "adb", "device": "E", "tty": true }),
             "usage",
@@ -335,4 +352,355 @@ async fn a_remote_stream_open_is_audited_and_a_local_one_is_not() {
     assert_eq!(lines[1]["target"], "adb");
     assert_eq!(lines[1]["device"], "E");
     h.stop().await;
+}
+
+/// The `shell` and `physical.shell` targets: adb is a fake that prints and
+/// exits as its rules say. Windows daemons refuse both (`usage`, covered in
+/// `bad_stream_params_are_usage_or_not_found`).
+#[cfg(unix)]
+mod shell {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    const PHONE: &str = "R5CT1234ABC";
+    const PHONE_LINE: &str = "List of devices attached\nR5CT1234ABC device usb:1-1 product:shiba model:Pixel_8 device:shiba transport_id:3\n\n";
+
+    fn adb_path(h: &Harness) -> PathBuf {
+        h.tmp
+            .path()
+            .join("studio/platform-tools")
+            .join(format!("adb{}", std::env::consts::EXE_SUFFIX))
+    }
+
+    fn set_adb(h: &Harness, rules: Value) {
+        jidr_testkit::set_rules(&adb_path(h), &rules).unwrap();
+    }
+
+    fn log_path(h: &Harness) -> PathBuf {
+        h.tmp.path().join("adb.log")
+    }
+
+    fn adb_log(h: &Harness) -> String {
+        std::fs::read_to_string(log_path(h)).unwrap_or_default()
+    }
+
+    /// Opens a stream with `extra` params added to the pipe's.
+    async fn open(h: &Harness, target: &str, device: &str, extra: Value) -> Raw {
+        let mut params = open_params(target, device);
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let mut c = Raw::hello(h).await;
+        let r = c.call("stream.open", params).await;
+        assert_eq!(r["result"]["target"], target, "{r}");
+        c
+    }
+
+    /// Everything the shell printed, then its close frame.
+    async fn until_close(c: &mut Raw) -> (Vec<u8>, ClosePayload) {
+        let mut data = Vec::new();
+        loop {
+            let f = c.frame().await.expect("a close frame before the end");
+            match f.ty {
+                FrameType::Data => data.extend_from_slice(&f.payload),
+                FrameType::Close => return (data, ClosePayload::parse(&f.payload).unwrap()),
+                other => panic!("unexpected {other:?} frame"),
+            }
+        }
+    }
+
+    /// Reads data frames until `needle` has arrived; returns all of it.
+    async fn until_contains(c: &mut Raw, needle: &str) -> String {
+        let mut text = String::new();
+        while !text.contains(needle) {
+            let f = c.frame().await.expect("output before the end");
+            assert_eq!(f.ty, FrameType::Data, "{f:?}");
+            text.push_str(&String::from_utf8_lossy(&f.payload));
+        }
+        text
+    }
+
+    #[tokio::test]
+    async fn shell_with_a_command_sends_its_output_and_exit_code() {
+        let h = Harness::start().await;
+        let _listener = emulator_with_adb(&h).await;
+        set_adb(
+            &h,
+            json!([{
+                "args": ["shell"], "skip_serial": true, "log_args_to": log_path(&h),
+                "stdout": "out\n", "stderr": "err\n", "exit": 3
+            }]),
+        );
+        let before = h.daemon.client_count();
+
+        let mut c = open(&h, "shell", "E", json!({ "command": "echo hi" })).await;
+        let (data, close) = until_close(&mut c).await;
+        let text = String::from_utf8(data).unwrap();
+        // stdout and stderr are both data, in either order; no PTY adds `\r`.
+        assert!(text.contains("out\n") && text.contains("err\n"), "{text:?}");
+        assert_eq!(close.exit_code, Some(3));
+        assert_eq!(close.error, None);
+        assert!(c.frame().await.is_none());
+        wait_for_clients(&h, before).await;
+
+        // A command with no tty is `adb -s <serial> shell <command>`.
+        let log = adb_log(&h);
+        assert!(log.contains("-s "), "{log}");
+        assert!(log.trim_end().ends_with("shell echo hi"), "{log}");
+        h.stop().await;
+    }
+
+    #[tokio::test]
+    async fn shell_with_a_clean_exit_reports_exit_code_zero() {
+        let h = Harness::start().await;
+        let _listener = emulator_with_adb(&h).await;
+        set_adb(
+            &h,
+            json!([{ "args": ["shell"], "skip_serial": true, "stdout": "fine\n" }]),
+        );
+        let mut c = open(&h, "shell", "E", json!({ "command": "true", "tty": false })).await;
+        let (data, close) = until_close(&mut c).await;
+        assert_eq!(data, b"fine\n");
+        assert_eq!(close.exit_code, Some(0));
+        h.stop().await;
+    }
+
+    #[tokio::test]
+    async fn shell_with_a_tty_and_a_command_runs_under_a_pty_with_dash_t() {
+        let h = Harness::start().await;
+        let _listener = emulator_with_adb(&h).await;
+        set_adb(
+            &h,
+            json!([{
+                "args": ["shell"], "skip_serial": true, "log_args_to": log_path(&h),
+                "stdout": "out\n", "exit": 4
+            }]),
+        );
+        let mut c = open(
+            &h,
+            "shell",
+            "E",
+            json!({ "command": "ls", "tty": true, "rows": 30, "cols": 100 }),
+        )
+        .await;
+        let (data, close) = until_close(&mut c).await;
+        // The PTY turns `\n` into `\r\n`.
+        assert_eq!(data, b"out\r\n");
+        assert_eq!(close.exit_code, Some(4));
+        assert!(adb_log(&h).trim_end().ends_with("shell -t ls"));
+        h.stop().await;
+    }
+
+    #[tokio::test]
+    async fn shell_sends_all_output_before_the_exit_code() {
+        let h = Harness::start().await;
+        let _listener = emulator_with_adb(&h).await;
+        let big = "y".repeat(300_000);
+        set_adb(
+            &h,
+            json!([{
+                "args": ["shell"], "skip_serial": true,
+                "stdout": format!("{big}END\n"), "exit": 5
+            }]),
+        );
+        for (extra, tail) in [
+            (json!({ "command": "big" }), "END\n"),
+            (json!({ "command": "big", "tty": true }), "END\r\n"),
+        ] {
+            let mut c = open(&h, "shell", "E", extra).await;
+            let (data, close) = until_close(&mut c).await;
+            assert_eq!(data.len(), 300_000 + tail.len());
+            assert!(data.ends_with(tail.as_bytes()));
+            assert_eq!(close.exit_code, Some(5));
+        }
+        h.stop().await;
+    }
+
+    #[tokio::test]
+    async fn shell_without_a_command_is_a_pty_that_follows_resize_frames() {
+        let h = Harness::start().await;
+        let _listener = emulator_with_adb(&h).await;
+        // A fake adb whose shell reports the terminal's size, waits for a
+        // line, and reports the size again.
+        set_adb(
+            &h,
+            json!([{
+                "args": ["shell"], "skip_serial": true, "log_args_to": log_path(&h),
+                "exec": "/bin/sh",
+                "exec_args": ["-c", "stty size; read line; stty size; echo got:$line"]
+            }]),
+        );
+        let mut c = open(&h, "shell", "E", json!({ "rows": 30, "cols": 100 })).await;
+        until_contains(&mut c, "30 100").await;
+        c.send(FrameType::Resize, br#"{"rows":50,"cols":120}"#)
+            .await;
+        // Data frames are the terminal's input.
+        c.send(FrameType::Data, b"abc\n").await;
+        let (data, close) = until_close(&mut c).await;
+        let text = String::from_utf8_lossy(&data);
+        assert!(text.contains("50 120"), "{text:?}");
+        assert!(text.contains("got:abc"), "{text:?}");
+        assert_eq!(close.exit_code, Some(0));
+        // No command and no `-t`: adb allocates the device's terminal itself.
+        assert!(adb_log(&h).trim_end().ends_with("shell"));
+        h.stop().await;
+    }
+
+    #[tokio::test]
+    async fn shell_defaults_to_a_24_by_80_terminal() {
+        let h = Harness::start().await;
+        let _listener = emulator_with_adb(&h).await;
+        set_adb(
+            &h,
+            json!([{
+                "args": ["shell"], "skip_serial": true,
+                "exec": "/bin/sh", "exec_args": ["-c", "stty size"]
+            }]),
+        );
+        let mut c = open(&h, "shell", "E", json!({})).await;
+        let (data, _) = until_close(&mut c).await;
+        assert!(String::from_utf8_lossy(&data).contains("24 80"));
+        h.stop().await;
+    }
+
+    #[tokio::test]
+    async fn shell_stops_when_the_client_closes_or_hangs_up() {
+        let h = Harness::start().await;
+        let _listener = emulator_with_adb(&h).await;
+        set_adb(
+            &h,
+            json!([{ "args": ["shell"], "skip_serial": true, "sleep_ms": 60_000 }]),
+        );
+        let before = h.daemon.client_count();
+
+        for tty in [false, true] {
+            let params = json!({ "command": "sleep", "tty": tty });
+            let mut c = open(&h, "shell", "E", params.clone()).await;
+            wait_for_clients(&h, before + 1).await;
+            c.send(FrameType::Close, b"").await;
+            wait_for_clients(&h, before).await;
+
+            let c = open(&h, "shell", "E", params).await;
+            wait_for_clients(&h, before + 1).await;
+            drop(c);
+            wait_for_clients(&h, before).await;
+        }
+        h.stop().await;
+    }
+
+    #[tokio::test]
+    async fn shell_closes_on_a_bad_resize_frame() {
+        let h = Harness::start().await;
+        let _listener = emulator_with_adb(&h).await;
+        set_adb(
+            &h,
+            json!([{ "args": ["shell"], "skip_serial": true, "sleep_ms": 60_000 }]),
+        );
+        let mut c = open(&h, "shell", "E", json!({})).await;
+        c.send(FrameType::Resize, b"not json").await;
+        let f = c.frame().await.unwrap();
+        assert_eq!(f.ty, FrameType::Close);
+        assert!(ClosePayload::parse(&f.payload).unwrap().error.is_some());
+        h.stop().await;
+    }
+
+    #[tokio::test]
+    async fn physical_shell_runs_adb_shell_on_a_ready_phone() {
+        let h = Harness::start().await;
+        set_adb(
+            &h,
+            json!([
+                { "args": ["devices"], "stdout": PHONE_LINE },
+                {
+                    "args": ["shell"], "skip_serial": true, "log_args_to": log_path(&h),
+                    "stdout": "phone\n", "exit": 0
+                }
+            ]),
+        );
+        let mut c = open(&h, "physical.shell", PHONE, json!({ "command": "id" })).await;
+        let (data, close) = until_close(&mut c).await;
+        assert_eq!(data, b"phone\n");
+        assert_eq!(close.exit_code, Some(0));
+        assert_eq!(adb_log(&h).trim_end(), format!("-s {PHONE} shell id"));
+        h.stop().await;
+    }
+
+    #[tokio::test]
+    async fn shell_targets_are_not_found_for_an_unknown_phone_or_a_stopped_emulator() {
+        let h = Harness::start().await;
+        let _listener = emulator_with_adb(&h).await;
+        let mut c = h.client().await;
+        c.ok("device.create", json!({ "name": "S", "image": "35" }))
+            .await;
+        set_adb(
+            &h,
+            json!([
+                { "args": ["devices"], "stdout": PHONE_LINE },
+                { "stdout": "ok\n" }
+            ]),
+        );
+        for (target, device) in [
+            ("physical.shell", "UNKNOWN"),
+            // A Jidr device isn't a phone, running or not.
+            ("physical.shell", "E"),
+            ("shell", "S"),
+            // A phone isn't an emulator.
+            ("shell", PHONE),
+            ("shell", "missing"),
+        ] {
+            let mut raw = Raw::hello(&h).await;
+            let r = raw.call("stream.open", open_params(target, device)).await;
+            assert_eq!(
+                r["error"]["data"]["code"], "not_found",
+                "{target} {device}: {r}"
+            );
+        }
+        h.stop().await;
+    }
+
+    #[tokio::test]
+    async fn shell_on_a_remote_connection_is_audited() {
+        let h = Harness::start().await;
+        let _listener = emulator_with_adb(&h).await;
+        set_adb(
+            &h,
+            json!([{ "args": ["shell"], "skip_serial": true, "stdout": "x\n" }]),
+        );
+        let mut remote = Raw::open(&h).await;
+        remote
+            .writer
+            .write_all(
+                format!(
+                    "{}\n",
+                    json!({ "jsonrpc": "2.0", "method": "dial", "params": { "ssh_client": "10.0.0.2 5000 22" } })
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let r = remote
+            .call(
+                "hello",
+                json!({ "version": jidr_daemon::VERSION, "client": "streams-test", "protocol": "0.1" }),
+            )
+            .await;
+        assert!(r.get("result").is_some(), "{r}");
+        let r = remote
+            .call(
+                "stream.open",
+                json!({ "kind": "pipe", "target": "shell", "device": "E", "command": "x" }),
+            )
+            .await;
+        assert!(r.get("result").is_some(), "{r}");
+        until_close(&mut remote).await;
+        let text = std::fs::read_to_string(h.paths.audit_log()).unwrap();
+        assert!(
+            text.lines()
+                .any(|l| l.contains("\"stream\"") && l.contains("\"shell\"")),
+            "{text}"
+        );
+        h.stop().await;
+    }
 }

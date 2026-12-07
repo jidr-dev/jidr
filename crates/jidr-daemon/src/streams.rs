@@ -1,6 +1,7 @@
 //! `stream.open` (D53): a connection that turns into binary frames after its
-//! answer ([`jidr_core::stream`]). This phase has the `pipe` kind with the
-//! `adb` target: frames in, bytes to the emulator's adb port, and back.
+//! answer ([`jidr_core::stream`]). The `pipe` kind has the `adb` target
+//! (frames in, bytes to the emulator's adb port, and back) and the `shell`
+//! and `physical.shell` targets (an `adb shell`, in `shell`).
 
 use std::io;
 
@@ -19,6 +20,9 @@ use crate::Daemon;
 use crate::audit::RemoteConn;
 use crate::transport::Writer;
 
+#[cfg(unix)]
+mod shell;
+
 /// The method name of the connection-scoped request.
 pub(crate) const STREAM_OPEN: &str = "stream.open";
 
@@ -30,6 +34,9 @@ const CHUNK: usize = 64 * 1024;
 pub(crate) enum Prepared {
     /// A TCP connection to the emulator's adb port.
     Adb(TcpStream),
+    /// A running `adb shell` (Linux and macOS daemons only).
+    #[cfg(unix)]
+    Shell(Box<shell::Shell>),
 }
 
 /// How a running stream ended.
@@ -38,8 +45,9 @@ enum End {
     Client,
     /// The client sent a frame the daemon refuses (unknown type, too long).
     Invalid(String),
-    /// The target closed or failed: the client is told with a `close` frame.
-    Target,
+    /// The target closed or failed: the client is told with a `close` frame,
+    /// carrying a shell's exit code.
+    Target(Option<i32>),
     /// Writing to the client failed: nobody to tell.
     ClientGone,
     /// The daemon is stopping.
@@ -78,11 +86,11 @@ impl Daemon {
                 }
                 self.adb_pipe(&p.device).await?
             }
+            #[cfg(unix)]
+            "shell" | "physical.shell" => self.shell_prepare(&p).await?,
+            #[cfg(not(unix))]
             "shell" | "physical.shell" => {
-                return Err(JidrError::usage(format!(
-                    "stream target \"{}\" is not available yet",
-                    p.target
-                )));
+                return Err(JidrError::usage("shell streams need a Linux or macOS host"));
             }
             other => {
                 return Err(JidrError::usage(format!(
@@ -134,6 +142,8 @@ pub(crate) async fn serve<R: AsyncRead + Unpin>(
 ) {
     match prepared {
         Prepared::Adb(tcp) => adb_pipe(tcp, reader, writer, closing).await,
+        #[cfg(unix)]
+        Prepared::Shell(shell) => shell::serve(shell, reader, writer, closing).await,
     }
 }
 
@@ -153,7 +163,7 @@ async fn adb_pipe<R: AsyncRead + Unpin>(
                     payload,
                 })) => {
                     if to_target.write_all(&payload).await.is_err() {
-                        return End::Target;
+                        return End::Target(None);
                     }
                 }
                 Ok(Some(Frame {
@@ -175,7 +185,7 @@ async fn adb_pipe<R: AsyncRead + Unpin>(
         let mut buf = vec![0u8; CHUNK];
         loop {
             match from_target.read(&mut buf).await {
-                Ok(0) | Err(_) => return End::Target,
+                Ok(0) | Err(_) => return End::Target(None),
                 Ok(n) => {
                     if write_frame(writer, FrameType::Data, &buf[..n])
                         .await
@@ -192,8 +202,16 @@ async fn adb_pipe<R: AsyncRead + Unpin>(
         e = down => e,
         _ = closing.wait_for(|c| *c) => End::Stopping,
     };
+    finish(end, writer).await;
+}
+
+/// Tells the client how the stream ended, when it is still there to hear it.
+async fn finish(end: End, writer: &mut Writer) {
     let payload = match end {
-        End::Target => ClosePayload::default(),
+        End::Target(exit_code) => ClosePayload {
+            exit_code,
+            ..ClosePayload::default()
+        },
         End::Invalid(error) => ClosePayload {
             error: Some(error),
             ..ClosePayload::default()

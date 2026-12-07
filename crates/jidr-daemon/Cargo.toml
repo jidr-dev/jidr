@@ -33,6 +33,10 @@ base64.workspace = true
 # The `testing` feature: fake tools for `testing::fake_studio`.
 jidr-testkit = { workspace = true, optional = true }
 
+# Shell streams under a PTY (D53).
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
 # The named pipe's owner-only security descriptor (D54, ADR-0005).
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
