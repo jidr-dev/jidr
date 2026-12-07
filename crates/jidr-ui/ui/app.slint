@@ -290,6 +290,9 @@ export component AppWindow inherits Window {
                 RootUi.open = false;
                 return accept;
             }
+            if (ev.text == Key.Return && root.pull-open) {
+                return reject;
+            }
             if (ev.text == Key.Return && root.active-tab < 0 && root.selected-sim >= 0 && !root.sim-open) {
                 root.sim-action("sim-open");
                 return accept;

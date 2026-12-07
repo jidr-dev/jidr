@@ -223,6 +223,14 @@ jobs:
       # owner jidr-gui.exe next to jidr.exe and the helper folder to try by hand.
       - name: Build jidr-gui.exe
         run: cargo build --release --locked -p jidr-gui
+      - name: Check jidr-gui.exe for the Visual C++ runtime
+        run: |
+          $text = [System.Text.Encoding]::Latin1.GetString([System.IO.File]::ReadAllBytes('target/release/jidr-gui.exe'))
+          foreach ($dll in 'VCRUNTIME', 'MSVCP') {
+            if ($text.IndexOf($dll, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+              throw "jidr-gui.exe depends on $dll*.dll: build with +crt-static (.cargo/config.toml)"
+            }
+          }
       - name: Stage the app preview
         run: |
           $zipDir = (Get-ChildItem unzipped -Recurse -Filter jidr.exe | Select-Object -First 1).Directory.FullName

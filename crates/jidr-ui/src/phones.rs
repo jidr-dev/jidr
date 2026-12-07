@@ -414,9 +414,10 @@ fn push(ctx: &Rc<Ctx>, serial: &str, file: PathBuf) {
 /// What the path prompts start with.
 const PULL_DEFAULT: &str = "/sdcard/Download/";
 
-/// The trimmed path on the phone and the file name to suggest for it;
-/// `None` for an empty or blank path.
-fn pull_target(input: &str) -> Option<(&str, &str)> {
+/// The trimmed path on the phone and the file name to suggest for it, with
+/// the characters Windows forbids in file names (`<>:"/\|?*`, controls)
+/// replaced by `_`; `None` for an empty or blank path.
+fn pull_target(input: &str) -> Option<(&str, String)> {
     let remote = input.trim();
     if remote.is_empty() {
         return None;
@@ -425,7 +426,11 @@ fn pull_target(input: &str) -> Option<(&str, &str)> {
         .rsplit('/')
         .next()
         .filter(|b| !b.is_empty())
-        .unwrap_or("file");
+        .unwrap_or("file")
+        .replace(
+            |c: char| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '\\' | '|' | '?' | '*'),
+            "_",
+        );
     Some((remote, base))
 }
 
@@ -458,7 +463,7 @@ fn pull_from(ctx: &Rc<Ctx>, serial: &str, input: &str) {
     let Some((remote, base)) = pull_target(input) else {
         return;
     };
-    let Some(local) = save_as(base) else { return };
+    let Some(local) = save_as(&base) else { return };
     let w = ctx.app.as_weak();
     ctx.bridge.call(
         "physical.pull",
@@ -596,13 +601,17 @@ mod tests {
     fn a_pull_path_is_trimmed_and_named_by_its_last_part() {
         assert_eq!(
             pull_target("  /sdcard/DCIM/a.jpg \n"),
-            Some(("/sdcard/DCIM/a.jpg", "a.jpg"))
+            Some(("/sdcard/DCIM/a.jpg", "a.jpg".to_string()))
         );
         assert_eq!(
             pull_target("/sdcard/Download/"),
-            Some(("/sdcard/Download/", "file"))
+            Some(("/sdcard/Download/", "file".to_string()))
         );
-        assert_eq!(pull_target("a.txt"), Some(("a.txt", "a.txt")));
+        assert_eq!(pull_target("a.txt"), Some(("a.txt", "a.txt".to_string())));
+        assert_eq!(
+            pull_target("/sdcard/Screenshot 10:41:02?*.png").map(|t| t.1),
+            Some("Screenshot 10_41_02__.png".to_string())
+        );
         assert_eq!(pull_target(""), None);
         assert_eq!(pull_target(" \t "), None);
     }

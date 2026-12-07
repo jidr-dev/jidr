@@ -467,13 +467,14 @@ export component PullPathDialog inherits Sheet {
         width: root.sheet-width - 40px;
         spacing: 10px;
         FieldLabel { height: 16px; text: @tr("Path on the phone"); }
-        TextField {
+        path-field := TextField {
             text: root.path;
             focused-look: true;
             edited(t) => { root.path = t; }
             accepted(t) => { root.pull(t); }
         }
     }
+    init => { path-field.grab-focus(); }
     SheetFooter {
         y: root.body-height;
         width: root.sheet-width;

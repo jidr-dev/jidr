@@ -122,12 +122,20 @@ pub fn default_gpu() -> &'static str {
 /// at the desk and `RDP-Tcp#<n>` over Remote Desktop, and is not set in a
 /// service session. `CI` and `GITHUB_ACTIONS` (GitHub sets both on every
 /// hosted runner) rule it out whatever `SESSIONNAME` says, so a CI runner
-/// never gets `host` by mistake. Elsewhere it is `DISPLAY` or
+/// never gets `host` by mistake; a value of `0` or `false` (any case) counts
+/// as unset. Elsewhere it is `DISPLAY` or
 /// `WAYLAND_DISPLAY`.
 pub fn has_display(os: &str, lookup: impl Fn(&str) -> Option<OsString>) -> bool {
     let set = |v: &str| lookup(v).is_some_and(|s| !s.is_empty());
     if os == "windows" {
-        set("SESSIONNAME") && !set("CI") && !set("GITHUB_ACTIONS")
+        let ci = |v: &str| {
+            lookup(v).is_some_and(|s| {
+                let s = s.to_string_lossy();
+                let s = s.trim();
+                !s.is_empty() && s != "0" && !s.eq_ignore_ascii_case("false")
+            })
+        };
+        set("SESSIONNAME") && !ci("CI") && !ci("GITHUB_ACTIONS")
     } else {
         set("DISPLAY") || set("WAYLAND_DISPLAY")
     }
@@ -332,6 +340,19 @@ mod tests {
                 gpu_in("windows", &[("SESSIONNAME", "Console"), guard]),
                 SOFTWARE_GPU
             );
+        }
+    }
+
+    #[test]
+    fn gpu_windows_ci_false_or_zero_is_not_ci() {
+        for off in ["false", "FALSE", "0", " false "] {
+            for var in ["CI", "GITHUB_ACTIONS"] {
+                assert_eq!(
+                    gpu_in("windows", &[("SESSIONNAME", "Console"), (var, off)]),
+                    "host",
+                    "{var}={off}"
+                );
+            }
         }
     }
 

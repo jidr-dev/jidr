@@ -355,14 +355,13 @@ mod imp {
     /// can't be seen with a metadata call but starts fine.
     #[cfg(windows)]
     pub fn run_in_terminal(cmd: &str) -> bool {
-        use std::os::windows::process::CommandExt;
-        /// Keeps the `cmd` helper itself from flashing a console.
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        use jidr_core::process::NoConsole;
         for (program, args) in super::windows::terminals(cmd) {
             let mut c = std::process::Command::new(&program);
             c.args(&args);
             if program == "cmd" {
-                c.creation_flags(CREATE_NO_WINDOW);
+                // Keeps the `cmd` helper itself from flashing a console.
+                c.no_console();
             }
             match c.spawn() {
                 Ok(_) => return true,
@@ -442,19 +441,20 @@ mod windows {
     /// The terminals to try, in order: Windows Terminal, then a console
     /// window from `cmd /c start`. `cmd` is a POSIX command line (the caller
     /// single-quotes its words); it becomes separate arguments, so no shell
-    /// parses it on the `wt.exe` route. The window closes when the command
-    /// ends. The `cmd` route is left out when a word holds a character
+    /// parses it on the `wt.exe` route, where `;` (its own command
+    /// separator, even after `--`) is escaped as `\;`. The window closes when
+    /// the command ends. The `cmd` route is left out when a word holds a character
     /// `cmd.exe` would act on.
     pub fn terminals(cmd: &str) -> Vec<(String, Vec<String>)> {
         let Some(words) = posix_words(cmd).filter(|w| !w.is_empty()) else {
             return Vec::new();
         };
         let mut wt = vec!["--".to_string()];
-        wt.extend(words.iter().cloned());
+        wt.extend(words.iter().map(|w| w.replace(';', r"\;")));
         let mut out = vec![("wt.exe".to_string(), wt)];
         if !words
             .iter()
-            .any(|w| w.contains(['&', '|', '<', '>', '^', '%', '"']))
+            .any(|w| w.contains(['&', '|', '<', '>', '^', '%', '"', ';']))
         {
             let mut c = vec!["/c".to_string(), "start".into(), String::new()];
             c.extend(words);
@@ -636,6 +636,16 @@ mod tests {
         assert_eq!(t[1].0, "cmd");
         assert_eq!(t[1].1[..3], ["/c", "start", ""]);
         assert_eq!(t[1].1[3..], t[0].1[1..]);
+    }
+
+    #[test]
+    fn windows_terminals_escape_semicolons_for_wt_only() {
+        let t = super::windows::terminals(r"'C:\tools;old\adb.exe' -s 'x;y' shell");
+        assert_eq!(
+            t[0].1,
+            ["--", r"C:\tools\;old\adb.exe", "-s", r"x\;y", "shell"]
+        );
+        assert_eq!(t.len(), 1, "cmd treats ; as a delimiter, so no cmd route");
     }
 
     #[test]
