@@ -1,6 +1,21 @@
 # Remote hosts
 
-Jidr can run its devices on another Mac or Linux machine and drive them from this one over `ssh` (D53). This guide covers setting up a server and checking it. The commands for using a host (`jidr remote`, `--host`) are in [cli.md](cli.md#remote-hosts).
+Jidr can run its devices on another Mac or Linux machine and drive them from this one over `ssh` (D53). This guide covers how it fits together, setting up a server, adding it on your laptop, using it from the CLI and from an AI agent, and what doesn't work yet. The full list of options is in [cli.md](cli.md#remote-hosts) and [mcp.md](mcp.md#remote-hosts); this page doesn't repeat it.
+
+## How it works
+
+```
+laptop: jidr (CLI) or jidr mcp  --ssh-->  server: jidr daemon dial  -->  jidr daemon --server  -->  emulators, simulators
+```
+
+The server runs one Jidr daemon that owns its devices. Your laptop never talks to a port on the server: the CLI and `jidr mcp` start `ssh <host> jidr daemon dial`, which bridges the SSH session to the daemon's socket, and the same JSON-RPC protocol the local CLI uses runs over it. Authentication is your own `ssh` key; nothing listens for strangers. A remote connection is confined to the server's transfers folder, and files named on the command line (an APK, a screenshot path) are copied for you. Phase 1 has no Jidr app for hosts yet: it is the CLI and MCP.
+
+## Prerequisites
+
+- A server: a Linux machine with KVM, or a Mac, with `jidr` installed and set up as below. Android emulators need a hypervisor; iOS simulators need a Mac with Xcode.
+- A client: your Mac or Linux machine with `jidr` and a working `ssh`. Windows clients are untested.
+- `ssh` access from the client to the server with a key (it never asks for a password), and `jidr` on the server's non-interactive `PATH`.
+- Both sides on the same release, or close to it; a mismatch fails with a message that says which side to upgrade.
 
 ## Setting up a server
 
@@ -85,3 +100,82 @@ It reports what a server needs, from the daemon that answers:
 - **GUI session** (Mac only): whether the daemon's user has a GUI session. Emulators and simulators on a Mac need one, so a Mac server needs a logged-in user (or automatic login). The check runs `launchctl print gui/<uid>` (the program in `JIDR_LAUNCHCTL`, if set).
 
 Anything that would stop remote use is listed as a `Warning:` line (and in `warnings` with `--json`). The command works whether or not a daemon was running: it starts one as every command does, but a daemon it starts is not in server mode, so on a server check the one the service manager keeps running.
+
+## Adding a server on your laptop
+
+On the server, run `jidr server install` and check it (`jidr server status`). Then give your laptop's key the `authorized_keys` line from above, and on the laptop:
+
+```bash
+jidr remote add mini ssh://me@mini          # checks ssh, jidr and the protocol, then saves it
+jidr remote ls                              # the saved hosts
+jidr remote test mini                       # version, devices and RAM budget
+jidr remote rm mini                         # forget it (nothing changes on the server)
+```
+
+`remote add` saves the host in `hosts.json` in Jidr's data folder, and removes it again if the check fails. The error names the cause: an untrusted host key (connect once with plain `ssh` to accept it), a refused key, a server without `jidr` on its `PATH`, or an unreachable host. The URL form is `ssh://[user@]host[:port]`; host names and the exact rules are in [cli.md](cli.md#remote-hosts).
+
+## Using a server from the CLI
+
+Put `--host` before any command, or write a device as `host/device`:
+
+```bash
+jidr --host mini server status                   # is the server ready
+jidr --host mini image list --installed          # the images on the server
+jidr --host mini device create Pixel --image 35  # create a device there
+jidr --host mini device start Pixel              # boot it and wait
+jidr --host mini install Pixel app.apk           # app.apk is uploaded, installed, then the copy is deleted
+jidr input tap mini/Pixel 540 1200               # host/device picks the host
+jidr --host mini pull Pixel /sdcard/Download/report.txt ./report.txt
+jidr device list --all-hosts                     # this machine and every saved host
+JIDR_HOST=mini jidr device list                  # every command of this shell goes to mini
+```
+
+On a Mac server, iOS simulators work the same way:
+
+```bash
+jidr --host mini sim list
+jidr --host mini sim screenshot <udid> -o shot.png
+```
+
+Files you name move for you: an input file is uploaded and removed after the command, and an output file is downloaded to the path you gave. Which commands do this, and the limits (a file is sent again each time; a folder is refused except for `sim install`), are in [cli.md](cli.md#remote-hosts).
+
+## Using a server from an AI agent
+
+`jidr mcp --host mini` serves the MCP tools for the server's devices, and screenshots come back inline. Add it to Claude Code with `claude mcp add jidr-mini -- jidr mcp --host mini`. Leases survive a dropped connection. The setup, file handling and lease rules are in [mcp.md](mcp.md#remote-hosts).
+
+## What doesn't work yet
+
+Phase 1 is the CLI and MCP only:
+
+- **No desktop app.** Jidr.app doesn't show remote hosts or their devices yet (phase 2, [#140](https://github.com/jidr-dev/jidr/issues/140)). There is no remote video stream, so there is no remote player.
+- **No interactive shells.** `jidr phone shell` without a command and `jidr sync …` are not available on a host (exit 2); give `phone shell` a command to run.
+- **No synced folders.** `jidr sync` doesn't run on a remote host.
+- **No adb forwarding.** There is no `jidr remote adb`, so a tool on your laptop can't reach the server's adb or emulator ports through Jidr yet.
+- **One host per MCP server.** `jidr mcp --host` serves one host; there is no multi-host MCP and no placement across hosts.
+- **Folders.** Pulling a folder from a device is not supported on a host, and `push` of a folder is refused.
+- **Windows clients are untested** and have no connection sharing; Windows can't be a server.
+- **`ssh` only.** There is no native TLS listener or pairing; use a VPN such as Tailscale (above).
+- **Events published while a connection was down are lost**, and a recording does not survive a lost connection. A call in flight when the link drops fails with "connection to <host> was lost".
+- **Local-only commands.** `doctor`, `uninstall`, `server install|uninstall` and `daemon run|stop` act on the machine you run them on and refuse `--host`.
+
+The server's confinement also isn't a boundary on a Mac with Xcode (see above).
+
+## What gate 0a measured
+
+Gate 0a is a hands-on check of this design on real machines: a Linux AWS machine with KVM and a Mac reached over `ssh localhost`. **It has not been recorded yet, so this guide states no timing, speed or compatibility from it.** The sections below get their results when it is.
+
+### Per-call overhead
+
+<!-- GATE0A: per-call overhead of a command over ssh, with and without ControlMaster; record the ssh version, the client and server machines, and how the number was measured -->
+
+### Upload speed
+
+<!-- GATE0A: speed of uploading a 100 MB file through `jidr --host <name> install` or `push`; record the link, the machines and the method -->
+
+### Simulators
+
+<!-- GATE0A: simulator boot from the LaunchAgent compared with a bare SSH session, and whether the XCTest runner taps in each; this repeats the Mac claim above, so record it once and link it -->
+
+### End to end
+
+<!-- GATE0A: install, tap, screenshot and pull end to end on the Linux AWS box with KVM and on the Mac (`ssh localhost`); record the images, API levels and what failed -->

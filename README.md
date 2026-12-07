@@ -104,6 +104,7 @@ They live in [skills/](skills/).
 
 - [CLI reference](docs/cli.md)
 - [MCP tools](docs/mcp.md)
+- [Remote hosts](docs/remote.md): run devices on another Mac or Linux machine over `ssh`
 - [Root modes](docs/root.md)
 - [Control protocol](docs/control-protocol.md): the JSON-RPC protocol the app, the CLI and the MCP server share
 - [Design system](docs/design/README.md)
