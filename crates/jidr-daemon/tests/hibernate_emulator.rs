@@ -5,11 +5,17 @@
 
 mod common;
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use common::emulator::{Emu, name};
+use jidr_sdk::host::process;
 use serde_json::{Value, json};
 
 fn adb(info: &Value, args: &[&str]) -> String {
@@ -40,6 +46,137 @@ fn newest_log(dir: &PathBuf) -> String {
         .collect();
     logs.sort();
     std::fs::read_to_string(logs.last().unwrap()).unwrap()
+}
+
+type Tree = HashMap<u32, (Option<u32>, String)>;
+
+/// Executable file name of a process (`args[0]`, basename only).
+fn exe_name(args: &[String]) -> String {
+    args.first()
+        .and_then(|a| a.rsplit(['/', '\\']).next())
+        .unwrap_or("?")
+        .to_string()
+}
+
+fn ppid_text(ppid: Option<u32>) -> String {
+    ppid.map_or("?".to_string(), |p| p.to_string())
+}
+
+/// Every process that runs `avd` plus all their descendants: pid -> (ppid, name).
+fn emulator_tree(avd: &str) -> Tree {
+    let list = process::list();
+    let mut pids: Vec<u32> = jidr_backend::testing::emulator_pids(avd)
+        .into_iter()
+        .flat_map(process::tree)
+        .collect();
+    pids.sort_unstable();
+    pids.dedup();
+    pids.into_iter()
+        .map(|pid| {
+            let info = list.iter().find(|p| p.pid == pid);
+            let ppid = info.and_then(|p| p.ppid);
+            let name = info.map(|p| exe_name(&p.args)).unwrap_or_default();
+            (pid, (ppid, name))
+        })
+        .collect()
+}
+
+/// Prints the emulator's process tree, then watches it from a thread until
+/// `finish`: which process exits when, and any new descendants.
+struct StopWatch {
+    done: Arc<AtomicBool>,
+    thread: JoinHandle<()>,
+    known: Tree,
+}
+
+impl StopWatch {
+    fn start(avd: &str) -> Self {
+        let known = emulator_tree(avd);
+        for (pid, (ppid, name)) in &known {
+            println!(
+                "stop: tree before: {pid} (ppid {}) {name}",
+                ppid_text(*ppid)
+            );
+        }
+        let done = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let (done, avd, mut seen) = (done.clone(), avd.to_string(), known.clone());
+            std::thread::spawn(move || {
+                let t = Instant::now();
+                let mut exited: Vec<u32> = Vec::new();
+                while !done.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(500));
+                    let secs = t.elapsed().as_secs_f32();
+                    for (pid, (_, name)) in &seen {
+                        if !exited.contains(pid) && !process::alive(*pid) {
+                            exited.push(*pid);
+                            println!("stop: +{secs:.1} s pid {pid} {name} exited");
+                        }
+                    }
+                    for (pid, (ppid, name)) in emulator_tree(&avd) {
+                        if let Entry::Vacant(e) = seen.entry(pid) {
+                            println!(
+                                "stop: +{secs:.1} s new pid {pid} (ppid {}) {name}",
+                                ppid_text(ppid)
+                            );
+                            e.insert((ppid, name));
+                        }
+                    }
+                }
+            })
+        };
+        Self {
+            done,
+            thread,
+            known,
+        }
+    }
+
+    fn finish(self) {
+        self.done.store(true, Ordering::Relaxed);
+        let _ = self.thread.join();
+        let mut left = 0;
+        for (pid, (_, name)) in &self.known {
+            if process::alive(*pid) {
+                left += 1;
+                println!("stop: still alive after stop: {pid} {name}");
+            }
+        }
+        println!("stop: {left} recorded process(es) still alive");
+    }
+}
+
+/// What the stop left behind: the quick-boot snapshot files, lock entries and
+/// the tail of the emulator log.
+fn print_after_stop(avd_dir: &Path, logs: &Path) {
+    println!("--- default_boot snapshot ---");
+    list_dir(&avd_dir.join("snapshots/default_boot"), |_| true);
+    println!("--- AVD dir lock entries ---");
+    list_dir(avd_dir, |n| n.contains(".lock"));
+    println!("--- emulator log at stop ---");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(logs)
+        .map(|d| d.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    files.sort();
+    if let Some(f) = files.last() {
+        println!("{}", jidr_backend::testing::log_tail(f, 80));
+    }
+}
+
+fn list_dir(dir: &Path, keep: impl Fn(&str) -> bool) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        println!("{}: unreadable", dir.display());
+        return;
+    };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if !keep(&name) {
+            continue;
+        }
+        let Ok(m) = e.metadata() else { continue };
+        let kind = if m.is_dir() { "dir" } else { "file" };
+        println!("{name} ({kind}, {} bytes)", m.len());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -105,12 +242,15 @@ async fn hibernate_resume_and_quick_boot() {
 
     // Regression: a plain stop saves quick-boot state, and the next start
     // loads it instead of cold booting.
+    let watch = StopWatch::start(&avd);
     let t = Instant::now();
     c.ok("device.stop", json!({ "device": dev })).await;
     println!(
         "stop with quick-boot save: {:.1} s",
         t.elapsed().as_secs_f32()
     );
+    watch.finish();
+    print_after_stop(&avd_dir, &logs);
     let ram = std::fs::metadata(avd_dir.join("snapshots/default_boot/ram.bin"))
         .map(|m| m.len())
         .unwrap_or(0);
