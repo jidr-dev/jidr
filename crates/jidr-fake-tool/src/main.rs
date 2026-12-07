@@ -7,6 +7,7 @@
 //! arguments. Run under its own name it has one command: `reap <list-file>`
 //! ([`reap`]).
 
+mod bridge;
 mod reap;
 mod rules;
 mod serve;
@@ -91,6 +92,12 @@ fn act(rule: &Rule, args: &[String]) -> Result<i32, String> {
         let mut err = std::io::stderr();
         let _ = err.write_all(rules::expand(text, env).as_bytes());
         let _ = err.flush();
+    }
+    if let Some(socket) = &rule.bridge {
+        return bridge::bridge(rule, socket);
+    }
+    if let Some(program) = &rule.exec {
+        return bridge::exec(program, &rule.exec_args, &rule.exec_env);
     }
     if rule.sleep_ms > 0 {
         std::thread::sleep(Duration::from_millis(rule.sleep_ms));

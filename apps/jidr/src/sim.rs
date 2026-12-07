@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 
 use crate::cli::{SimCmd, parse_duration};
 use crate::exec;
-use crate::follow;
 use crate::output::{Out, table};
+use crate::record;
 
 fn s(v: &Value, key: &str) -> String {
     v.get(key)
@@ -303,17 +303,7 @@ pub async fn run(c: &Client, out: Out, cmd: SimCmd) -> JidrResult<()> {
             if let Some(sec) = seconds {
                 p["max_seconds"] = json!(sec);
             }
-            let v = c.call("simulator.record", p).await?;
-            if !out.json && !out.quiet {
-                eprintln!("Recording {d}; press Ctrl-C to stop and save.");
-            }
-            let v = tokio::select! {
-                r = follow(c, out, v.clone(), None) => r?,
-                _ = tokio::signal::ctrl_c() => {
-                    c.call("simulator.record_stop", json!({ "device": d })).await?;
-                    follow(c, out, v, None).await?
-                }
-            };
+            let v = record(c, out, "simulator.record", "simulator.record_stop", &d, p).await?;
             out.ok(&v, |v| {
                 format!("Saved {} ({} s).", s(v, "path"), v["seconds"])
             });

@@ -16,22 +16,53 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use jidr_core::rpc::{EVENT_METHOD, Event, HelloResult, Response, RpcError};
+use jidr_core::rpc::{EVENT_METHOD, Event, HelloResult, PROTOCOL_VERSION, Response, RpcError};
 use jidr_core::{Endpoint, ErrorCode, JidrError, JidrPaths, JidrResult, Job, JobState, ResultExt};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{Mutex, broadcast, oneshot};
+use tokio::sync::{Mutex, broadcast, oneshot, watch};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+pub mod files;
+pub mod hosts;
+pub mod resolve;
+pub mod ssh;
 pub mod transport;
 
 /// The client version sent in `hello`; must equal the daemon's.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// How long to wait for a freshly spawned daemon's endpoint.
 const SPAWN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The first release that has each command a remote server may lack, for
+/// [`Client::require_command`]. Commands older than D53 are not listed.
+/// `transfer.*` and `simulator.renew` landed after v0.11.0, so they name the
+/// release after it.
+const FIRST_RELEASE: &[(&str, &str)] = &[
+    ("input.tap", "0.11.0"),
+    ("input.swipe", "0.11.0"),
+    ("input.text", "0.11.0"),
+    ("input.screen", "0.11.0"),
+    ("ui.dump", "0.11.0"),
+    ("simulator.renew", "0.12.0"),
+    ("transfer.upload", "0.12.0"),
+    ("transfer.write", "0.12.0"),
+    ("transfer.finish", "0.12.0"),
+    ("transfer.read", "0.12.0"),
+    ("transfer.list", "0.12.0"),
+    ("transfer.delete", "0.12.0"),
+];
+
+/// The release that first had `command`, when the table knows it.
+pub fn first_release(command: &str) -> Option<&'static str> {
+    FIRST_RELEASE
+        .iter()
+        .find(|(c, _)| *c == command)
+        .map(|(_, v)| *v)
+}
 
 type Pending = Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Response>>>>;
 
@@ -91,13 +122,45 @@ fn same_file(a: &Path, b: &Path) -> bool {
     matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
 }
 
+type SharedWriter = Arc<Mutex<transport::Writer>>;
+/// The `ssh` of a remote connection; replaced on a reconnect, killed when the
+/// client drops.
+type SshSlot = Arc<std::sync::Mutex<Option<ssh::Ssh>>>;
+/// The topic lists of the `subscribe` calls, sent again after a reconnect.
+type Subscriptions = Arc<std::sync::Mutex<Vec<Vec<String>>>>;
+
+/// Why a remote connection is down: the error of the last reconnect attempt,
+/// and whether a retry can't fix it (a refused key, an untrusted host key, a
+/// server without `jidr` or too old).
+#[derive(Debug, Clone)]
+struct Failure {
+    error: JidrError,
+    permanent: bool,
+}
+
+type FailureSlot = Arc<watch::Sender<Option<Failure>>>;
+
 pub struct Client {
-    writer: Mutex<transport::Writer>,
+    writer: SharedWriter,
     pending: Pending,
     events: broadcast::Sender<Event>,
     next: AtomicU64,
     reader: JoinHandle<()>,
     hello: HelloResult,
+    ssh: SshSlot,
+    /// The host name of a remote connection (`None`: local, never reconnects).
+    host: Option<String>,
+    /// Whether the connection is up (always true for a local one).
+    connected: Arc<watch::Sender<bool>>,
+    /// How many times a remote connection has been re-established.
+    reconnects: Arc<watch::Sender<u64>>,
+    /// The last reconnect error while the connection is down.
+    failure: FailureSlot,
+    /// How long a call waits for a reconnect.
+    wait: Duration,
+    subs: Subscriptions,
+    /// What `files` caches for this connection.
+    files: files::FileState,
 }
 
 impl std::fmt::Debug for Client {
@@ -111,7 +174,163 @@ impl std::fmt::Debug for Client {
 impl Drop for Client {
     fn drop(&mut self) {
         self.reader.abort();
+        // Kills the `ssh` (the aborted reader may hold it no longer).
+        drop(self.ssh.lock().unwrap_or_else(|e| e.into_inner()).take());
     }
+}
+
+/// Everything the reader task needs to re-run `ssh` for a remote connection.
+struct Remote {
+    paths: JidrPaths,
+    name: String,
+    target: hosts::SshTarget,
+    client: String,
+    opts: ssh::SshOptions,
+    ssh: SshSlot,
+    subs: Subscriptions,
+    writer: SharedWriter,
+    connected: Arc<watch::Sender<bool>>,
+    reconnects: Arc<watch::Sender<u64>>,
+    failure: FailureSlot,
+}
+
+impl Remote {
+    /// Waits, then runs `ssh` again until a connection says hello (backoff
+    /// doubling up to the cap), re-subscribes the events and swaps the writer.
+    /// Every failed attempt is recorded for the calls that wait; one a retry
+    /// can't fix (a refused key, an untrusted host key, no `jidr`, a server
+    /// that is too old) ends the reconnecting: `None`.
+    async fn redial(
+        &self,
+        events: &broadcast::Sender<Event>,
+    ) -> Option<BufReader<transport::Reader>> {
+        let (mut delay, max) = self.opts.backoff();
+        loop {
+            tokio::time::sleep(delay).await;
+            match self.dial(events).await {
+                Ok(r) => return Some(r),
+                Err(error) => {
+                    let permanent = ssh::is_permanent(&error);
+                    self.failure
+                        .send_replace(Some(Failure { error, permanent }));
+                    if permanent {
+                        return None;
+                    }
+                    delay = (delay * 2).min(max);
+                }
+            }
+        }
+    }
+
+    async fn dial(
+        &self,
+        events: &broadcast::Sender<Event>,
+    ) -> JidrResult<BufReader<transport::Reader>> {
+        let (ssh, r, mut w) = ssh::Ssh::spawn(&self.paths, &self.name, &self.target, &self.opts)?;
+        let mut r = BufReader::new(r);
+        let hello = hello_params(&self.client, true);
+        if let Err(e) = exchange(&mut r, &mut w, 1, "hello", hello, events).await {
+            if ssh::is_old_hello(&e) {
+                return Err(ssh::server_too_old(&self.name));
+            }
+            return Err(ssh.explain(e).await);
+        }
+        let topics = self.subs.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for (i, topics) in topics.iter().enumerate() {
+            let params = json!({ "topics": topics });
+            exchange(
+                &mut r,
+                &mut w,
+                2 + i as u64,
+                "events.subscribe",
+                params,
+                events,
+            )
+            .await?;
+        }
+        *self.ssh.lock().unwrap_or_else(|e| e.into_inner()) = Some(ssh);
+        *self.writer.lock().await = w;
+        self.failure.send_replace(None);
+        self.connected.send_replace(true);
+        self.reconnects.send_modify(|n| *n += 1);
+        Ok(r)
+    }
+}
+
+fn hello_params(client: &str, remote: bool) -> Value {
+    let mut params = json!({ "version": VERSION, "client": client });
+    if remote {
+        params["protocol"] = json!(PROTOCOL_VERSION);
+    }
+    params
+}
+
+fn into_result(resp: Response) -> JidrResult<Value> {
+    match (resp.result, resp.error) {
+        (_, Some(e)) => Err(e.to_jidr()),
+        (Some(v), None) => Ok(v),
+        (None, None) => Ok(Value::Null),
+    }
+}
+
+/// A request and its answer on a connection that has no reader task yet
+/// (`hello`, and the re-subscribe of a reconnect). Events that arrive meanwhile
+/// are forwarded to `events`.
+async fn exchange(
+    r: &mut BufReader<transport::Reader>,
+    w: &mut transport::Writer,
+    id: u64,
+    method: &str,
+    params: Value,
+    events: &broadcast::Sender<Event>,
+) -> JidrResult<Value> {
+    let req = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+    let mut line = serde_json::to_string(&req).ctx(ErrorCode::Unexpected, "encoding request")?;
+    line.push('\n');
+    let lost = |e: std::io::Error| JidrError::unexpected(format!("daemon connection lost: {e}"));
+    w.write_all(line.as_bytes()).await.map_err(lost)?;
+    w.flush().await.map_err(lost)?;
+    line.clear();
+    loop {
+        line.clear();
+        match r.read_line(&mut line).await {
+            Ok(0) | Err(_) => {
+                return Err(JidrError::unexpected("the daemon closed the connection"));
+            }
+            Ok(_) => {}
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if forward_event(&v, events) {
+            continue;
+        }
+        let Ok(resp) = serde_json::from_value::<Response>(v) else {
+            continue;
+        };
+        if resp.id.as_u64() == Some(id) {
+            return into_result(resp);
+        }
+    }
+}
+
+/// Sends `v` to `events` when it is an event notification; says whether it was.
+fn forward_event(v: &Value, events: &broadcast::Sender<Event>) -> bool {
+    if v.get("method").and_then(Value::as_str) != Some(EVENT_METHOD) {
+        return false;
+    }
+    if let Some(ev) = v
+        .get("params")
+        .and_then(|p| serde_json::from_value::<Event>(p.clone()).ok())
+    {
+        let _ = events.send(ev);
+    }
+    true
+}
+
+/// Whether `e` is the error of a call that met a lost remote connection.
+fn is_lost(e: &JidrError) -> bool {
+    e.data.as_ref().and_then(|d| d.get("lost")) == Some(&Value::Bool(true))
 }
 
 fn is_unavailable(e: &std::io::Error) -> bool {
@@ -131,39 +350,188 @@ impl Client {
             )
             .with_data(json!({ "unavailable": is_unavailable(&e) }))
         })?;
-        Self::handshake(r, w, client).await
+        let (events, _) = broadcast::channel(1024);
+        let (r, w, hello) = Self::hello(r, w, client, false, &events).await?;
+        Ok(Self::start(r, w, hello, events, None))
     }
 
-    async fn handshake(
-        r: transport::Reader,
-        w: transport::Writer,
+    /// Connects to the host `name` from `hosts.json` through `ssh ... jidr
+    /// daemon dial` (D53). The server may run another release: the client
+    /// sends its `protocol` in `hello`. Failures of `ssh` are `unexpected`
+    /// with `details.ssh` of `host_key`, `auth`, `no_jidr` or `unreachable`.
+    pub async fn connect_host(paths: &JidrPaths, name: &str, client: &str) -> JidrResult<Self> {
+        Self::connect_host_with(paths, name, client, &ssh::SshOptions::default()).await
+    }
+
+    /// [`connect_host`](Self::connect_host) with an explicit `ssh` program.
+    pub async fn connect_host_with(
+        paths: &JidrPaths,
+        name: &str,
         client: &str,
+        opts: &ssh::SshOptions,
     ) -> JidrResult<Self> {
-        let pending: Pending = Arc::default();
+        let hosts = hosts::Hosts::load(paths)?;
+        let host = hosts
+            .get(name)
+            .ok_or_else(|| JidrError::not_found(format!("no host named '{name}'")))?;
+        let target = hosts::SshTarget::parse(&host.url)?;
+        let (ssh, r, w) = ssh::Ssh::spawn(paths, name, &target, opts)?;
         let (events, _) = broadcast::channel(1024);
+        let (r, w, hello) = match Self::hello(r, w, client, true, &events).await {
+            Ok(opened) => opened,
+            Err(e) if ssh::is_old_hello(&e) => return Err(ssh::server_too_old(name)),
+            Err(e) => return Err(ssh.explain(e).await),
+        };
+        let setup = RemoteSetup {
+            paths: paths.clone(),
+            name: name.to_owned(),
+            target,
+            client: client.to_owned(),
+            opts: opts.clone(),
+            ssh,
+        };
+        Ok(Self::start(r, w, hello, events, Some(setup)))
+    }
+
+    /// Says `hello` on a fresh connection.
+    async fn hello(
+        r: transport::Reader,
+        mut w: transport::Writer,
+        client: &str,
+        remote: bool,
+        events: &broadcast::Sender<Event>,
+    ) -> JidrResult<(BufReader<transport::Reader>, transport::Writer, HelloResult)> {
+        let mut r = BufReader::new(r);
+        let params = hello_params(client, remote);
+        let hello = exchange(&mut r, &mut w, 1, "hello", params, events).await?;
+        let hello = serde_json::from_value(hello).ctx(ErrorCode::Unexpected, "bad hello reply")?;
+        Ok((r, w, hello))
+    }
+
+    /// Starts the reader task on a connection that has said hello. With
+    /// `remote`, the task re-runs `ssh` when the connection breaks.
+    fn start(
+        r: BufReader<transport::Reader>,
+        w: transport::Writer,
+        hello: HelloResult,
+        events: broadcast::Sender<Event>,
+        remote: Option<RemoteSetup>,
+    ) -> Self {
+        let pending: Pending = Arc::default();
+        let writer: SharedWriter = Arc::new(Mutex::new(w));
+        let connected = Arc::new(watch::channel(true).0);
+        let reconnects = Arc::new(watch::channel(0).0);
+        let failure: FailureSlot = Arc::new(watch::channel(None).0);
+        let subs = Subscriptions::default();
+        let ssh = SshSlot::default();
+        let host = remote.as_ref().map(|s| s.name.clone());
+        let wait = remote
+            .as_ref()
+            .map_or_else(Duration::default, |s| s.opts.wait());
+        let remote = remote.map(|s| {
+            *ssh.lock().unwrap_or_else(|e| e.into_inner()) = Some(s.ssh);
+            Remote {
+                paths: s.paths,
+                name: s.name,
+                target: s.target,
+                client: s.client,
+                opts: s.opts,
+                ssh: ssh.clone(),
+                subs: subs.clone(),
+                writer: writer.clone(),
+                connected: connected.clone(),
+                reconnects: reconnects.clone(),
+                failure: failure.clone(),
+            }
+        });
         let reader = tokio::spawn(read_loop(
-            BufReader::new(r),
+            r,
             pending.clone(),
             events.clone(),
+            connected.clone(),
+            remote,
         ));
-        let mut c = Self {
-            writer: Mutex::new(w),
+        Self {
+            writer,
             pending,
             events,
-            next: AtomicU64::new(1),
+            next: AtomicU64::new(2),
             reader,
-            hello: HelloResult {
-                version: String::new(),
-                protocol: String::new(),
-                pid: 0,
-                host: None,
-            },
+            hello,
+            ssh,
+            host,
+            connected,
+            reconnects,
+            failure,
+            wait,
+            subs,
+            files: files::FileState::default(),
+        }
+    }
+
+    /// Whether this is a connection to a remote host (`connect_host`), whose
+    /// paths are on another machine: see [`run_with_files`](Self::run_with_files).
+    pub fn is_remote(&self) -> bool {
+        self.host.is_some()
+    }
+
+    /// The error of a call that met a lost connection.
+    fn lost(&self, local: String) -> JidrError {
+        match &self.host {
+            Some(host) => JidrError::unexpected(format!("connection to {host} was lost"))
+                .with_data(json!({ "lost": true, "host": host })),
+            None => JidrError::unexpected(local),
+        }
+    }
+
+    /// Counts the times a remote connection was re-established after it broke
+    /// (`ssh` re-run, `hello` sent again, events re-subscribed). Always 0 for a
+    /// local connection, which never reconnects. Leases and other per-connection
+    /// state are renewed by callers when it changes.
+    pub fn subscribe_reconnects(&self) -> watch::Receiver<u64> {
+        self.reconnects.subscribe()
+    }
+
+    /// The error of a call made while the connection is down: what ended the
+    /// reconnecting when a retry can't fix it, else the lost connection.
+    fn down(&self) -> JidrError {
+        match &*self.failure.borrow() {
+            Some(f) if f.permanent => f.error.clone(),
+            _ => self.lost(String::new()),
+        }
+    }
+
+    /// Waits until the connection is up (at once for a local one). Fails with
+    /// the last reconnect error when a retry can't fix it, or when the
+    /// connection is still down after the wait (default 2 minutes).
+    async fn wait_connected(&self) -> JidrResult<()> {
+        let mut up = self.connected.subscribe();
+        let mut failed = self.failure.subscribe();
+        let waiting = async {
+            loop {
+                if *up.borrow_and_update() {
+                    return Ok(());
+                }
+                if let Some(f) = failed.borrow_and_update().as_ref().filter(|f| f.permanent) {
+                    return Err(f.error.clone());
+                }
+                tokio::select! {
+                    r = up.changed() => if r.is_err() { return Err(self.lost(String::new())) },
+                    r = failed.changed() => if r.is_err() { return Err(self.lost(String::new())) },
+                }
+            }
         };
-        let hello = c
-            .call("hello", json!({ "version": VERSION, "client": client }))
-            .await?;
-        c.hello = serde_json::from_value(hello).ctx(ErrorCode::Unexpected, "bad hello reply")?;
-        Ok(c)
+        if *self.connected.borrow() {
+            return Ok(());
+        }
+        match tokio::time::timeout(self.wait, waiting).await {
+            Ok(done) => done,
+            Err(_) => Err(self
+                .failure
+                .borrow()
+                .as_ref()
+                .map_or_else(|| self.lost(String::new()), |f| f.error.clone())),
+        }
     }
 
     /// Connects, starting the daemon first if none is running. With
@@ -211,10 +579,15 @@ impl Client {
     pub async fn call(&self, method: &str, params: Value) -> JidrResult<Value> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id, tx);
+        {
+            // Checked under the lock the reader takes to fail the calls of a
+            // broken connection, so no call is left waiting on a dead one.
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if !*self.connected.borrow() {
+                return Err(self.down());
+            }
+            pending.insert(id, tx);
+        }
         let req = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         let mut line =
             serde_json::to_string(&req).ctx(ErrorCode::Unexpected, "encoding request")?;
@@ -226,19 +599,43 @@ impl Client {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&id);
-                return Err(JidrError::unexpected(format!(
-                    "daemon connection lost: {e}"
-                )));
+                return Err(self.lost(format!("daemon connection lost: {e}")));
             }
         }
         let resp = rx
             .await
-            .map_err(|_| JidrError::unexpected("the daemon closed the connection"))?;
-        match (resp.result, resp.error) {
-            (_, Some(e)) => Err(e.to_jidr()),
-            (Some(v), None) => Ok(v),
-            (None, None) => Ok(Value::Null),
+            .map_err(|_| self.lost("the daemon closed the connection".to_owned()))?;
+        into_result(resp)
+    }
+
+    /// Checks that the daemon has `command` (from `commands.list`). A
+    /// remote server may be older than this client: the error is
+    /// `daemon_stale` with `details.remote` and says which release adds the
+    /// command.
+    pub async fn require_command(&self, command: &str) -> JidrResult<()> {
+        let list = self.call("commands.list", json!({})).await?;
+        let has = list
+            .as_array()
+            .is_some_and(|l| l.iter().any(|c| c["id"] == command));
+        if has {
+            return Ok(());
         }
+        let server = &self.hello.version;
+        let needs = first_release(command);
+        let message = match needs {
+            Some(v) => format!(
+                "the server runs jidr {server} and has no '{command}'; it needs jidr {v} or later"
+            ),
+            None => format!("the server runs jidr {server} and has no command '{command}'"),
+        };
+        Err(
+            JidrError::new(ErrorCode::DaemonStale, message).with_data(json!({
+                "remote": true,
+                "command": command,
+                "server_version": server,
+                "needs_version": needs,
+            })),
+        )
     }
 
     /// Typed call.
@@ -266,7 +663,16 @@ impl Client {
         };
         let mut last = None;
         loop {
-            let j = self.wait_job(job, Some(Duration::from_secs(1))).await?;
+            let j = match self.wait_job(job, Some(Duration::from_secs(1))).await {
+                Ok(j) => j,
+                // A remote connection broke: follow the job again, with
+                // `jobs.wait`, once it is back.
+                Err(e) if is_lost(&e) => {
+                    self.wait_connected().await?;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             if last.as_ref() != Some(&(j.progress, j.message.clone())) {
                 on_progress(&j);
                 last = Some((j.progress, j.message.clone()));
@@ -303,6 +709,11 @@ impl Client {
         let rx = self.events.subscribe();
         self.call("events.subscribe", json!({ "topics": topics }))
             .await?;
+        let topics: Vec<String> = topics.iter().map(|t| (*t).to_owned()).collect();
+        let mut subs = self.subs.lock().unwrap_or_else(|e| e.into_inner());
+        if !subs.contains(&topics) {
+            subs.push(topics);
+        }
         Ok(rx)
     }
 
@@ -327,10 +738,53 @@ fn is_unavailable_err(e: &JidrError) -> bool {
     e.data.as_ref().and_then(|d| d.get("unavailable")) == Some(&Value::Bool(true))
 }
 
+/// What `connect_host_with` hands to [`Client::start`] for a remote connection.
+struct RemoteSetup {
+    paths: JidrPaths,
+    name: String,
+    target: hosts::SshTarget,
+    client: String,
+    opts: ssh::SshOptions,
+    ssh: ssh::Ssh,
+}
+
+/// Reads the daemon's lines until the connection ends. A remote connection
+/// that breaks fails the calls in flight, then runs `ssh` again (the reader and
+/// writer are swapped here, so the `Client` and its holders stay the same); a
+/// local one ends the task.
 async fn read_loop(
     mut r: BufReader<transport::Reader>,
     pending: Pending,
     events: broadcast::Sender<Event>,
+    connected: Arc<watch::Sender<bool>>,
+    remote: Option<Remote>,
+) {
+    loop {
+        pump(&mut r, &pending, &events).await;
+        {
+            // Wake every waiter: their senders drop here.
+            let mut p = pending.lock().unwrap_or_else(|e| e.into_inner());
+            if remote.is_some() {
+                connected.send_replace(false);
+            }
+            p.clear();
+        }
+        let Some(remote) = &remote else {
+            return;
+        };
+        // `None`: a retry can't fix it; later calls get the error.
+        let Some(next) = remote.redial(&events).await else {
+            return;
+        };
+        r = next;
+    }
+}
+
+/// Routes the lines of one connection until it ends.
+async fn pump(
+    r: &mut BufReader<transport::Reader>,
+    pending: &Pending,
+    events: &broadcast::Sender<Event>,
 ) {
     let mut line = String::new();
     loop {
@@ -342,13 +796,7 @@ async fn read_loop(
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        if v.get("method").and_then(Value::as_str) == Some(EVENT_METHOD) {
-            if let Some(ev) = v
-                .get("params")
-                .and_then(|p| serde_json::from_value::<Event>(p.clone()).ok())
-            {
-                let _ = events.send(ev);
-            }
+        if forward_event(&v, events) {
             continue;
         }
         let Ok(resp) = serde_json::from_value::<Response>(v) else {
@@ -366,8 +814,6 @@ async fn read_loop(
             let _ = tx.send(resp);
         }
     }
-    // Wake every waiter: their senders drop here.
-    pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 /// Asks the daemon at `endpoint` to exit (allowed before `hello`) and waits
@@ -454,7 +900,9 @@ pub fn spawn_daemon(paths: &JidrPaths, opts: &SpawnOptions) -> JidrResult<()> {
     cmd.arg("daemon")
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
-        .stderr(Stdio::from(log_err));
+        .stderr(Stdio::from(log_err))
+        // `jidr daemon` refuses to run with a host (`--host`, `JIDR_HOST`).
+        .env_remove("JIDR_HOST");
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
