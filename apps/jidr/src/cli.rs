@@ -231,6 +231,12 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: RemoteCmd,
     },
+    /// Run this computer as a Jidr server for remote hosts (D53): check how
+    /// it is set up.
+    Server {
+        #[command(subcommand)]
+        cmd: ServerCmd,
+    },
     /// Check that this computer can run devices: the emulator, hardware
     /// virtualization (HVF, KVM or the Windows Hypervisor Platform) and how
     /// to fix it. Runs without the daemon.
@@ -287,6 +293,14 @@ pub enum DaemonCmd {
     /// Stop the running daemon. Running devices keep running.
     Stop,
     /// Daemon version, uptime and device counts.
+    Status,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ServerCmd {
+    /// Show whether the daemon runs in server mode, the hypervisor (KVM) or
+    /// Xcode, the SDK and images, the RAM budget, remote connections and the
+    /// transfers folder. With `--host` it checks that host's daemon.
     Status,
 }
 
@@ -1393,6 +1407,7 @@ impl Cmd {
             | Cmd::Pool { .. }
             | Cmd::Settings { .. }
             | Cmd::Remote { .. }
+            | Cmd::Server { .. }
             | Cmd::Doctor
             | Cmd::Uninstall { .. }
             | Cmd::Jobs { .. }
@@ -1450,6 +1465,7 @@ impl Cmd {
             | Cmd::Base { .. }
             | Cmd::Settings { .. }
             | Cmd::Remote { .. }
+            | Cmd::Server { .. }
             | Cmd::Doctor
             | Cmd::Uninstall { .. }
             | Cmd::Jobs { .. }

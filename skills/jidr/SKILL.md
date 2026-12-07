@@ -100,7 +100,7 @@ jidr sim release 0D3F5A1C-7E2B-4C91-9A64-2B8E1F6D7C30
 
 ## Remote hosts
 
-Another Mac or Linux machine running Jidr, reached over ssh. `jidr remote add mini ssh://me@mini.local` saves it (and checks it), `jidr remote ls` lists them. Then `jidr --host mini device list` (or `JIDR_HOST=mini`) runs a command there, and `host/device` (`jidr device details mini/Pixel`) names one device on it. `jidr device list --all-hosts` shows every machine's devices. Files move by themselves: `jidr --host mini install Pixel app.apk` uploads the apk, and `screenshot`, `pull` and `record` download their output to the path you gave. `jidr sync` and an interactive `phone shell` are not available on a host yet (exit 2).
+Another Mac or Linux machine running Jidr, reached over ssh. `jidr remote add mini ssh://me@mini.local` saves it (and checks it), `jidr remote ls` lists them. Then `jidr --host mini device list` (or `JIDR_HOST=mini`) runs a command there, and `host/device` (`jidr device details mini/Pixel`) names one device on it. `jidr device list --all-hosts` shows every machine's devices. Files move by themselves: `jidr --host mini install Pixel app.apk` uploads the apk, and `screenshot`, `pull` and `record` download their output to the path you gave. `jidr sync` and an interactive `phone shell` are not available on a host yet (exit 2). `jidr server status` (with `--host mini` for a remote one) shows whether that machine is set up to serve: server mode, KVM or Xcode, images, RAM budget, remote connections, and warnings.
 
 ## MCP instead of the CLI
 

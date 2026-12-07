@@ -6,6 +6,7 @@ mod doctor;
 mod output;
 mod phone;
 mod remote;
+mod server;
 mod shell;
 mod sim;
 mod uninstall;
@@ -19,7 +20,7 @@ use clap::{CommandFactory, Parser};
 use cli::{
     AudioCmd, BaseCmd, CacheCmd, CertCmd, Cli, Cmd, DaemonCmd, DeviceCmd, FingerCmd, GamepadCmd,
     Hardware, ImageCmd, InputCmd, JobsCmd, NetworkCmd, PoolCmd, ProfileCmd, ProxyCmd, RootCmd,
-    SdkCmd, Selection, SettingsCmd, SnapshotCmd, SyncCmd,
+    SdkCmd, Selection, ServerCmd, SettingsCmd, SnapshotCmd, SyncCmd,
 };
 use jidr_client::{Client, SpawnOptions};
 use jidr_core::{ErrorCode, JidrError, JidrPaths, JidrResult, Job, JobState};
@@ -733,6 +734,12 @@ async fn dispatch(c: &Client, cmd: Cmd, out: Out) -> JidrResult<()> {
                     v["socket"].as_str().unwrap_or("?")
                 )
             });
+        }
+        Cmd::Server {
+            cmd: ServerCmd::Status,
+        } => {
+            let report = server::status(c).await?;
+            out.ok(&report, server::text);
         }
         Cmd::Device { cmd } => device(c, out, cmd).await?,
         Cmd::Install {

@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -25,12 +26,88 @@ use crate::state::State;
 
 pub struct CoreProvider {
     state: Arc<State>,
+    /// Runs as a server (`jidr daemon --server`, D53).
+    server: bool,
+    /// The daemon's count of open remote connections.
+    remote_clients: Arc<AtomicUsize>,
 }
 
 impl CoreProvider {
-    pub fn new(state: Arc<State>) -> Self {
-        Self { state }
+    pub fn new(state: Arc<State>, server: bool, remote_clients: Arc<AtomicUsize>) -> Self {
+        Self {
+            state,
+            server,
+            remote_clients,
+        }
     }
+
+    /// `daemon.status`: the daemon, and what `jidr server status` shows of the
+    /// server side (D53).
+    async fn daemon_status(&self) -> JidrResult<Value> {
+        let devices = self.state.devices().await;
+        let transfers = self.state.paths.transfers_dir();
+        let bytes = tokio::task::spawn_blocking(move || crate::transfers::dir_size(&transfers))
+            .await
+            .unwrap_or(0);
+        let data = self.state.paths.data.clone();
+        let gui_session = tokio::task::spawn_blocking(move || gui_session(&data))
+            .await
+            .unwrap_or(None);
+        Ok(json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "protocol": crate::rpc::PROTOCOL_VERSION,
+            "pid": std::process::id(),
+            "uptime_s": self.state.started_at.elapsed().as_secs(),
+            "devices": devices.len(),
+            "running": self.state.running_count(),
+            "socket": self.state.paths.endpoint().to_string(),
+            "os": std::env::consts::OS,
+            "server": self.server,
+            "remote_connections": self.remote_clients.load(Ordering::Relaxed),
+            "transfers": {
+                "bytes": bytes,
+                "max_bytes": u64::from(self.state.settings().transfers_max_mb) * 1024 * 1024,
+            },
+            "gui_session": gui_session,
+        }))
+    }
+}
+
+/// Names the `launchctl` program the GUI-session probe runs (tests point it
+/// at a fake).
+#[cfg(target_os = "macos")]
+const LAUNCHCTL_ENV: &str = "JIDR_LAUNCHCTL";
+
+/// Whether the user this daemon runs as has a GUI session: on a Mac,
+/// `launchctl print gui/<uid>` succeeds only when one is loaded (a Mac server
+/// with nobody logged in has none, and then its LaunchAgent isn't loaded).
+/// `None` off macOS or when `launchctl` can't run. The uid is the owner of
+/// the data directory.
+fn gui_session(data: &std::path::Path) -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let uid = std::fs::metadata(data).ok()?.uid();
+        let program = std::env::var_os(LAUNCHCTL_ENV).unwrap_or_else(|| "launchctl".into());
+        probe_gui_session(&program, uid)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = data;
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn probe_gui_session(program: &std::ffi::OsStr, uid: u32) -> Option<bool> {
+    std::process::Command::new(program)
+        .args(["print", &format!("gui/{uid}")])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .ok()
+        .map(|s| s.success())
 }
 
 // ---- params -------------------------------------------------------------
@@ -886,7 +963,7 @@ impl CommandProvider for CoreProvider {
         vec![
             CommandSpec::new::<NoParams>(
                 "daemon.status",
-                "Daemon version, uptime and device counts",
+                "Daemon version, uptime, device counts, server mode, remote connections and the transfers folder",
             ),
             CommandSpec::new::<NoParams>(
                 "host.budget",
@@ -1007,16 +1084,7 @@ impl CommandProvider for CoreProvider {
         match method {
             "daemon.status" => {
                 parse_params::<NoParams>(params)?;
-                let devices = self.state.devices().await;
-                Ok(json!({
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "protocol": crate::rpc::PROTOCOL_VERSION,
-                    "pid": std::process::id(),
-                    "uptime_s": self.state.started_at.elapsed().as_secs(),
-                    "devices": devices.len(),
-                    "running": self.state.running_count(),
-                    "socket": self.state.paths.endpoint().to_string(),
-                }))
+                self.daemon_status().await
             }
             "sdk.status" => {
                 parse_params::<NoParams>(params)?;
@@ -1385,5 +1453,34 @@ mod tests {
         ] {
             assert!(validate_device_name(bad).is_err(), "{bad}");
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_gui_session_probe_follows_launchctl_print() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("args.log");
+        let ok = jidr_testkit::install_fake(
+            &tmp.path().join("ok"),
+            "launchctl",
+            &json!([{ "log_args_to": log, "exit": 0 }]),
+        )
+        .unwrap();
+        assert_eq!(probe_gui_session(ok.as_os_str(), 501), Some(true));
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap().trim(),
+            "print gui/501"
+        );
+        let no = jidr_testkit::install_fake(
+            &tmp.path().join("no"),
+            "launchctl",
+            &json!([{ "exit": 113 }]),
+        )
+        .unwrap();
+        assert_eq!(probe_gui_session(no.as_os_str(), 501), Some(false));
+        assert_eq!(
+            probe_gui_session(std::ffi::OsStr::new("/nonexistent/launchctl"), 501),
+            None
+        );
     }
 }
