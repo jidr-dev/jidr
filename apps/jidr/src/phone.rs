@@ -1,9 +1,11 @@
 //! `jidr phone …`: physical phones over adb (#92), thin calls over the
 //! `physical.*` commands.
 
+use std::path::Path;
+
 use jidr_client::Client;
 use jidr_client::stream::StreamOpenParams;
-use jidr_core::{JidrError, JidrResult, PhoneConnectInfo};
+use jidr_core::{ConnectInfo, JidrError, JidrResult, PhoneConnectInfo};
 use serde_json::{Value, json};
 
 use crate::cli::PhoneCmd;
@@ -151,7 +153,10 @@ pub async fn run(c: &Client, out: Out, cmd: PhoneCmd) -> JidrResult<()> {
             term::interactive(c, out, params).await?;
         }
         PhoneCmd::Shell { phone, command } if command.is_empty() => {
-            interactive_shell(c, &phone).await?;
+            let info: PhoneConnectInfo = c
+                .call_as("physical.connect_info", json!({ "device": phone }))
+                .await?;
+            adb_shell(&info.adb_path, &info.serial, &[]).await?;
         }
         PhoneCmd::Shell { phone, command } => {
             let v = exec(
@@ -239,16 +244,44 @@ pub async fn run(c: &Client, out: Out, cmd: PhoneCmd) -> JidrResult<()> {
     Ok(())
 }
 
-/// `adb -s <serial> shell` on this terminal: an interactive shell is a
-/// terminal session, not a protocol call, so the CLI runs the adb binary the
-/// daemon names (`physical.connect_info`).
-async fn interactive_shell(c: &Client, phone: &str) -> JidrResult<()> {
-    let info: PhoneConnectInfo = c
-        .call_as("physical.connect_info", json!({ "device": phone }))
-        .await?;
+/// `jidr device shell <device> [command…]`: on this machine the daemon's adb
+/// on this terminal, with or without a command; on a host a `shell` stream
+/// (an interactive shell, or a command with no PTY).
+pub async fn device_shell(
+    c: &Client,
+    out: Out,
+    device: String,
+    command: Vec<String>,
+) -> JidrResult<()> {
+    if !c.is_remote() {
+        let info: ConnectInfo = c
+            .call_as("device.connect_info", json!({ "device": device }))
+            .await?;
+        return adb_shell(&info.adb_path, &info.adb_serial, &command).await;
+    }
+    let mut params = StreamOpenParams {
+        kind: "pipe".into(),
+        target: "shell".into(),
+        device,
+        ..Default::default()
+    };
+    if command.is_empty() {
+        term::interactive(c, out, params).await?;
+    } else {
+        params.command = Some(command.join(" "));
+        term::run_command(c, out, params).await?;
+    }
+    Ok(())
+}
+
+/// `adb -s <serial> shell [command…]` on this terminal: a shell is a terminal
+/// session, not a protocol call, so the CLI runs the adb binary the daemon
+/// names (`physical.connect_info`, `device.connect_info`).
+async fn adb_shell(adb_path: &Path, serial: &str, command: &[String]) -> JidrResult<()> {
     // No `no_console()`: this adb is the user's terminal session.
-    let status = tokio::process::Command::new(&info.adb_path)
-        .args(["-s", &info.serial, "shell"])
+    let status = tokio::process::Command::new(adb_path)
+        .args(["-s", serial, "shell"])
+        .args(command)
         .status()
         .await
         .map_err(|e| JidrError::sdk(format!("cannot run adb: {e}")))?;

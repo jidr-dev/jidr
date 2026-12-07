@@ -519,6 +519,14 @@ pub enum DeviceCmd {
     },
     /// gRPC endpoint, token and adb serial of a running device.
     ConnectInfo { device: String },
+    /// Run a shell command on a running device, or open an interactive shell
+    /// without one.
+    Shell {
+        device: String,
+        /// The command line to run.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
     /// Zip a device's settings, emulator and crash logs and logcat (for bug reports).
     Logs {
         device: String,
@@ -1336,6 +1344,7 @@ impl Cmd {
                 | DeviceCmd::Reset { device, .. }
                 | DeviceCmd::Edit { device, .. }
                 | DeviceCmd::ConnectInfo { device }
+                | DeviceCmd::Shell { device, .. }
                 | DeviceCmd::Logs { device, .. } => Some(device),
                 DeviceCmd::Create { .. }
                 | DeviceCmd::Start { .. }
@@ -1453,6 +1462,7 @@ impl Cmd {
                 | DeviceCmd::Reset { .. }
                 | DeviceCmd::Edit { .. }
                 | DeviceCmd::ConnectInfo { .. }
+                | DeviceCmd::Shell { .. }
                 | DeviceCmd::Logs { .. } => &mut [],
             },
             Cmd::Daemon { .. }

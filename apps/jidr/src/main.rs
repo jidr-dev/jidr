@@ -1641,6 +1641,9 @@ async fn device(c: &Client, out: Out, cmd: DeviceCmd) -> JidrResult<()> {
                 .await?;
             out.ok(&v, output::pretty);
         }
+        DeviceCmd::Shell { device, command } => {
+            phone::device_shell(c, out, device, command).await?;
+        }
     }
     Ok(())
 }

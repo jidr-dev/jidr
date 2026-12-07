@@ -3,8 +3,8 @@
 //! shell. Never in `cli.rs`: `xtask` compiles that file too.
 //!
 //! macOS and Linux clients only (`rustix` termios). On any other client an
-//! interactive remote shell is a usage error; commands that take a command
-//! line still work there through `physical.shell {command}`.
+//! interactive remote shell is a usage error; `run_command` (a shell command, no
+//! PTY) works on every client.
 
 use jidr_client::Client;
 use jidr_client::stream::StreamOpenParams;
@@ -40,6 +40,51 @@ pub async fn interactive(
     Err(JidrError::usage(
         "interactive remote shells need a macOS or Linux client for now; give a command",
     ))
+}
+
+/// Runs a shell `command` (no PTY, no raw mode) and exits the process with its
+/// exit code. Its output goes to stdout as it arrives; stdin isn't sent. Works
+/// on every client, Windows included. A refused `stream.open` returns its error.
+pub async fn run_command(
+    c: &Client,
+    out: Out,
+    params: StreamOpenParams,
+) -> JidrResult<std::convert::Infallible> {
+    use jidr_client::stream::StreamEvent;
+    use tokio::io::AsyncWriteExt;
+
+    let stream = c.open_stream(params).await?;
+    // The writer stays alive: dropping it could end the stream.
+    let (mut reader, _writer) = stream.split();
+    let mut stdout = tokio::io::stdout();
+    let code = loop {
+        match reader.next().await {
+            Ok(StreamEvent::Data(bytes)) => {
+                if stdout.write_all(&bytes).await.is_err() {
+                    break 1;
+                }
+                let _ = stdout.flush().await;
+            }
+            Ok(StreamEvent::Close(close)) => {
+                if let Some(error) = &close.error {
+                    eprintln!("{error}");
+                }
+                break exit_code(&close);
+            }
+            Err(e) => break i32::from(out.err(&e)),
+        }
+    };
+    std::process::exit(code)
+}
+
+/// The exit status for a shell's close: its own code, else 1 when the daemon
+/// ended it on an error, else 0.
+fn exit_code(close: &jidr_core::stream::ClosePayload) -> i32 {
+    match (close.exit_code, &close.error) {
+        (Some(code), _) => code,
+        (None, Some(_)) => 1,
+        (None, None) => 0,
+    }
 }
 
 #[cfg(unix)]
@@ -110,16 +155,6 @@ mod unix {
             Err(e) => i32::from(out.err(&e)),
         };
         std::process::exit(code)
-    }
-
-    /// The exit status for a shell's close: its own code, else 1 when the
-    /// daemon ended it on an error, else 0.
-    pub(super) fn exit_code(close: &ClosePayload) -> i32 {
-        match (close.exit_code, &close.error) {
-            (Some(code), _) => code,
-            (None, Some(_)) => 1,
-            (None, None) => 0,
-        }
     }
 
     /// The terminal's rows and columns, from stdout.
