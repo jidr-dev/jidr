@@ -38,6 +38,10 @@ rfd = "0.18"
 arboard = { version = "3.6", features = ["wayland-data-control"] }
 open = "5"
 
+# Windows (#50, D54): dark mode and reduced motion from the registry.
+[target.'cfg(windows)'.dependencies]
+winreg.workspace = true
+
 [build-dependencies]
 slint-build = "1.18.1"
 rspolib.workspace = true

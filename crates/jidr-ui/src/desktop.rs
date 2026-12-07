@@ -5,7 +5,9 @@
 //! `defaults`). Linux (#50, D55) uses `rfd` (the XDG desktop portal),
 //! `arboard` (X11 and Wayland), the `open` crate (`xdg-open`), a terminal
 //! emulator from `$TERMINAL` or the usual names, and GNOME's or KDE's
-//! settings for dark mode and reduced motion.
+//! settings for dark mode and reduced motion. Windows (#50, D54) reuses the
+//! same pickers, clipboard and `open`, runs commands in Windows Terminal (or
+//! `cmd /c start`) and reads dark mode and reduced motion from the registry.
 
 use std::path::{Path, PathBuf};
 
@@ -346,6 +348,7 @@ mod imp {
         }
     }
 
+    #[cfg(not(windows))]
     pub fn run_in_terminal(cmd: &str) -> bool {
         let env = std::env::var("TERMINAL").ok();
         for (program, args) in linux::terminals(cmd, env.as_deref()) {
@@ -361,6 +364,33 @@ mod imp {
         false
     }
 
+    /// `wt.exe` (Windows Terminal) when it starts, else `cmd /c start`.
+    /// Trying to spawn is the detection: the `WindowsApps` alias of `wt.exe`
+    /// can't be seen with a metadata call but starts fine.
+    #[cfg(windows)]
+    pub fn run_in_terminal(cmd: &str) -> bool {
+        use std::os::windows::process::CommandExt;
+        /// Keeps the `cmd` helper itself from flashing a console.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        for (program, args) in super::windows::terminals(cmd) {
+            let mut c = std::process::Command::new(&program);
+            c.args(&args);
+            if program == "cmd" {
+                c.creation_flags(CREATE_NO_WINDOW);
+            }
+            match c.spawn() {
+                Ok(_) => return true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    tracing::warn!("couldn't run {program}: {e}");
+                    continue;
+                }
+            }
+        }
+        false
+    }
+
+    #[cfg(not(windows))]
     fn gsettings(key: &str) -> Option<String> {
         let out = std::process::Command::new("gsettings")
             .args(["get", "org.gnome.desktop.interface", key])
@@ -371,10 +401,12 @@ mod imp {
             .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
 
+    #[cfg(not(windows))]
     fn kdeglobals() -> Option<String> {
         std::fs::read_to_string(dirs::config_dir()?.join("kdeglobals")).ok()
     }
 
+    #[cfg(not(windows))]
     pub fn system_dark() -> bool {
         linux::dark(
             gsettings("color-scheme").as_deref(),
@@ -384,16 +416,121 @@ mod imp {
         .unwrap_or(true)
     }
 
+    #[cfg(not(windows))]
     pub fn system_reduce_motion() -> bool {
         linux::reduce_motion(
             gsettings("enable-animations").as_deref(),
             kdeglobals().as_deref(),
         )
     }
+
+    /// A value of `HKCU\<path>`, if it's there.
+    #[cfg(windows)]
+    fn registry<T: winreg::types::FromRegValue>(path: &str, name: &str) -> Option<T> {
+        winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+            .open_subkey(path)
+            .ok()?
+            .get_value(name)
+            .ok()
+    }
+
+    #[cfg(windows)]
+    pub fn system_dark() -> bool {
+        super::windows::dark(registry::<u32>(
+            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            "AppsUseLightTheme",
+        ))
+        .unwrap_or(true)
+    }
+
+    #[cfg(windows)]
+    pub fn system_reduce_motion() -> bool {
+        let v = registry::<String>(r"Control Panel\Desktop\WindowMetrics", "MinAnimate");
+        super::windows::reduce_motion(v.as_deref())
+    }
+}
+
+/// Windows' pure parts, kept apart so they're tested on every host.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod windows {
+    /// The terminals to try, in order: Windows Terminal, then a console
+    /// window from `cmd /c start`. `cmd` is a POSIX command line (the caller
+    /// single-quotes its words); it becomes separate arguments, so no shell
+    /// parses it on the `wt.exe` route. The window closes when the command
+    /// ends. The `cmd` route is left out when a word holds a character
+    /// `cmd.exe` would act on.
+    pub fn terminals(cmd: &str) -> Vec<(String, Vec<String>)> {
+        let Some(words) = posix_words(cmd).filter(|w| !w.is_empty()) else {
+            return Vec::new();
+        };
+        let mut wt = vec!["--".to_string()];
+        wt.extend(words.iter().cloned());
+        let mut out = vec![("wt.exe".to_string(), wt)];
+        if !words
+            .iter()
+            .any(|w| w.contains(['&', '|', '<', '>', '^', '%', '"']))
+        {
+            let mut c = vec!["/c".to_string(), "start".into(), String::new()];
+            c.extend(words);
+            out.push(("cmd".into(), c));
+        }
+        out
+    }
+
+    /// Splits a POSIX command line of plain and `'single-quoted'` words (and
+    /// `\x` escapes outside quotes, as `'\''` needs). `None`: an open quote.
+    fn posix_words(cmd: &str) -> Option<Vec<String>> {
+        let mut words = Vec::new();
+        let mut cur = String::new();
+        let mut started = false;
+        let mut chars = cmd.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\'' => {
+                    started = true;
+                    loop {
+                        match chars.next()? {
+                            '\'' => break,
+                            q => cur.push(q),
+                        }
+                    }
+                }
+                '\\' => {
+                    started = true;
+                    cur.push(chars.next()?);
+                }
+                c if c.is_whitespace() => {
+                    if started {
+                        words.push(std::mem::take(&mut cur));
+                        started = false;
+                    }
+                }
+                c => {
+                    started = true;
+                    cur.push(c);
+                }
+            }
+        }
+        if started {
+            words.push(cur);
+        }
+        Some(words)
+    }
+
+    /// `AppsUseLightTheme`: 0 is dark, any other value light. `None`: the
+    /// value isn't set.
+    pub fn dark(apps_use_light_theme: Option<u32>) -> Option<bool> {
+        apps_use_light_theme.map(|v| v == 0)
+    }
+
+    /// `MinAnimate` (a string) is "0" when animation effects are off.
+    pub fn reduce_motion(min_animate: Option<&str>) -> bool {
+        min_animate.is_some_and(|v| v.trim() == "0")
+    }
 }
 
 /// Linux's pure parts, kept apart so they're tested on every host.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
 mod linux {
     use std::path::Path;
 
@@ -526,6 +663,39 @@ mod linux {
 #[cfg(test)]
 mod tests {
     use super::linux::*;
+
+    #[test]
+    fn windows_terminals_unquote_the_command_and_prefer_wt() {
+        let t = super::windows::terminals(r"'C:\Program Files\sdk\adb.exe' -s 'R5'\''x' shell");
+        assert_eq!(t[0].0, "wt.exe");
+        assert_eq!(
+            t[0].1,
+            ["--", r"C:\Program Files\sdk\adb.exe", "-s", "R5'x", "shell"]
+        );
+        assert_eq!(t[1].0, "cmd");
+        assert_eq!(t[1].1[..3], ["/c", "start", ""]);
+        assert_eq!(t[1].1[3..], t[0].1[1..]);
+    }
+
+    #[test]
+    fn windows_terminals_skip_cmd_for_metacharacters_and_bad_input() {
+        let t = super::windows::terminals("'adb' -s 'a&b' shell");
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].0, "wt.exe");
+        assert!(super::windows::terminals("'adb").is_empty());
+        assert!(super::windows::terminals("  ").is_empty());
+    }
+
+    #[test]
+    fn windows_registry_values_map_to_dark_and_reduced_motion() {
+        use super::windows::{dark, reduce_motion};
+        assert_eq!(dark(Some(0)), Some(true));
+        assert_eq!(dark(Some(1)), Some(false));
+        assert_eq!(dark(None), None);
+        assert!(reduce_motion(Some("0")));
+        assert!(!reduce_motion(Some("1")));
+        assert!(!reduce_motion(None));
+    }
 
     #[test]
     fn terminal_env_comes_first_and_the_window_stays_open() {
