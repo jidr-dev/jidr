@@ -122,7 +122,7 @@ The zip isn't signed, so SmartScreen may say "Windows protected your PC" the fir
 | `device start <names…> \| --all [--cold-boot] [--no-wait] [--timeout s] [--force]` | Start and wait for boot. `--timeout` cancels the boot and exits 5. `--no-wait` returns the boot job id. Past the host RAM budget it exits 9 unless `--force`. |
 | `device stop <names…> \| --all` | Stop, saving quick-boot state (D29). Flushes the guest's storage (`sync`) first, so settings changed just before the stop survive the next start. |
 | `device hibernate <names…> \| --all` | Save each running device's whole state under the snapshot `jidr-hibernate`, check it holds memory, then stop it without the quick-boot save (D42). It uses no RAM; `device start` resumes it in seconds. `device stop` leaves it hibernated; `device reset` discards the state. Auto-hibernate after idle minutes: `settings set --auto-hibernate-minutes N` (off by default) or per device `device edit <name> --auto-hibernate N` (`0` = never, `--auto-hibernate-default` follows the setting). Idle means no Jidr command for the device and no player attached. |
-| `device list`, `device details <name>`, `device connect-info <name>` | Status, settings and disk usage; the gRPC endpoint/token and adb serial of a running device. |
+| `device list [--all-hosts]` (alias `device ls`), `device details <name>`, `device connect-info <name>` | Status, settings and disk usage; the gRPC endpoint/token and adb serial of a running device. |
 | `device clone <name> <new> [--keep-snapshot snap]`, `device edit <name> [--rename n] [--ram …] [--agent-owned bool] [--auto-hibernate N \| --auto-hibernate-default]` | Copy or change a stopped device. With `--keep-snapshot` the copy is a copy-on-write clone (APFS / reflink; a full copy after a disk check elsewhere) that keeps that snapshot and resumes it on its first start, in seconds (D42); without it the copy cold-boots. |
 | `device reset <name> --yes`, `device delete <names…> \| --all --yes` | Destructive: wipe data, or delete. Without `--yes` they ask on a terminal and refuse otherwise. |
 | `install <name> <apk> [--no-replace] [--grant] [--downgrade]` | Install an APK. A signature mismatch fails with `details.signature_mismatch = true`. |
@@ -164,10 +164,40 @@ The zip isn't signed, so SmartScreen may say "Windows protected your PC" the fir
 | `commands` | Every protocol command (what the GUI and MCP see). |
 | `call <method> [params-json]` | Call any protocol command directly, e.g. `jidr call device.start '{"device":"Phone","cold_boot":true}'`. Follows jobs. |
 | `daemon [run] [--server]`, `daemon stop`, `daemon status`, `daemon dial` | Run the daemon in the foreground (`--server`: a server host's daemon never exits when idle), stop it (devices keep running), or show it. `dial` is what `ssh <host> jidr daemon dial` runs on a server (D53): it copies stdin and stdout to the local daemon, starting it when none runs (through `launchctl kickstart` on a Mac with the server's LaunchAgent installed), and ends when either side closes. Its errors go to stderr, never stdout. |
+| `remote add <name> ssh://[user@]host[:port]`, `remote ls`, `remote rm <name>`, `remote test <name>` | The remote hosts this machine reaches over ssh (D53), kept in `hosts.json` in Jidr's data folder. `add` saves the host, runs the same check as `test` and removes the host again when the check fails (a Ctrl-C in the middle can leave it saved: `remote rm` it); `test` connects (ssh, `daemon dial`) and reports the server's version, protocol, machine, devices and RAM budget. See [Remote hosts](#remote-hosts). |
 | `shell [script]` | Interactive shell, or run a script of commands; see [Shell](#shell). |
 | `completions <shell>` | Shell completions. |
 
-Global flags: `--json`, `-q/--quiet` (no progress), `--restart-stale` (or `JIDR_RESTART_STALE=1`).
+Global flags: `--json`, `-q/--quiet` (no progress), `--restart-stale` (or `JIDR_RESTART_STALE=1`), `--host <name>` (or `JIDR_HOST=<name>`, [Remote hosts](#remote-hosts)).
+
+## Remote hosts
+
+A remote host is another Mac or Linux machine that runs Jidr as a server and that this machine reaches over `ssh` with your own keys (D53). Save it once, then run any command on it:
+
+```bash
+jidr remote add mini ssh://me@mini.local     # checks ssh, jidr and the protocol, then saves it
+jidr remote ls
+jidr --host mini device list                 # the server's devices
+jidr device details mini/Pixel               # one device, by host/device
+JIDR_HOST=mini jidr device start Pixel       # every command of this shell goes to mini
+jidr remote test mini                        # version, devices and RAM budget
+jidr remote rm mini
+```
+
+- A host name starts with a letter or digit and is made of letters, digits, `.`, `_` and `-` (at most 63). A host that isn't saved (`--host nope`, `remote rm nope`) is not found (exit 3). `jidr` must be on the server's `PATH` for a non-interactive `ssh`.
+- This machine can be a Mac or a Linux machine (tested). A Windows client is untested and has no connection sharing: each command opens its own `ssh`.
+- `ssh` is run with `BatchMode=yes` (it never asks for a password or a host-key answer), `ServerAliveInterval=15`, `ServerAliveCountMax=3` and `ConnectTimeout=10`, so a dead link ends the connection within about a minute. A broken connection is re-established in the background (waits of 1, 2, 4 … 30 s); a call that was in flight fails with "connection to <host> was lost" (`error.data.lost` is `true`), and a followed job (`start`, `install`) goes on once the host is back. Events published while it was down are lost. A refused key, an untrusted host key, a server without `jidr` and a server that is too old end the reconnecting at once with that error; any other failure is waited for at most 2 minutes, then the command fails with the last error.
+- Errors made by the client carry `error.data`: `ssh` (`host_key`, `auth`, `no_jidr` or `unreachable`) and `host` for an `ssh` failure; `remote: true` for a server of another release, with `command`, `server_version` and `needs_version` when it lacks a command, or `server_too_old: true` when its `jidr` or daemon predates remote support.
+- `host/device` on a device argument picks the host and is removed before the command is sent; the same goes for every name of `device start|stop|hibernate|delete` (all names must be on one host) and for `params.device` of `jidr call`. A name that doesn't start with a saved host followed by `/` stays on this machine, so existing names, adb serials (`192.168.1.5:5555`) and file arguments (`jidr install Pixel mini/app.apk` installs the local file `mini/app.apk`) are never taken for a host. `host:device` is refused (exit 2).
+- `--host` with a `host/device` of another host is a usage error (exit 2). With `--host mini`, a plain name means a device of `mini`. Pool leases and bases belong to one host: give `--host` for them.
+- `doctor`, `uninstall` and `daemon run|stop` act on this machine and refuse `--host` and `JIDR_HOST` (exit 2). `remote …` always works on the saved list.
+- A server that speaks another protocol than this client exits 8 and says which side to upgrade; `--restart-stale` never applies to a remote host (it would stop this machine's daemon, not the server's).
+- `jidr shell --host mini` sends every line to `mini`, and a line can name another host with `--host` or `host/device`. In the shell, `use mini/Pixel` checks that `Pixel` exists on `mini` and then fills in `mini/Pixel` for the lines that take a device, so they go to that host; Tab completes host names (after `--host`, `remote rm|test` and as `host/` on a device argument) and the devices of hosts the shell has already connected to. A `use host/device` in a shell started with another `--host` conflicts with it (exit 2) until `use` alone clears the device.
+- `jidr device list --all-hosts` (alias `device ls`) lists this machine's devices and those of every saved host, asked in parallel, with a HOST column (`local` for this machine). A host that doesn't answer (ssh down, a timeout after 30 s, an older server) is listed as `<host>: unreachable (<reason>)` and the exit is still 0; an error of this machine's own daemon still fails. With `--json` the result is `{ "devices": [ …each device with "host": null | "<name>" ], "unreachable": [ { "host", "error": { "code", "message", "data" } } ] }`. `--all-hosts` with `--host` or `JIDR_HOST` is a usage error (exit 2). This result and the `remote` results below are made by the CLI, not protocol results.
+- `--json` results of `remote`: `ls` is `[ { "name", "url", "added_at" } ]`, `add` is `{ "host": { "name", "url", "added_at" }, "test": … }`, `rm` is `{ "removed": "<name>" }` and `test` is `{ "host", "ssh": "ok", "version", "protocol", "server", "devices", "running", "budget" }` (`budget` is `null` on a server that lacks `host.budget`).
+- Files named on the command line move for you: `jidr --host mini install Pixel app.apk` uploads `app.apk` to the server, runs the command on that copy and deletes the copy afterwards; a file the command writes (`pull`, `screenshot`, `record`, `device logs --zip`) is downloaded to the local path you gave and deleted on the server. This covers `install`, `push`, `flash`, `pull`, `cache import`, `root set --magisk`, `cert install`, `audio inject`, `device logs`, `record`, `phone install|push|pull|screenshot|record`, `sim install|push|pull|screenshot|record|route|add-media|trust-cert` and the paths of `jidr call`. Only a command that takes an app folder (`sim install`, a `.app`) sends a folder, zipped for the upload; a folder given to any other command (`push`, `phone push`) is a usage error (exit 2) on a host. `pull` into an existing folder saves the device file's name there, as it does locally; pulling a folder from a device is not supported on a host yet (a path ending in `/` is refused up front). A screenshot or recording with no path (and `device logs` without `--zip`) is saved in this machine's Pictures, Movies (a Mac) or Videos (elsewhere), or Downloads folder under the server's file name; a host with `remote_paths: trusted` needs the path given. Nothing changes without `--host`: no file is uploaded or downloaded, and the commands read and write the paths you give on this machine. Limits: a file is sent again each time, and the copy is deleted after the command, except a file the server already held (another command may be using it; the 24-hour clean-up removes it); an output that can't be downloaded stays on the server, and the error names its path; `audio inject --no-wait` leaves its upload on the server until the server's 24-hour clean-up, because the job is still reading it; a recording does not survive a lost connection; `push --remote`, `pull` sources and other paths on the device are device paths and are never transferred.
+- `jidr mcp --host` (or `JIDR_HOST`) serves MCP over the remote connection but does not move files yet: a path an agent gives is a path on the server (remote-hosts-3 adds it).
+- `jidr sync …` and `jidr phone shell` without a command (an interactive adb shell) are not available on a remote host yet: they exit 2 with "not available on remote hosts yet". Give `phone shell` a command to run it on the host.
 
 ## Shell
 
@@ -338,7 +368,7 @@ Every command prints exactly one JSON line (`logcat -f` prints one per log line)
 {"jidr_json": 1, "ok": false, "error": {"code": "not_found", "exit_code": 3, "message": "no device named \"x\"", "data": null}}
 ```
 
-`jidr_json` is the envelope version; it changes only on breaking changes (see the changelog below). `result` is the protocol result of the underlying command (docs/control-protocol.md). Commands that act on several devices (`device start|stop|delete`) return an array.
+`jidr_json` is the envelope version; it changes only on breaking changes (see the changelog below). `result` is the protocol result of the underlying command (docs/control-protocol.md), except for `remote …` and `device list --all-hosts`, described under [Remote hosts](#remote-hosts). Commands that act on several devices (`device start|stop|delete`) return an array.
 
 ## Exit codes
 
@@ -352,7 +382,7 @@ Every command prints exactly one JSON line (`logcat -f` prints one per log line)
 | 5 | Boot timeout |
 | 6 | SDK, emulator, download or license problem |
 | 7 | Root failed |
-| 8 | Daemon stale: a daemon of another version is running (use `--restart-stale`) |
+| 8 | Daemon stale: a daemon of another version is running (use `--restart-stale`); on a remote host, a different protocol or a server without a command (upgrade the older side, `error.data.remote` is `true`) |
 | 9 | Resource exhausted: starting would go past the host RAM budget (`error.data.devices` lists what uses it; see `jidr budget`) |
 
 ## Environment
@@ -365,6 +395,8 @@ Every command prints exactly one JSON line (`logcat -f` prints one per log line)
 | `JIDR_LAUNCHCTL` | The `launchctl` program `daemon dial` runs on a Mac with the `ly.jidr.daemon` LaunchAgent (tests point it at a fake) |
 | `JIDR_SDK_REPO` | SDK repository mirror (default Google's) |
 | `JIDR_RESTART_STALE` | Same as `--restart-stale` |
+| `JIDR_HOST` | Same as `--host`: the saved remote host commands run on ([Remote hosts](#remote-hosts)) |
+| `JIDR_SSH` | The `ssh` program used to reach remote hosts (default `ssh`; tests point it at a fake) |
 
 ## Changelog
 

@@ -71,6 +71,61 @@ pub fn install_fake(dir: &Path, name: &str, rules: &Value) -> io::Result<PathBuf
     Ok(exe)
 }
 
+/// What a fake `ssh` does (see [`install_fake_ssh`]).
+#[derive(Debug, Clone, Copy)]
+pub enum FakeSsh<'a> {
+    /// Connects to the Unix socket `socket`, writes `first_line` (and a
+    /// newline) when given, then pumps stdin and stdout through it until
+    /// either side closes (exit 0). When `stop_file` appears the fake removes
+    /// it and exits 255, so a test "kills the ssh" by creating the file; a
+    /// stop file that exists when the fake starts kills that run too, and
+    /// since the fake removes it, the next run is not affected. Unix only:
+    /// elsewhere the fake exits 127.
+    Bridge {
+        socket: &'a Path,
+        first_line: Option<&'a str>,
+        stop_file: Option<&'a Path>,
+    },
+    /// Runs `program` with `args` (each `{env:X}` expanded), inherited stdio
+    /// and the extra `env`, dropping the arguments `ssh` was called with, and
+    /// exits with its status.
+    Exec {
+        program: &'a Path,
+        args: &'a [&'a str],
+        env: &'a [(&'a str, &'a str)],
+    },
+}
+
+/// Installs a fake `ssh` in `dir` doing what `shape` says. For a failing
+/// `ssh` (exit 255 with OpenSSH's message) use [`install_fake`] with
+/// `[{ "stderr": "...\n", "exit": 255 }]`, or [`set_rules`] to switch an
+/// installed fake between shapes.
+pub fn install_fake_ssh(dir: &Path, shape: FakeSsh<'_>) -> io::Result<PathBuf> {
+    let text = |p: &Path| p.to_string_lossy().into_owned();
+    let rule = match shape {
+        FakeSsh::Bridge {
+            socket,
+            first_line,
+            stop_file,
+        } => {
+            let mut rule = json!({ "bridge": text(socket) });
+            if let Some(line) = first_line {
+                rule["bridge_first_line"] = json!(line);
+            }
+            if let Some(stop) = stop_file {
+                rule["stop_file"] = json!(text(stop));
+            }
+            rule
+        }
+        FakeSsh::Exec { program, args, env } => json!({
+            "exec": text(program),
+            "exec_args": args,
+            "exec_env": env.iter().copied().collect::<BTreeMap<_, _>>(),
+        }),
+    };
+    install_fake(dir, "ssh", &json!([rule]))
+}
+
 /// Replaces the rules of the fake at `fake`. The file is swapped whole, so a
 /// call already running reads either the old rules or the new ones.
 pub fn set_rules(fake: &Path, rules: &Value) -> io::Result<()> {

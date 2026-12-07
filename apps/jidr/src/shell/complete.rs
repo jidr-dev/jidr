@@ -1,6 +1,7 @@
 //! Tab completion: shell builtins, the CLI's subcommands and flags, device
 //! names, protocol methods from `commands.list` and file paths.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use clap::{Command, ValueHint};
@@ -26,6 +27,23 @@ pub struct Vocab {
     pub methods: Vec<String>,
     /// The methods whose params have a `device`.
     pub device_methods: Vec<String>,
+    /// The saved remote hosts (`jidr remote ls`).
+    pub hosts: Vec<String>,
+    /// Device names of the hosts the shell is connected to.
+    pub host_devices: HashMap<String, Vec<String>>,
+}
+
+impl Vocab {
+    /// What a device argument completes to: this daemon's devices, `host/`
+    /// for each saved host and `host/device` for the connected ones.
+    fn device_words(&self) -> Vec<String> {
+        let mut words = self.devices.clone();
+        words.extend(self.hosts.iter().map(|h| format!("{h}/")));
+        for (host, devices) in &self.host_devices {
+            words.extend(devices.iter().map(|d| format!("{host}/{d}")));
+        }
+        words
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -64,7 +82,7 @@ pub fn candidates(root: &Command, vocab: &Vocab, before: &[String], word: &str) 
         return Candidates::Words(all);
     };
     match first.as_str() {
-        "use" if before.len() == 1 => return Candidates::Words(vocab.devices.clone()),
+        "use" if before.len() == 1 => return Candidates::Words(vocab.device_words()),
         "source" if before.len() == 1 => return Candidates::Files,
         "help" => return Candidates::Words(names(&walk(root, &before[1..]).leaf)),
         "use" | "source" | "exit" | "quit" => return Candidates::Words(Vec::new()),
@@ -90,6 +108,9 @@ pub fn candidates(root: &Command, vocab: &Vocab, before: &[String], word: &str) 
         }
     };
     if let Some(arg) = &w.pending {
+        if arg.get_id() == "host" {
+            return Candidates::Words(vocab.hosts.clone());
+        }
         return value_of(arg);
     }
     if word.starts_with('-') {
@@ -106,7 +127,15 @@ pub fn candidates(root: &Command, vocab: &Vocab, before: &[String], word: &str) 
             .filter(|a| a.get_num_args().is_some_and(|r| r.max_values() > 1))
     });
     match arg {
-        Some(a) if is_device_arg(a) => Candidates::Words(vocab.devices.clone()),
+        Some(a) if is_device_arg(a) => Candidates::Words(vocab.device_words()),
+        // `remote rm <host>` and `remote test <host>` (`remote add` names a new one).
+        Some(a)
+            if a.get_id() == "name"
+                && matches!(w.leaf.get_name(), "rm" | "test")
+                && before.iter().any(|b| b == "remote") =>
+        {
+            Candidates::Words(vocab.hosts.clone())
+        }
         Some(_) if w.leaf.get_name() == "call" && n == 0 => {
             Candidates::Words(vocab.methods.clone())
         }
@@ -157,6 +186,9 @@ impl Completer for ShellHelper {
                             display: c.clone(),
                             replacement: if c.contains(char::is_whitespace) {
                                 format!("'{c}' ")
+                            } else if c.ends_with('/') {
+                                // `host/`: the device name comes next.
+                                c
                             } else {
                                 format!("{c} ")
                             },
@@ -186,6 +218,8 @@ mod tests {
             known: Vec::new(),
             methods: vec!["device.list".into(), "gps.set".into()],
             device_methods: Vec::new(),
+            hosts: vec!["mini".into(), "lab".into()],
+            host_devices: HashMap::from([("mini".to_string(), vec!["Pixel".to_string()])]),
         }
     }
 
@@ -208,8 +242,11 @@ mod tests {
         }
         assert_eq!(words("", "pro"), vec!["profile", "proxy"]);
         assert!(words("device", "").contains(&"start".to_string()));
-        assert_eq!(words("proxy set", ""), vec!["Phone", "Tablet"]);
-        assert_eq!(words("device start Phone", ""), vec!["Phone", "Tablet"]);
+        assert_eq!(
+            words("proxy set", ""),
+            vec!["Phone", "Tablet", "mini/", "lab/", "mini/Pixel"]
+        );
+        assert_eq!(words("device start Phone", "T"), vec!["Tablet"]);
         assert_eq!(words("use", "T"), vec!["Tablet"]);
         assert_eq!(words("call", "gp"), vec!["gps.set"]);
         assert_eq!(words("root set Phone", ""), vec!["none", "adb", "magisk"]);
@@ -224,5 +261,18 @@ mod tests {
         assert_eq!(words("help device", "sta"), vec!["start"]);
         assert_eq!(words("jidr proxy", "s"), vec!["set", "show"]);
         assert!(words("device list", "").is_empty());
+    }
+
+    #[test]
+    fn completes_host_names_and_their_devices() {
+        assert_eq!(words("use", "mi"), vec!["mini/", "mini/Pixel"]);
+        assert_eq!(words("use", "mini/P"), vec!["mini/Pixel"]);
+        assert_eq!(words("device details", "l"), vec!["lab/"]);
+        assert_eq!(words("--host", ""), vec!["mini", "lab"]);
+        assert_eq!(words("device list --host", "m"), vec!["mini"]);
+        assert_eq!(words("remote rm", ""), vec!["mini", "lab"]);
+        assert_eq!(words("remote test", "l"), vec!["lab"]);
+        assert!(words("remote add", "").is_empty());
+        assert!(words("device list", "--a").contains(&"--all-hosts".to_string()));
     }
 }

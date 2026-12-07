@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::cli::PhoneCmd;
 use crate::output::{self, Out};
-use crate::{exec, follow};
+use crate::{exec, record};
 
 pub async fn run(c: &Client, out: Out, cmd: PhoneCmd) -> JidrResult<()> {
     match cmd {
@@ -41,17 +41,7 @@ pub async fn run(c: &Client, out: Out, cmd: PhoneCmd) -> JidrResult<()> {
             if let Some(s) = seconds {
                 p["max_seconds"] = json!(s);
             }
-            let v = c.call("physical.record", p).await?;
-            if !out.json && !out.quiet {
-                eprintln!("Recording {phone}; press Ctrl-C to stop and save.");
-            }
-            let v = tokio::select! {
-                r = follow(c, out, v.clone(), None) => r?,
-                _ = tokio::signal::ctrl_c() => {
-                    c.call("physical.record_stop", json!({ "device": phone })).await?;
-                    follow(c, out, v, None).await?
-                }
-            };
+            let v = record(c, out, "physical.record", "physical.record_stop", &phone, p).await?;
             out.ok(&v, |v| {
                 format!(
                     "Saved {} ({} s).",
@@ -149,6 +139,11 @@ pub async fn run(c: &Client, out: Out, cmd: PhoneCmd) -> JidrResult<()> {
             }
             let v = exec(c, out, "physical.logcat", p).await?;
             out.ok(&v, |v| v["text"].as_str().unwrap_or_default().to_string());
+        }
+        PhoneCmd::Shell { command, .. } if command.is_empty() && c.is_remote() => {
+            return Err(JidrError::usage(
+                "an interactive `phone shell` is not available on remote hosts yet; give a command",
+            ));
         }
         PhoneCmd::Shell { phone, command } if command.is_empty() => {
             interactive_shell(c, &phone).await?;

@@ -140,6 +140,11 @@ impl JidrPaths {
         self.data.join("host.json")
     }
 
+    /// The remote hosts a client knows, `hosts.json` (D53).
+    pub fn hosts_file(&self) -> PathBuf {
+        self.data.join("hosts.json")
+    }
+
     /// The audit log of remote connections (D53).
     pub fn audit_log(&self) -> PathBuf {
         self.logs.join("audit.log")

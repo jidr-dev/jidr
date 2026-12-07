@@ -13,6 +13,8 @@ pub struct Env {
     daemon: Option<TestDaemon>,
     /// `JIDR_HOME` for the CLI.
     pub home: PathBuf,
+    /// Extra environment for every `jidr` this `Env` runs (`set_env`).
+    envs: Vec<(String, std::ffi::OsString)>,
 }
 
 impl Env {
@@ -26,7 +28,21 @@ impl Env {
             rt,
             daemon: Some(daemon),
             home,
+            envs: Vec::new(),
         }
+    }
+
+    /// Sets an environment variable for every later `jidr` of this `Env`
+    /// (`JIDR_SSH`, `JIDR_HOST`).
+    pub fn set_env(&mut self, key: &str, value: impl Into<std::ffi::OsString>) {
+        self.envs.retain(|(k, _)| k != key);
+        self.envs.push((key.to_owned(), value.into()));
+    }
+
+    /// The fake Android Studio SDK of this daemon: its `platform-tools/adb` is
+    /// a fake tool whose rules a test can replace (`set_rules`).
+    pub fn studio(&self) -> &Path {
+        &self.daemon.as_ref().unwrap().studio
     }
 
     pub fn backend(&self) -> &jidr_backend::fake::FakeBackend {
@@ -40,7 +56,12 @@ impl Env {
             // Never spawn a real daemon from tests.
             .env("JIDR_DAEMON_BIN", "/nonexistent/jidr")
             .env_remove("JIDR_RESTART_STALE")
+            .env_remove("JIDR_HOST")
+            .env_remove("JIDR_SSH")
             .timeout(std::time::Duration::from_secs(60));
+        for (k, v) in &self.envs {
+            c.env(k, v);
+        }
         c
     }
 

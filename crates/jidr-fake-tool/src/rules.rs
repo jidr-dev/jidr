@@ -1,5 +1,6 @@
 //! The rule file: an ordered JSON list of rules, the first match wins.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -35,6 +36,24 @@ pub struct Rule {
     /// `127.0.0.1:<port>`: hands the call to a handler in the test process
     /// (`jidr_testkit::install_fake_fn`), for fakes that keep state.
     pub serve: Option<String>,
+    /// A Unix socket path: connects to it and pumps stdin and stdout
+    /// through it until either side closes (a fake `ssh` that reaches a
+    /// daemon directly). `stdout`/`stderr` are printed first; `exit` is
+    /// ignored, the exit is 0 when a side closes.
+    pub bridge: Option<PathBuf>,
+    /// Written to the socket, plus a newline, before any pumping.
+    pub bridge_first_line: Option<String>,
+    /// While bridging, polled every 50 ms: when this path exists the fake
+    /// removes it (so the next run isn't killed) and exits with `exit` if
+    /// that is non-zero, else 255. A path that exists at the start counts.
+    pub stop_file: Option<PathBuf>,
+    /// A program to run with inherited stdio and the caller's environment
+    /// plus `exec_env`, with `exec_args` as its arguments (each `{env:X}`
+    /// expanded) and without the caller's arguments. The fake exits with its
+    /// status.
+    pub exec: Option<PathBuf>,
+    pub exec_args: Vec<String>,
+    pub exec_env: BTreeMap<String, String>,
 }
 
 /// The default `wait_ms`.
@@ -75,6 +94,27 @@ impl Rule {
                         .ok_or("`exit` must be a number")?;
                 }
                 "serve" => r.serve = Some(text(val, k)?),
+                "bridge" => r.bridge = Some(path(val, k, dir)?),
+                "bridge_first_line" => r.bridge_first_line = Some(text(val, k)?),
+                "stop_file" => r.stop_file = Some(path(val, k, dir)?),
+                "exec" => r.exec = Some(path(val, k, dir)?),
+                "exec_args" => {
+                    r.exec_args = val
+                        .as_array()
+                        .ok_or("`exec_args` must be a list")?
+                        .iter()
+                        .map(|a| a.as_str().map(str::to_string))
+                        .collect::<Option<_>>()
+                        .ok_or("`exec_args` must be a list of strings")?;
+                }
+                "exec_env" => {
+                    r.exec_env = val
+                        .as_object()
+                        .ok_or("`exec_env` must be an object")?
+                        .iter()
+                        .map(|(n, v)| text(v, n).map(|v| (n.clone(), v)))
+                        .collect::<Result<_, _>>()?;
+                }
                 other => return Err(format!("unknown rule field `{other}`")),
             }
         }
@@ -235,8 +275,15 @@ mod tests {
             "args": ["shell"], "skip_serial": true, "if_exists": "a",
             "unless_exists": "/abs/b", "log_args_to": "calls.log", "wait_for": "go",
             "wait_ms": 5, "touch": "t", "stdout": "o", "stderr": "e",
-            "sleep_ms": 7, "exit": 3, "serve": "127.0.0.1:1"
+            "sleep_ms": 7, "exit": 3, "serve": "127.0.0.1:1",
+            "bridge": "sock", "bridge_first_line": "hi", "stop_file": "stop",
+            "exec": "/abs/prog", "exec_args": ["daemon", "{env:X}"], "exec_env": { "A": "1" }
         }));
+        assert_eq!(r.exec_args, ["daemon", "{env:X}"]);
+        assert_eq!(r.bridge, Some(PathBuf::from("/fake/sock")));
+        assert_eq!(r.stop_file, Some(PathBuf::from("/fake/stop")));
+        assert_eq!(r.exec, Some(PathBuf::from("/abs/prog")));
+        assert_eq!(r.exec_env.get("A").map(String::as_str), Some("1"));
         assert_eq!(r.if_exists, Some(PathBuf::from("/fake/a")));
         assert_eq!(r.unless_exists, Some(PathBuf::from("/abs/b")));
         assert_eq!((r.wait_ms, r.sleep_ms, r.exit), (5, 7, 3));
