@@ -10,6 +10,7 @@ use std::time::Duration;
 use jidr_backend::console::{self, GsmLine};
 use jidr_backend::{AospBackend, Backend, Console, CrashKind, LaunchOptions};
 use jidr_core::{Cancel, ErrorCode};
+use jidr_sdk::host::process::{Kill, terminate_tree};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn double_launch_console_adopt_crash() {
@@ -23,7 +24,33 @@ async fn double_launch_console_adopt_crash() {
     let inst = backend
         .start(&f.spec, &quiet, &|_| {}, &Cancel::new())
         .await
-        .unwrap();
+        .unwrap_or_else(|e| {
+            jidr_backend::testing::print_log_tail(e.data.as_ref());
+            panic!("boot failed: {e}")
+        });
+
+    // Observation aid (#50, D54): the shape of the AVD's lock entries.
+    let avd_dir = f.paths.avd_home().join(format!("{}.avd", f.spec.avd));
+    for e in std::fs::read_dir(&avd_dir).into_iter().flatten().flatten() {
+        if !e.file_name().to_string_lossy().contains(".lock") {
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(e.path()).ok();
+        let kind = match meta.as_ref().map(|m| m.file_type()) {
+            Some(t) if t.is_symlink() => "symlink",
+            Some(t) if t.is_dir() => "dir",
+            Some(_) => "file",
+            None => "unreadable",
+        };
+        let size = meta.as_ref().map_or(0, |m| m.len());
+        println!("lock entry {:?}: {kind}, {size} bytes", e.file_name());
+        if kind == "dir" {
+            for inner in std::fs::read_dir(e.path()).into_iter().flatten().flatten() {
+                let len = inner.metadata().map_or(0, |m| m.len());
+                println!("  inside: {:?} ({len} bytes)", inner.file_name());
+            }
+        }
+    }
 
     // Cleanup check: a deliberately failing run must not leak its emulator.
     assert!(
@@ -54,26 +81,26 @@ async fn double_launch_console_adopt_crash() {
     // A fresh backend (daemon restart) re-adopts the running emulator.
     let restarted = AospBackend::new();
     let adopted = restarted.adopt_running(&f.paths.avd_home()).await;
+    // By AVD and gRPC port, not pid: on Windows `start` records
+    // `emulator.exe`'s pid but the discovery file names the qemu child
+    // (ADR-0005 spike 2).
     let again = adopted
         .iter()
-        .find(|i| i.pid == inst.pid)
+        .find(|i| i.avd == f.spec.avd && i.grpc_port == inst.grpc_port)
         .expect("instance re-adopted");
     assert_eq!(again.grpc_port, inst.grpc_port);
     assert_eq!(again.grpc_token, inst.grpc_token);
     assert_eq!(again.adb_serial, inst.adb_serial);
     assert!(restarted.is_alive(again).await);
 
-    // Crash: kill -9 behind the backend's back.
+    // Crash: kill the whole tree behind the backend's back.
     let crash_dir = f.paths.device_logs(&f.spec.avd);
     let watcher = {
         let (inst, dir) = (inst.clone(), crash_dir.clone());
         tokio::spawn(async move { backend.crash_watch(&inst, &dir).await })
     };
     tokio::time::sleep(Duration::from_secs(1)).await;
-    std::process::Command::new("kill")
-        .args(["-9", &inst.pid.to_string()])
-        .status()
-        .unwrap();
+    terminate_tree(inst.pid, Kill::Hard);
     let report = tokio::time::timeout(Duration::from_secs(30), watcher)
         .await
         .unwrap()
@@ -82,7 +109,16 @@ async fn double_launch_console_adopt_crash() {
     assert_eq!(report.pid, inst.pid);
     let log = report.log.expect("crash log saved");
     let text = std::fs::read_to_string(&log).unwrap();
-    assert!(text.contains("reason: emulator was killed"), "{text}");
+    // A Unix signal has no exit code; a terminated Windows process has one.
+    if cfg!(windows) {
+        assert!(
+            text.contains("reason: emulator was killed")
+                || text.contains("reason: emulator exited with status"),
+            "{text}"
+        );
+    } else {
+        assert!(text.contains("reason: emulator was killed"), "{text}");
+    }
     assert!(text.contains("--- emulator log ---"));
     println!("crash report: {} ({})", report.reason, log.display());
 

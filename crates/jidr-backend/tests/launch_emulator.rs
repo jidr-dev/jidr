@@ -33,7 +33,10 @@ async fn boot_battery_stop_ramdisk_quickboot() {
             &Cancel::new(),
         )
         .await
-        .unwrap();
+        .unwrap_or_else(|e| {
+            jidr_backend::testing::print_log_tail(e.data.as_ref());
+            panic!("first boot failed: {e}")
+        });
     println!("first boot: {:.1} s", t.elapsed().as_secs_f64());
     assert_eq!(
         *stages.lock().unwrap(),
@@ -87,9 +90,12 @@ async fn boot_battery_stop_ramdisk_quickboot() {
         Some("emulated"),
         "camera option applied (R7)"
     );
+    // Canonical forms: the emulator may write the 8.3 temp path
+    // (`C:\Users\RUNNER~1\...`) or the long one on Windows.
+    let canonical = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| p.into());
     assert_eq!(
-        hw.get("disk.ramdisk.path"),
-        Some(custom.to_str().unwrap()),
+        hw.get("disk.ramdisk.path").map(canonical),
+        Some(std::fs::canonicalize(&custom).unwrap()),
         "emulator used our ramdisk"
     );
     backend.stop(&inst).await.unwrap();

@@ -28,6 +28,71 @@ use crate::{
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(90);
 /// How long a graceful shutdown (which saves the quick-boot snapshot) may take.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(120);
+/// The snapshot the emulator loads on a quick boot.
+const QUICK_BOOT_SNAPSHOT: &str = "default_boot";
+
+/// How `stop` ends the emulator.
+#[derive(Debug, PartialEq, Eq)]
+enum StopPlan {
+    /// The quick-boot snapshot is already saved: end the emulator without its
+    /// save-on-exit so it can't overwrite it.
+    SaveThenKill,
+    /// Ask the emulator to shut down and save on exit.
+    Graceful,
+}
+
+/// Whether `stop` saves the quick-boot snapshot over gRPC first (Windows only).
+fn quick_boot_save_over_grpc(os: &str) -> bool {
+    os == "windows"
+}
+
+/// Features turned off on `os` with `-feature -A,-B`.
+///
+/// Windows: the SDK's `advancedFeatures.ini` ships `QuickbootFileBacked = on`,
+/// which maps guest RAM to `default_boot/ram.img`. Killing the emulator leaves
+/// that file dirty (`ram.img.dirty`), and the next start fails with "Failed to
+/// load snapshot" and cold boots (W10b round 4). Named snapshots aren't
+/// file-backed and load fine, so the quick-boot snapshot is made a plain one.
+fn disabled_features(os: &str) -> &'static [&'static str] {
+    if os == "windows" {
+        &["QuickbootFileBacked"]
+    } else {
+        &[]
+    }
+}
+
+/// `extra` with `os`'s disabled features folded into its `-feature` list
+/// (the emulator takes one comma-separated list), or a new `-feature` pair.
+fn merge_features(os: &str, extra: &[String]) -> Vec<String> {
+    let mut args = extra.to_vec();
+    let mut off: Vec<String> = disabled_features(os)
+        .iter()
+        .map(|f| format!("-{f}"))
+        .collect();
+    if off.is_empty() {
+        return args;
+    }
+    match args.iter().position(|a| a == "-feature") {
+        Some(i) if i + 1 < args.len() => {
+            let present: Vec<&str> = args[i + 1].split(',').collect();
+            off.retain(|f| !present.contains(&f.as_str()));
+            if !off.is_empty() {
+                args[i + 1] = format!("{},{}", args[i + 1], off.join(","));
+            }
+        }
+        _ => args.extend(["-feature".into(), off.join(",")]),
+    }
+    args
+}
+
+/// The explicit save only replaces the graceful stop when it worked.
+fn stop_plan(os: &str, saved: bool) -> StopPlan {
+    if quick_boot_save_over_grpc(os) && saved {
+        StopPlan::SaveThenKill
+    } else {
+        StopPlan::Graceful
+    }
+}
 /// Once the guest powers off, the emulator keeps running: it starts a
 /// quick-boot save (VM state `SAVE_VM`) that never finishes, and may stop
 /// answering gRPC (and its console) altogether. Either counts as off; for
@@ -72,6 +137,10 @@ impl AospBackend {
 
     /// The emulator command line (without the binary).
     pub fn args(spec: &LaunchSpec, opts: &LaunchOptions, ports: Ports) -> Vec<String> {
+        Self::args_for_os(spec, opts, ports, std::env::consts::OS)
+    }
+
+    fn args_for_os(spec: &LaunchSpec, opts: &LaunchOptions, ports: Ports, os: &str) -> Vec<String> {
         let mut a: Vec<String> = [
             "-avd",
             &spec.avd,
@@ -120,7 +189,7 @@ impl AospBackend {
         if opts.writable_system {
             a.push("-writable-system".into());
         }
-        a.extend(opts.extra_args.iter().cloned());
+        a.extend(merge_features(os, &opts.extra_args));
         a
     }
 
@@ -444,6 +513,22 @@ impl Backend for AospBackend {
     }
 
     async fn stop(&self, instance: &InstanceInfo) -> JidrResult<()> {
+        // W10b on windows-2025: the emulator's own save-on-exit left a
+        // `default_boot` the next start couldn't load (and took 125 s). D29
+        // still wants the quick-boot snapshot saved, so on Windows save it over
+        // gRPC (as hibernate does) and end the emulator without its save.
+        let saved = quick_boot_save_over_grpc(std::env::consts::OS)
+            && self
+                .save_snapshot(instance, QUICK_BOOT_SNAPSHOT, Path::new(""))
+                .await
+                .is_ok();
+        if stop_plan(std::env::consts::OS, saved) == StopPlan::SaveThenKill {
+            return self.stop_without_save(instance).await;
+        }
+        // On Windows `instance.pid` is the launcher and QEMU its child: the
+        // stop isn't done until every process of the tree is gone. Record the
+        // tree before the shutdown request, since the launcher may exit early.
+        let tree = process_tree(instance.pid).await;
         let graceful = match grpc::connect(instance).await {
             Ok((mut c, _)) => c
                 .set_vm_state(VmRunState {
@@ -453,7 +538,16 @@ impl Backend for AospBackend {
                 .is_ok(),
             Err(_) => false,
         };
-        if !(graceful && self.wait_exit(instance, SHUTDOWN_TIMEOUT).await) {
+        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+        let exited = graceful
+            && self.wait_exit(instance, SHUTDOWN_TIMEOUT).await
+            && wait_all_gone(
+                &tree,
+                deadline.saturating_duration_since(Instant::now()),
+                process_alive,
+            )
+            .await;
+        if !exited {
             // Then the console's `kill`, which ends QEMU from the inside
             // (Windows has no SIGTERM), then the process tree.
             let console = console_kill(instance).await;
@@ -463,9 +557,13 @@ impl Backend for AospBackend {
                 console,
                 "emulator did not shut down; killing"
             );
-            if !(console && self.wait_exit(instance, KILL_WAIT).await) {
-                kill_tree(instance.pid).await;
+            if !(console
+                && self.wait_exit(instance, KILL_WAIT).await
+                && wait_all_gone(&tree, KILL_WAIT, process_alive).await)
+            {
+                kill_all(instance.pid, &tree).await;
                 self.wait_exit(instance, KILL_WAIT).await;
+                wait_all_gone(&tree, KILL_WAIT, process_alive).await;
             }
         }
         if !instance.ports().auto_discovered() {
@@ -529,8 +627,10 @@ impl Backend for AospBackend {
         }
         // The launcher's QEMU child first: killing only the launcher would
         // orphan it.
-        kill_tree(instance.pid).await;
+        let tree = process_tree(instance.pid).await;
+        kill_all(instance.pid, &tree).await;
         self.wait_exit(instance, Duration::from_secs(10)).await;
+        wait_all_gone(&tree, KILL_WAIT, process_alive).await;
         self.exits
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -681,9 +781,57 @@ pub async fn process_alive(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
+/// `pid` and its descendants; just `[pid]` if the lookup fails.
+async fn process_tree(pid: u32) -> Vec<u32> {
+    tokio::task::spawn_blocking(move || process::tree(pid))
+        .await
+        .unwrap_or_else(|_| vec![pid])
+}
+
 /// Kills `pid`'s children, then `pid`.
 async fn kill_tree(pid: u32) {
     let _ = tokio::task::spawn_blocking(move || process::terminate_tree(pid, Kill::Hard)).await;
+}
+
+/// Kills `pid`'s children, then `pid`, then any process of `tree` still
+/// alive (the QEMU child outlives a launcher that already exited).
+async fn kill_all(pid: u32, tree: &[u32]) {
+    let tree = tree.to_vec();
+    let _ = tokio::task::spawn_blocking(move || {
+        process::terminate_tree(pid, Kill::Hard);
+        for p in tree.into_iter().rev() {
+            if process::alive(p) {
+                process::terminate_tree(p, Kill::Hard);
+            }
+        }
+    })
+    .await;
+}
+
+/// Waits until none of `pids` is alive; false if some still are after
+/// `within`. `alive` says whether a pid still runs.
+async fn wait_all_gone<F, Fut>(pids: &[u32], within: Duration, alive: F) -> bool
+where
+    F: Fn(u32) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = Instant::now() + within;
+    loop {
+        let mut any = false;
+        for &p in pids {
+            if alive(p).await {
+                any = true;
+                break;
+            }
+        }
+        if !any {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// Sends `kill` to the emulator's console; true if it was sent.
@@ -758,6 +906,49 @@ mod tests {
     use serde_json::json;
     use std::path::PathBuf;
 
+    #[test]
+    fn stop_saves_quick_boot_over_grpc_only_on_windows() {
+        // W10b: Windows' save-on-exit left an unloadable default_boot.
+        assert!(quick_boot_save_over_grpc("windows"));
+        assert!(!quick_boot_save_over_grpc("macos"));
+        assert!(!quick_boot_save_over_grpc("linux"));
+        assert_eq!(stop_plan("windows", true), StopPlan::SaveThenKill);
+        assert_eq!(stop_plan("windows", false), StopPlan::Graceful);
+        assert_eq!(stop_plan("macos", true), StopPlan::Graceful);
+        assert_eq!(stop_plan("linux", false), StopPlan::Graceful);
+    }
+
+    #[test]
+    fn windows_turns_off_file_backed_quick_boot() {
+        let ports = Ports {
+            console: 5556,
+            adb: 5557,
+            grpc: 9000,
+        };
+        let line = |os: &str, extra: &[&str]| {
+            let opts = LaunchOptions {
+                extra_args: extra.iter().map(|s| s.to_string()).collect(),
+                ..LaunchOptions::default()
+            };
+            AospBackend::args_for_os(&spec(), &opts, ports, os).join(" ")
+        };
+        assert!(line("windows", &[]).ends_with("-feature -QuickbootFileBacked"));
+        assert!(!line("macos", &[]).contains("-feature"));
+        assert!(!line("linux", &[]).contains("-feature"));
+        // One list, not a second `-feature` (regression: root modes pass one).
+        let root = ["-feature", "-SystemAsRoot"];
+        let w = line("windows", &root);
+        assert!(
+            w.ends_with("-feature -SystemAsRoot,-QuickbootFileBacked"),
+            "{w}"
+        );
+        assert_eq!(w.matches("-feature").count(), 1, "{w}");
+        assert!(line("macos", &root).ends_with("-feature -SystemAsRoot"));
+        // Already off: not repeated.
+        let twice = ["-feature", "-QuickbootFileBacked"];
+        assert!(line("windows", &twice).ends_with("-feature -QuickbootFileBacked"));
+    }
+
     fn spec() -> LaunchSpec {
         LaunchSpec {
             avd: "dev1".into(),
@@ -770,6 +961,34 @@ mod tests {
         }
     }
 
+    /// The launcher (pid 1) is gone but its QEMU child (pid 2) lives on:
+    /// the stop must keep waiting until the child is gone too.
+    #[tokio::test]
+    async fn wait_all_gone_waits_for_a_child_outliving_the_launcher() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let child_alive = Arc::new(AtomicBool::new(true));
+        let flag = child_alive.clone();
+        let alive = move |pid: u32| {
+            let flag = flag.clone();
+            async move { pid == 2 && flag.load(Ordering::SeqCst) }
+        };
+        // Still alive after the wait: reported as not gone.
+        assert!(!wait_all_gone(&[1, 2], Duration::from_millis(250), &alive).await);
+        // The child exits while we wait: reported as gone.
+        let flag = child_alive.clone();
+        tokio::spawn(async move {
+            sleep(Duration::from_millis(300)).await;
+            flag.store(false, Ordering::SeqCst);
+        });
+        assert!(wait_all_gone(&[1, 2], Duration::from_secs(10), &alive).await);
+    }
+
+    #[tokio::test]
+    async fn wait_all_gone_returns_at_once_when_nothing_runs() {
+        assert!(wait_all_gone(&[1, 2], Duration::ZERO, |_| async { false }).await);
+        assert!(wait_all_gone(&[], Duration::ZERO, |_| async { true }).await);
+    }
+
     #[test]
     fn args_cover_every_option() {
         let ports = Ports {
@@ -777,7 +996,8 @@ mod tests {
             adb: 5557,
             grpc: 9000,
         };
-        let base = AospBackend::args(&spec(), &LaunchOptions::default(), ports).join(" ");
+        let base =
+            AospBackend::args_for_os(&spec(), &LaunchOptions::default(), ports, "linux").join(" ");
         assert!(base.starts_with(
             "-avd dev1 -sysdir /jidr/sdk/system-images/android-35/google_apis/arm64-v8a -no-window -no-boot-anim -grpc-use-token -grpc 9000 -port 5556 -gpu "
         ));
@@ -802,7 +1022,7 @@ mod tests {
             camera_back: Some("webcam0".into()),
             camera_front: Some("emulated".into()),
         };
-        let all = AospBackend::args(&spec(), &opts, ports).join(" ");
+        let all = AospBackend::args_for_os(&spec(), &opts, ports, "linux").join(" ");
         for want in [
             "-gpu swiftshader",
             "-no-snapshot-load",

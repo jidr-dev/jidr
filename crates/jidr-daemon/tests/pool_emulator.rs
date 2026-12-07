@@ -20,19 +20,10 @@ fn booted(info: &Value) -> bool {
         .unwrap_or(false)
 }
 
-/// Running emulator processes for `avd` (`-avd <avd>` in the command line).
+/// Running emulator processes for `avd` (`-avd <avd>` in the command line),
+/// from the portable process list.
 fn emulators_of(avd: &str) -> usize {
-    let out = Command::new("ps")
-        .args(["-axo", "command="])
-        .output()
-        .unwrap();
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter(|l| {
-            let a: Vec<&str> = l.split_whitespace().collect();
-            a.windows(2).any(|w| w[0] == "-avd" && w[1] == avd)
-        })
-        .count()
+    jidr_backend::testing::emulator_pids(avd).len()
 }
 
 #[tokio::test(flavor = "multi_thread")]

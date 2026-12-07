@@ -92,14 +92,17 @@ impl Env {
             .await
             .unwrap();
         let t = Instant::now();
-        client
+        if let Err(e) = client
             .run(
                 "device.start",
                 json!({ "device": name, "cold_boot": true }),
                 |_| {},
             )
             .await
-            .unwrap();
+        {
+            jidr_backend::testing::print_log_tail(e.data.as_ref());
+            panic!("device.start failed: {e}");
+        }
         println!("{name}: booted in {:.1} s", t.elapsed().as_secs_f64());
         let info: ConnectInfo = client
             .call_as("device.connect_info", json!({ "device": name }))
