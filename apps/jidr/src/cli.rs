@@ -327,6 +327,16 @@ pub enum RemoteCmd {
     Rm { name: String },
     /// Connect to a host and report its version, devices and RAM budget.
     Test { name: String },
+    /// Reach an emulator on a host with the adb on this computer: listens on
+    /// 127.0.0.1, runs `adb connect` to it and stops (`adb disconnect`) on
+    /// Ctrl-C.
+    Adb {
+        /// `<host>/<device>` (a plain device name with `--host`).
+        device: String,
+        /// The local port to listen on (default: a free one outside 5555-5585).
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+        port: Option<u16>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -1346,6 +1356,9 @@ impl Cmd {
                 SyncCmd::List { device } => device.as_mut(),
                 SyncCmd::Stop { .. } => None,
             },
+            Cmd::Remote {
+                cmd: RemoteCmd::Adb { device, .. },
+            } => Some(device),
             Cmd::Phone { cmd } => cmd.phone_mut(),
             Cmd::Sim { cmd } => cmd.sim_mut(),
             Cmd::Root { cmd } => match cmd {

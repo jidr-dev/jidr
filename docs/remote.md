@@ -141,6 +141,15 @@ jidr --host mini sim list
 jidr --host mini sim screenshot <udid> -o shot.png
 ```
 
+To use the adb on your laptop (Android Studio, `adb install`, `adb logcat`) with an emulator on the server, forward its adb port and leave the command running:
+
+```bash
+jidr remote adb mini/Pixel                       # mini/Pixel is at 127.0.0.1:50123 (adb -s 127.0.0.1:50123 …)
+adb -s 127.0.0.1:50123 logcat                    # from another terminal
+```
+
+It listens on `127.0.0.1` only, on a free port outside 5555-5585 unless you give `--port`, and runs `adb connect` for you when it finds an adb (Jidr's SDK, Android Studio's, then `PATH`). Ctrl-C disconnects and stops the forward. Without an adb it prints the `adb connect` line to run.
+
 Files you name move for you: an input file is uploaded and removed after the command, and an output file is downloaded to the path you gave. Which commands do this, and the limits (a file is sent again each time; a folder is refused except for `sim install`), are in [cli.md](cli.md#remote-hosts).
 
 ## Using a server from an AI agent
@@ -154,7 +163,7 @@ Phase 1 is the CLI and MCP only:
 - **No desktop app.** Jidr.app doesn't show remote hosts or their devices yet (phase 2, [#140](https://github.com/jidr-dev/jidr/issues/140)). There is no remote video stream, so there is no remote player.
 - **No interactive shells.** `jidr phone shell` without a command and `jidr sync …` are not available on a host (exit 2); give `phone shell` a command to run.
 - **No synced folders.** `jidr sync` doesn't run on a remote host.
-- **No adb forwarding.** There is no `jidr remote adb`, so a tool on your laptop can't reach the server's adb or emulator ports through Jidr yet.
+- **adb forwarding is for emulators.** `jidr remote adb` reaches a running emulator's adb port, not its console or gRPC ports, and not a USB phone (use `jidr phone shell` for a phone).
 - **One host per MCP server.** `jidr mcp --host` serves one host; there is no multi-host MCP and no placement across hosts.
 - **Folders.** Pulling a folder from a device is not supported on a host, and `push` of a folder is refused.
 - **Windows clients are untested** and have no connection sharing; Windows can't be a server.
