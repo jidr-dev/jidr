@@ -1,9 +1,10 @@
 //! Auto-hibernate (D42, Phase 13c): a running device with no Jidr command
 //! for it (CLI, GUI, MCP all go through the daemon) and no player attached
 //! for N minutes is hibernated. Off by default; set globally
-//! (`auto_hibernate_minutes`) or per device. adb use that bypasses the
-//! daemon isn't seen.
+//! (`auto_hibernate_minutes`) or per device. An open `stream.open` stream
+//! counts as activity; adb use that bypasses the daemon isn't seen.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use jidr_core::DeviceStatus;
@@ -15,6 +16,36 @@ use crate::state::{State, lock};
 
 /// How often the daemon checks for idle devices.
 pub const CHECK_EVERY: Duration = Duration::from_secs(60);
+
+/// One open `stream.open` stream on a device. While it lives the device
+/// isn't idle; when it drops the idle timer restarts.
+#[derive(Debug)]
+pub(crate) struct OpenStream {
+    state: Arc<State>,
+    id: Uuid,
+}
+
+impl OpenStream {
+    pub(crate) fn new(state: Arc<State>, id: Uuid) -> Self {
+        *lock(&state.open_streams).entry(id).or_default() += 1;
+        Self { state, id }
+    }
+}
+
+impl Drop for OpenStream {
+    fn drop(&mut self) {
+        {
+            let mut open = lock(&self.state.open_streams);
+            if let Some(n) = open.get_mut(&self.id) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    open.remove(&self.id);
+                }
+            }
+        }
+        self.state.touch(self.id);
+    }
+}
 
 /// A running device and how long it has been idle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
@@ -72,6 +103,11 @@ impl State {
                 || !matches!(d.status, DeviceStatus::Running)
                 || self.idle_for(d.id, now) < Duration::from_secs(u64::from(minutes) * 60)
             {
+                continue;
+            }
+            if lock(&self.open_streams).contains_key(&d.id) {
+                // An adb pipe or a shell is open through the daemon.
+                lock(&self.activity).insert(d.id, now);
                 continue;
             }
             if self.backend.has_clients(&info).await {

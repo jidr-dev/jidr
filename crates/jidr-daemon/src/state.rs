@@ -77,6 +77,9 @@ pub struct State {
     budget_gate: Mutex<()>,
     /// When each running device last saw activity (auto-hibernate).
     pub(crate) activity: Mutex<HashMap<Uuid, std::time::Instant>>,
+    /// Open `stream.open` streams per device: auto-hibernate treats one as
+    /// an attached client.
+    pub(crate) open_streams: Mutex<HashMap<Uuid, usize>>,
     /// Pool leases (D42, Phase 13d).
     pub(crate) leases: Mutex<crate::leases::Leases>,
     /// Running devices launched from a named snapshot (`-no-snapshot-save`):
@@ -160,6 +163,7 @@ impl State {
             footprints: Mutex::new(HashMap::new()),
             budget_gate: Mutex::new(()),
             activity: Mutex::new(HashMap::new()),
+            open_streams: Mutex::new(HashMap::new()),
             leases: Mutex::new(crate::leases::Leases::default()),
             resumed: Mutex::new(std::collections::HashSet::new()),
             sims,

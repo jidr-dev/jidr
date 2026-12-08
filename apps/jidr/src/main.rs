@@ -3,12 +3,14 @@
 mod cli;
 mod dial;
 mod doctor;
+mod forward;
 mod output;
 mod phone;
 mod remote;
 mod server;
 mod shell;
 mod sim;
+mod term;
 mod uninstall;
 
 use std::io::{BufRead, IsTerminal, Write};
@@ -20,8 +22,8 @@ use std::time::Duration;
 use clap::{CommandFactory, Parser};
 use cli::{
     AudioCmd, BaseCmd, CacheCmd, CertCmd, Cli, Cmd, DaemonCmd, DeviceCmd, FingerCmd, GamepadCmd,
-    Hardware, ImageCmd, InputCmd, JobsCmd, NetworkCmd, PoolCmd, ProfileCmd, ProxyCmd, RootCmd,
-    SdkCmd, Selection, ServerCmd, SettingsCmd, SnapshotCmd, SyncCmd,
+    Hardware, ImageCmd, InputCmd, JobsCmd, NetworkCmd, PoolCmd, ProfileCmd, ProxyCmd, RemoteCmd,
+    RootCmd, SdkCmd, Selection, ServerCmd, SettingsCmd, SnapshotCmd, SyncCmd,
 };
 use jidr_client::{Client, SpawnOptions};
 use jidr_core::{ErrorCode, JidrError, JidrPaths, JidrResult, Job, JobState};
@@ -506,6 +508,14 @@ async fn run(mut cli: Cli, out: Out) -> JidrResult<()> {
         let opts = jidr_mcp::McpOptions { allow_destructive };
         return jidr_mcp::serve_stdio(client, opts).await;
     }
+    // Needs the connection itself (it opens a stream per adb connection).
+    if let Cmd::Remote {
+        cmd: RemoteCmd::Adb { device, port },
+    } = &cli.cmd
+        && let Some(host) = &host
+    {
+        return forward::run(client, &paths, out, host, device, *port).await;
+    }
     dispatch(&client, cli.cmd, out).await
 }
 
@@ -528,7 +538,9 @@ async fn before_connect(paths: &JidrPaths, cmd: &Cmd, out: Out) -> JidrResult<bo
         out.ok(&json!({ "stopped": true }), |_| "Daemon stopped.".into());
         return Ok(true);
     }
-    if let Cmd::Remote { cmd } = cmd {
+    if let Cmd::Remote { cmd } = cmd
+        && !matches!(cmd, RemoteCmd::Adb { .. })
+    {
         remote::run(paths, cmd, out).await?;
         return Ok(true);
     }
@@ -731,10 +743,33 @@ async fn first_copy(
         .unwrap_or(started))
 }
 
+/// Whether `cmd` on `c` is an interactive shell on a remote host. It takes
+/// over the terminal and ends the process with the shell's code, so it can't
+/// run inside `jidr shell`.
+pub(crate) fn is_interactive_remote_shell(c: &Client, cmd: &Cmd) -> bool {
+    c.is_remote()
+        && match cmd {
+            Cmd::Device {
+                cmd: DeviceCmd::Shell { command, .. },
+            }
+            | Cmd::Phone {
+                cmd: cli::PhoneCmd::Shell { command, .. },
+            } => command.is_empty(),
+            _ => false,
+        }
+}
+
 /// Runs a command that needs the daemon over an open connection (the CLI's
 /// one-shot path and every line of `jidr shell`).
 async fn dispatch(c: &Client, cmd: Cmd, out: Out) -> JidrResult<()> {
     match cmd {
+        Cmd::Remote {
+            cmd: RemoteCmd::Adb { .. },
+        } => {
+            return Err(JidrError::usage(
+                "`remote adb` can't run inside `jidr shell`; run it in a terminal",
+            ));
+        }
         Cmd::Completions { .. }
         | Cmd::Remote { .. }
         | Cmd::Doctor
@@ -1389,6 +1424,11 @@ async fn dispatch(c: &Client, cmd: Cmd, out: Out) -> JidrResult<()> {
             let v = c.call("commands.list", json!({})).await?;
             out.ok(&v, output::commands);
         }
+        Cmd::Call { method, .. } if method == "stream.open" => {
+            return Err(JidrError::usage(
+                "`stream.open` turns the connection into a byte stream, so `call` can't run it; use `jidr device shell`, `jidr phone shell` or `jidr remote adb`",
+            ));
+        }
         Cmd::Call { method, params } => {
             let params: Value = match params {
                 Some(p) => serde_json::from_str(&p)
@@ -1621,6 +1661,9 @@ async fn device(c: &Client, out: Out, cmd: DeviceCmd) -> JidrResult<()> {
                 .call("device.connect_info", json!({ "device": device }))
                 .await?;
             out.ok(&v, output::pretty);
+        }
+        DeviceCmd::Shell { device, command } => {
+            phone::device_shell(c, out, device, command).await?;
         }
     }
     Ok(())

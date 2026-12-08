@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use jidr_core::rpc::{EVENT_METHOD, Event, HelloResult, PROTOCOL_VERSION, Response, RpcError};
+use jidr_core::stream::StreamOpenParams;
 use jidr_core::{Endpoint, ErrorCode, JidrError, JidrPaths, JidrResult, Job, JobState, ResultExt};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -30,6 +31,7 @@ pub mod files;
 pub mod hosts;
 pub mod resolve;
 pub mod ssh;
+pub mod stream;
 pub mod transport;
 
 /// The client version sent in `hello`; must equal the daemon's.
@@ -39,8 +41,8 @@ const SPAWN_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The first release that has each command a remote server may lack, for
 /// [`Client::require_command`]. Commands older than D53 are not listed.
-/// `transfer.*` and `simulator.renew` landed after v0.11.0, so they name the
-/// release after it.
+/// `transfer.*`, `simulator.renew` and `stream.open` landed after v0.11.0, so
+/// they name the release after it.
 const FIRST_RELEASE: &[(&str, &str)] = &[
     ("input.tap", "0.11.0"),
     ("input.swipe", "0.11.0"),
@@ -54,6 +56,7 @@ const FIRST_RELEASE: &[(&str, &str)] = &[
     ("transfer.read", "0.12.0"),
     ("transfer.list", "0.12.0"),
     ("transfer.delete", "0.12.0"),
+    ("stream.open", "0.12.0"),
 ];
 
 /// The release that first had `command`, when the table knows it.
@@ -62,6 +65,30 @@ pub fn first_release(command: &str) -> Option<&'static str> {
         .iter()
         .find(|(c, _)| *c == command)
         .map(|(_, v)| *v)
+}
+
+/// What a daemon answers to a method it doesn't have (`unknown method …`).
+fn is_unknown_method(e: &JidrError) -> bool {
+    e.code == ErrorCode::Usage && e.message.starts_with("unknown method ")
+}
+
+/// The `daemon_stale` error for a server (running jidr `server`) that lacks
+/// `command`, saying which release adds it when the table knows.
+fn command_missing(server: &str, command: &str) -> JidrError {
+    let needs = first_release(command);
+    let message = match needs {
+        Some(v) => format!(
+            "the server runs jidr {server} and has no '{command}'; it needs jidr {v} or later"
+        ),
+        None => format!("the server runs jidr {server} and has no command '{command}'"),
+    };
+    JidrError::new(ErrorCode::DaemonStale, message).with_data(json!({
+        "remote": true,
+        "server_too_old": true,
+        "command": command,
+        "server_version": server,
+        "needs_version": needs,
+    }))
 }
 
 type Pending = Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Response>>>>;
@@ -161,6 +188,25 @@ pub struct Client {
     subs: Subscriptions,
     /// What `files` caches for this connection.
     files: files::FileState,
+    /// How this client connected, for [`open_stream`](Self::open_stream).
+    origin: Origin,
+}
+
+/// How a client reached its daemon: what a stream's own connection repeats.
+#[derive(Clone)]
+enum Origin {
+    Local {
+        endpoint: Endpoint,
+        client: String,
+    },
+    Remote {
+        // Boxed: on Windows `Local` is far smaller (clippy::large_enum_variant).
+        paths: Box<JidrPaths>,
+        name: String,
+        target: hosts::SshTarget,
+        client: String,
+        opts: ssh::SshOptions,
+    },
 }
 
 impl std::fmt::Debug for Client {
@@ -352,7 +398,11 @@ impl Client {
         })?;
         let (events, _) = broadcast::channel(1024);
         let (r, w, hello) = Self::hello(r, w, client, false, &events).await?;
-        Ok(Self::start(r, w, hello, events, None))
+        let origin = Origin::Local {
+            endpoint: endpoint.clone(),
+            client: client.to_owned(),
+        };
+        Ok(Self::start(r, w, hello, events, None, origin))
     }
 
     /// Connects to the host `name` from `hosts.json` through `ssh ... jidr
@@ -382,6 +432,13 @@ impl Client {
             Err(e) if ssh::is_old_hello(&e) => return Err(ssh::server_too_old(name)),
             Err(e) => return Err(ssh.explain(e).await),
         };
+        let origin = Origin::Remote {
+            paths: Box::new(paths.clone()),
+            name: name.to_owned(),
+            target: target.clone(),
+            client: client.to_owned(),
+            opts: opts.clone(),
+        };
         let setup = RemoteSetup {
             paths: paths.clone(),
             name: name.to_owned(),
@@ -390,7 +447,7 @@ impl Client {
             opts: opts.clone(),
             ssh,
         };
-        Ok(Self::start(r, w, hello, events, Some(setup)))
+        Ok(Self::start(r, w, hello, events, Some(setup), origin))
     }
 
     /// Says `hello` on a fresh connection.
@@ -416,6 +473,7 @@ impl Client {
         hello: HelloResult,
         events: broadcast::Sender<Event>,
         remote: Option<RemoteSetup>,
+        origin: Origin,
     ) -> Self {
         let pending: Pending = Arc::default();
         let writer: SharedWriter = Arc::new(Mutex::new(w));
@@ -466,7 +524,53 @@ impl Client {
             wait,
             subs,
             files: files::FileState::default(),
+            origin,
         }
+    }
+
+    /// Opens a stream (`stream.open`, D53) on a new connection to the daemon
+    /// this client talks to: the same endpoint, or for a remote host one more
+    /// `ssh ... jidr daemon dial` (a channel of the shared `ControlMaster`).
+    /// The stream never reconnects; this client's own connection is not used
+    /// and keeps answering calls. A refused `stream.open` comes back typed
+    /// (`not_found` for a stopped device, `usage` for bad params).
+    pub async fn open_stream(&self, params: StreamOpenParams) -> JidrResult<stream::Stream> {
+        let (events, _) = broadcast::channel(1);
+        let params = serde_json::to_value(params).ctx(ErrorCode::Unexpected, "encoding params")?;
+        let (hold, host, server, (mut r, mut w)) = match &self.origin {
+            Origin::Local { endpoint, client } => {
+                let (r, w) = transport::connect(endpoint).await.map_err(|e| {
+                    JidrError::unexpected(format!("no Jidr daemon at {endpoint}: {e}"))
+                })?;
+                let (r, w, _) = Self::hello(r, w, client, false, &events).await?;
+                (None, None, None, (r, w))
+            }
+            Origin::Remote {
+                paths,
+                name,
+                target,
+                client,
+                opts,
+            } => {
+                let (ssh, r, w) = ssh::Ssh::spawn(paths, name, target, opts)?;
+                match Self::hello(r, w, client, true, &events).await {
+                    Ok((r, w, hello)) => (Some(ssh), Some(name.clone()), Some(hello), (r, w)),
+                    Err(e) if ssh::is_old_hello(&e) => return Err(ssh::server_too_old(name)),
+                    Err(e) => return Err(ssh.explain(e).await),
+                }
+            }
+        };
+        let opened = exchange(&mut r, &mut w, 2, "stream.open", params, &events)
+            .await
+            .map_err(|e| match &server {
+                // A server older than D53's streams doesn't know the method.
+                Some(hello) if is_unknown_method(&e) => {
+                    command_missing(&hello.version, "stream.open")
+                }
+                _ => e,
+            })?;
+        let info = serde_json::from_value(opened).ctx(ErrorCode::Unexpected, "bad stream.open")?;
+        Ok(stream::Stream::new(info, r, w, host, hold))
     }
 
     /// Whether this is a connection to a remote host (`connect_host`), whose
@@ -620,22 +724,7 @@ impl Client {
         if has {
             return Ok(());
         }
-        let server = &self.hello.version;
-        let needs = first_release(command);
-        let message = match needs {
-            Some(v) => format!(
-                "the server runs jidr {server} and has no '{command}'; it needs jidr {v} or later"
-            ),
-            None => format!("the server runs jidr {server} and has no command '{command}'"),
-        };
-        Err(
-            JidrError::new(ErrorCode::DaemonStale, message).with_data(json!({
-                "remote": true,
-                "command": command,
-                "server_version": server,
-                "needs_version": needs,
-            })),
-        )
+        Err(command_missing(&self.hello.version, command))
     }
 
     /// Typed call.
