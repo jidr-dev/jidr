@@ -39,7 +39,19 @@ pub async fn status(c: &Client) -> JidrResult<Value> {
         .await
         .ok()
         .and_then(|v| v.as_array().map(Vec::len));
-    Ok(report(&daemon, &sdk, &budget, xcode, paired))
+    let mut r = report(&daemon, &sdk, &budget, xcode, paired);
+    // A server daemon that isn't accepting may still be trying the address
+    // in its `listen.json` (D57), as `jidr server listen` shows.
+    r["listen_trying"] = if daemon["server"] == true && daemon["listen"].is_null() {
+        c.call("server.listen", json!({}))
+            .await
+            .ok()
+            .filter(|v| v["listening"] == false)
+            .map_or(Value::Null, |v| v["addr"].clone())
+    } else {
+        Value::Null
+    };
+    Ok(r)
 }
 
 /// Puts the daemon's answers into the report. `xcode` is `None` off macOS,
@@ -232,7 +244,10 @@ pub fn text(r: &Value) -> String {
                 "TLS listener: {addr} (key {})",
                 r["listen"]["pin"].as_str().unwrap_or("?")
             ),
-            None => "TLS listener: off".to_owned(),
+            None => match r["listen_trying"].as_str() {
+                Some(addr) => format!("TLS listener: not accepting yet (retrying {addr})"),
+                None => "TLS listener: off".to_owned(),
+            },
         });
     }
     if let Some(n) = r["paired_clients"].as_u64() {
@@ -1018,6 +1033,23 @@ mod tests {
             "{t}"
         );
         assert!(t.contains("Paired clients: 3"), "{t}");
+    }
+
+    #[test]
+    fn status_shows_an_address_the_daemon_keeps_trying() {
+        let mut r = report(
+            &daemon("linux", true, Value::Null),
+            &sdk(true),
+            &json!({}),
+            None,
+            None,
+        );
+        r["listen_trying"] = json!("100.64.0.5:7444");
+        let t = text(&r);
+        assert!(
+            t.contains("TLS listener: not accepting yet (retrying 100.64.0.5:7444)"),
+            "{t}"
+        );
     }
 
     #[test]

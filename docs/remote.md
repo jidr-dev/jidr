@@ -13,7 +13,7 @@ The server runs one Jidr daemon that owns its devices. Your laptop never talks t
 ## Prerequisites
 
 - A server: a Linux machine with KVM, or a Mac, with `jidr` installed and set up as below. Android emulators need a hypervisor; iOS simulators need a Mac with Xcode.
-- A client: your Mac or Linux machine with `jidr` and a working `ssh`. Windows clients are untested.
+- A client: your Mac, Linux or Windows machine with `jidr` and a working `ssh`. Windows clients' tests run on Linux and macOS only (see [What doesn't work yet](#what-doesnt-work-yet)).
 - `ssh` access from the client to the server with a key (it never asks for a password), and `jidr` on the server's non-interactive `PATH`.
 - Both sides on the same release, or close to it; a mismatch fails with a message that says which side to upgrade.
 
@@ -176,7 +176,13 @@ jidr server status                           # also shows the listener and how m
 jidr server listen --off                     # stop accepting; open connections stay until they close
 ```
 
-The address is saved, so the listener comes back when the daemon restarts. The server's key is made the first time (`tls/server.key` in Jidr's data folder, mode 0600). `0.0.0.0` and `::` (every interface) work but print a warning; never forward the port to the internet. `listen`, `pair` and `clients` act on the server you run them on and refuse `--host`.
+The address is saved, so the listener comes back when the daemon restarts (with port 0, the port it picked is saved). The server's key is made the first time (`tls/server.key` in Jidr's data folder, mode 0600). `0.0.0.0` and `::` (every interface) work but print a warning; never forward the port to the internet. `listen`, `pair` and `clients` act on the server you run them on and refuse `--host`.
+
+A host firewall can drop the port while `jidr server listen` says it listens; clients then get `unreachable` or a handshake timeout. Let it in on the VPN interface only:
+
+- Fedora or RHEL (`firewalld`): `sudo firewall-cmd --permanent --zone=<the tailscale0 interface's zone> --add-port=7444/tcp`, then `sudo firewall-cmd --reload`.
+- Ubuntu with `ufw` on: `sudo ufw allow in on tailscale0 to any port 7444 proto tcp`.
+- macOS with the Application Firewall on: allow `jidr` under System Settings > Network > Firewall > Options. A server nobody is logged in to never shows the prompt, so add it by hand.
 
 ### Pairing a client
 
@@ -193,7 +199,7 @@ jidr server pair --name laptop
 
 Run the printed line on the client. It connects to the address, checks that the server's key is the one the token names (so a machine in the middle can't pose as the server), sends the token's secret, saves the host with the server key's pin, and then runs the same check as `jidr remote test`. The token works once and expires after 10 minutes (`--ttl 30m`, at most an hour). If the listener is on `0.0.0.0`, give `--address` the address clients dial. `--name` names the client on the server; without it the client's `--as <name>` is used, else `client-<8 hex of its key>`. The name `mini` in the printed line is only the server's own host name: pick any name for the host on the client.
 
-The client's key is made on first use (`tls/client.key` in its data folder, mode 0600), one per install, and used for every `jidr://` host. Then:
+The client's key is made on first use (`tls/client.key` in its data folder, mode 0600 on Linux and macOS; on Windows it relies on your user profile folder's permissions and isn't checked), one per install, and used for every `jidr://` host. Then:
 
 ```bash
 jidr remote ls                               # TRANSPORT tls
@@ -208,7 +214,7 @@ jidr server clients                          # name, key, paired, last seen, con
 jidr server clients rm laptop                # unpair it and close its connections now
 ```
 
-A removed client's next command fails with "this client's key is not paired with the server" (exit 2). To pair it again, make a new token, and on the client `jidr remote rm mini` and `jidr remote add … --pair <token>`. If you only removed the host on the client, the server still trusts its key and `remote add --pair` says so: remove the client on the server first.
+A removed client's next command fails with "this client's key is not paired with the server" (exit 2). To pair it again, make a new token, and on the client `jidr remote rm mini` and `jidr remote add … --pair <token>`. If you only removed the host on the client (or a pairing's check failed before the host was saved), the server still trusts its key: `remote add … --pair <token>` with a new token adds the host again, the client keeps its name on the server, and the token stays unused until it expires.
 
 ### What a paired client may do
 
@@ -220,8 +226,8 @@ Exactly what an `ssh` client with the `authorized_keys` line above may do. Its c
 - **Pairing:** the token holds the server key's hash and a 128-bit secret, so the client checks the server before it sends the secret, and the secret can't be guessed. A leaked token works once and for at most an hour; `jidr server clients` shows every pairing.
 - **A lost laptop:** `jidr server clients rm <name>` removes its key and closes its connections at once.
 - **An agent on the server:** `jidr mcp` refuses every `server.*` command without `--allow-destructive`, so a local agent can't open the listener or mint tokens.
-- **Before pairing:** at most 8 handshakes or unpaired connections at once, 10 s each to finish the handshake and to pair, and lines of at most 4 KiB; at most 8 tokens wait at once.
-- **Key files:** both keys are mode 0600 in Jidr's data folder and are not encrypted: anyone who can read them can already run `jidr` as that user.
+- **Before pairing:** at most 8 handshakes at once, each with 10 s to finish; at most 8 unpaired connections, each with 10 s to pair and lines of at most 4 KiB (a ninth is closed at once, so they can't keep paired clients out); at most 8 tokens wait at once.
+- **Key files:** both keys are mode 0600 in Jidr's data folder (a Windows client's key relies on the user profile folder's permissions instead) and are not encrypted: anyone who can read them can already run `jidr` as that user.
 - **Not covered:** someone who already runs code as the server's user (they have the daemon's socket), and floods of connections (use a VPN address).
 
 The protocol details are under "TLS listener" in [control-protocol.md](control-protocol.md).
@@ -236,7 +242,7 @@ What is not there yet (the CLI and MCP only; no desktop app):
 - **adb forwarding is for emulators.** `jidr remote adb` reaches a running emulator's adb port, not its console or gRPC ports, and not a USB phone (use `jidr phone shell` for a phone).
 - **One host per MCP server.** `jidr mcp --host` serves one host; there is no multi-host MCP and no placement across hosts.
 - **Folders.** Pulling a folder from a device is not supported on a host, and `push` of a folder is refused.
-- **Windows clients are untested** and have no connection sharing; Windows can't be a server.
+- **Windows clients are supported, but their tests run on Linux and macOS only:** the test servers (a fake `ssh` and the TLS listener) need a Unix host, so no CI job connects a Windows client to a host yet. Over `ssh` they have no connection sharing. Windows can't be a server.
 - **The TLS listener has no key rotation.** A server key can't be replaced without pairing every client again, and client keys don't expire (see [Without SSH](#without-ssh-the-tls-listener)).
 - **Events published while a connection was down are lost**, and a recording does not survive a lost connection. A call in flight when the link drops fails with "connection to <host> was lost".
 - **Local-only commands.** `doctor`, `uninstall`, `server install|uninstall|listen|pair|clients` and `daemon run|stop` act on the machine you run them on and refuse `--host`.

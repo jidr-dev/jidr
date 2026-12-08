@@ -227,15 +227,6 @@ fn not_paired_message(mut e: JidrError, host: &str) -> JidrError {
     e
 }
 
-/// The daemon's answer to a `pair` from a key it already trusts (the host
-/// was removed here, not there), in words that say what to do (D57).
-fn pair_message(mut e: JidrError) -> JidrError {
-    if e.code == ErrorCode::Usage && e.message.contains("whose key isn't paired yet") {
-        e.message = "this machine is already paired with that server: ask its owner to run `jidr server clients rm <name>` there (`jidr server clients` lists the names), then run this again (the token wasn't used)".to_owned();
-    }
-    e
-}
-
 /// `ssh` or `tls`: how a saved host is reached.
 fn transport(url: &str) -> &'static str {
     if url.starts_with("jidr://") {
@@ -281,10 +272,11 @@ pub async fn run(paths: &JidrPaths, cmd: &RemoteCmd, out: Out) -> JidrResult<()>
                     "--pair is for a jidr:// URL (the server's TLS listener); an ssh:// host needs no token",
                 ));
             }
+            // A server that already trusts this machine's key is no error
+            // (`already_paired`): the host is saved and the token unused.
             jidr_client::pair_host(paths, name, url, token, client_name.as_deref())
                 .await
-                .map_err(|e| {
-                    let mut e = pair_message(e);
+                .map_err(|mut e| {
                     e.message = format!("host '{name}' was not saved: {}", e.message);
                     e
                 })?;
@@ -658,15 +650,7 @@ mod tests {
     }
 
     #[test]
-    fn pairing_errors_say_what_to_do() {
-        let already =
-            JidrError::usage("pair is only for a TLS connection whose key isn't paired yet");
-        let e = pair_message(already);
-        assert!(e.message.contains("jidr server clients rm"), "{e:?}");
-        let refused = JidrError::usage("the token was wrong, used or expired")
-            .with_data(json!({ "reason": "pair_refused" }));
-        assert_eq!(pair_message(refused.clone()).message, refused.message);
-
+    fn a_revoked_client_is_told_how_to_pair_again() {
         let revoked = JidrError::usage("this client's key is not paired with the server")
             .with_data(json!({ "reason": "not_paired" }));
         let e = not_paired_message(revoked, "mini");

@@ -129,11 +129,13 @@ fn as_names_the_client_and_a_used_token_is_refused() {
     assert_eq!(other.ok(&["remote", "ls"]), Value::Array(vec![]));
 }
 
+/// CR-4: the server still trusts this machine's key, so a new token adds
+/// the host again without being used.
 #[test]
-fn pairing_again_after_removing_the_host_here_says_to_remove_it_there() {
+fn pairing_again_after_removing_the_host_here_adds_it_back() {
     let server = Env::new_server();
     let url = listening(&server);
-    let token = server.ok(&["server", "pair"])["token"]
+    let token = server.ok(&["server", "pair", "--name", "laptop"])["token"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -145,11 +147,43 @@ fn pairing_again_after_removing_the_host_here_says_to_remove_it_there() {
         .as_str()
         .unwrap()
         .to_owned();
-    let e = client.fail(&["remote", "add", "mini", &url, "--pair", &token], 2);
-    let message = e["message"].as_str().unwrap();
-    assert!(message.contains("already paired"), "{e}");
-    assert!(message.contains("jidr server clients rm"), "{e}");
-    assert_eq!(client.ok(&["remote", "ls"]), Value::Array(vec![]));
+    let added = client.ok(&["remote", "add", "mini", &url, "--pair", &token]);
+    assert_eq!(added["test"]["tls"], "ok", "{added}");
+    assert_eq!(client.ok(&["remote", "ls"])[0]["name"], "mini");
+    assert_eq!(names(&server.ok(&["server", "clients"])), ["laptop"]);
+
+    // The token wasn't used: another install pairs with it.
+    let other = Env::new();
+    other.ok(&["remote", "add", "mini", &url, "--pair", &token]);
+    assert_eq!(
+        server.ok(&["server", "clients"]).as_array().unwrap().len(),
+        2
+    );
+}
+
+/// Contract P3-6: `server status` shows a saved address the daemon keeps
+/// trying, as `server listen` does, not `off`.
+#[test]
+fn status_shows_an_address_the_daemon_keeps_trying() {
+    let server = Env::new_server();
+    // What a daemon that couldn't bind its saved address at start sees.
+    let paths = jidr_core::JidrPaths::under(server.home.clone());
+    std::fs::create_dir_all(paths.tls_dir()).unwrap();
+    std::fs::write(paths.listen_file(), r#"{"addr":"127.0.0.1:9"}"#).unwrap();
+    let status = server.ok(&["server", "status"]);
+    assert_eq!(status["listen"], Value::Null, "{status}");
+    assert_eq!(status["listen_trying"], "127.0.0.1:9", "{status}");
+    let text = String::from_utf8(server.jidr(&["server", "status"]).stdout).unwrap();
+    assert!(
+        text.contains("TLS listener: not accepting yet (retrying 127.0.0.1:9)"),
+        "{text}"
+    );
+
+    server.ok(&["server", "listen", "--off"]);
+    let status = server.ok(&["server", "status"]);
+    assert_eq!(status["listen_trying"], Value::Null, "{status}");
+    let text = String::from_utf8(server.jidr(&["server", "status"]).stdout).unwrap();
+    assert!(text.contains("TLS listener: off"), "{text}");
 }
 
 #[test]
