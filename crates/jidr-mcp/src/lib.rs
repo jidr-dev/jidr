@@ -86,9 +86,10 @@ pub struct JidrMcp {
     /// The clients, by host (D58).
     targets: Targets,
     opts: McpOptions,
-    /// Connection leases this session holds on this machine (or on X under
-    /// `--host X`), renewed after a reconnect (D53).
-    leases: Arc<Mutex<Vec<HeldLease>>>,
+    /// The leases this session took, each with its host (D58); the
+    /// connection leases on a remote host are renewed after its client
+    /// reconnects (D53).
+    leases: Held,
     /// Commands each remote server is known to have, for every device tool;
     /// `None` is this machine (or X).
     checked: Mutex<HashMap<Option<String>, device::Checked>>,
@@ -105,12 +106,21 @@ struct On {
     host: Option<String>,
 }
 
-/// A lease taken through MCP: a pool clone or an iOS simulator.
+/// A lease taken through MCP: a pool clone or an iOS simulator, on the host
+/// it was taken on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HeldLease {
     id: String,
     simulator: bool,
+    /// The saved host (X under `--host X`); `None` is this machine.
+    host: Option<String>,
+    /// Held by the connection (no `ttl_s`), so renewed after a reconnect. A
+    /// TTL lease is kept only so a release by lease finds its host.
+    connection: bool,
 }
+
+/// The leases this session holds, on every host.
+type Held = Arc<Mutex<Vec<HeldLease>>>;
 
 impl HeldLease {
     fn renew_command(&self) -> &'static str {
@@ -133,25 +143,50 @@ const RENEW_GIVE_UP: Duration = Duration::from_secs(120);
 const RENEW_PAUSE_START: Duration = Duration::from_millis(300);
 const RENEW_PAUSE_MAX: Duration = Duration::from_secs(5);
 
-/// Renews the held leases each time the client reconnects, until it is gone.
+/// Renews `host`'s leases each time `client` reconnects, until the client is
+/// gone. Holds only a [`Weak`] reference: a dropped client ends its `ssh`.
+/// A local connection never reconnects: nothing to watch.
+fn watch_reconnects(client: &Arc<Client>, host: Option<String>, leases: Held) {
+    if !client.is_remote() {
+        return;
+    }
+    match tokio::runtime::Handle::try_current() {
+        Ok(rt) => {
+            rt.spawn(renew_after_reconnects(
+                Arc::downgrade(client),
+                client.subscribe_reconnects(),
+                leases,
+                host,
+            ));
+        }
+        Err(_) => tracing::warn!("no async runtime: leases are not renewed after a reconnect"),
+    }
+}
+
+/// Renews `host`'s leases each time the client reconnects, until it is gone.
 async fn renew_after_reconnects(
     client: Weak<Client>,
     mut reconnects: tokio::sync::watch::Receiver<u64>,
-    leases: Arc<Mutex<Vec<HeldLease>>>,
+    leases: Held,
+    host: Option<String>,
 ) {
     while reconnects.changed().await.is_ok() {
         let Some(client) = client.upgrade() else {
             return;
         };
-        renew_leases(&client, &leases).await;
+        renew_leases(&client, &leases, host.as_deref()).await;
     }
 }
 
-/// Moves every held lease to the client's new connection. Renews without
-/// `ttl_s`, so a lease in its grace period is re-bound (R6); one the server no
-/// longer has is forgotten.
-async fn renew_leases(client: &Client, leases: &Mutex<Vec<HeldLease>>) {
-    let all = held(leases).clone();
+/// Moves every connection lease held on `host` to the client's new
+/// connection. Renews without `ttl_s`, so a lease in its grace period is
+/// re-bound (R6); one the server no longer has is forgotten.
+async fn renew_leases(client: &Client, leases: &Mutex<Vec<HeldLease>>, host: Option<&str>) {
+    let all: Vec<HeldLease> = held(leases)
+        .iter()
+        .filter(|l| l.connection && l.host.as_deref() == host)
+        .cloned()
+        .collect();
     if all.iter().any(|l| l.simulator)
         && let Err(e) = client.require_command("simulator.renew").await
     {
@@ -247,6 +282,10 @@ struct CommandRunArgs {
 struct PoolGetArgs {
     /// Base name or id (`command_run base.list`).
     base: String,
+    /// The host to lease on: a saved host's name or `"local"` for this
+    /// machine (default: this machine, or the one `jidr mcp --host` serves).
+    #[serde(default)]
+    host: Option<String>,
     /// Lease lifetime in seconds. Without it the device is yours until this
     /// MCP session ends (plus 2 minutes).
     #[serde(default)]
@@ -259,10 +298,11 @@ struct PoolGetArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct PoolReleaseArgs {
-    /// The lease id from pool_get.
+    /// The lease id from pool_get: released on the host it came from.
     #[serde(default)]
     lease: Option<String>,
-    /// Or the pool device's name.
+    /// Or the pool device's name: pool_get's `device_ref` (`host/name` on a
+    /// saved host).
     #[serde(default)]
     device: Option<String>,
 }
@@ -277,6 +317,10 @@ struct SimLeaseArgs {
     /// iOS version or runtime name, e.g. `26.1` (default: the newest).
     #[serde(default)]
     runtime: Option<String>,
+    /// The Mac to lease on: a saved host's name or `"local"` for this
+    /// machine (default: this machine, or the one `jidr mcp --host` serves).
+    #[serde(default)]
+    host: Option<String>,
     /// Lease lifetime in seconds. Without it the simulator is yours until
     /// this MCP session ends (plus 2 minutes).
     #[serde(default)]
@@ -293,10 +337,11 @@ struct SimLeaseArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SimReleaseArgs {
-    /// The lease id from simulator_lease.
+    /// The lease id from simulator_lease: released on the host it came from.
     #[serde(default)]
     lease: Option<String>,
-    /// Or the simulator's UDID.
+    /// Or the simulator's UDID: simulator_lease's `device_ref` (`host/UDID`
+    /// on a saved host).
     #[serde(default)]
     device: Option<String>,
 }
@@ -533,6 +578,64 @@ fn tag_jobs(list: Value, host: Option<&str>) -> Vec<Value> {
         .collect()
 }
 
+/// A lease result with where its device is: `host` (`null`: this machine)
+/// and `device_ref`, the value at `name` (the clone's name, the simulator's
+/// UDID) prefixed `host/` on a saved host, which the agent passes back as
+/// `device`. A job still pending already carries its `host`.
+fn placed(mut v: Value, host: Option<&str>, name: &str) -> Value {
+    if v["pending"] == true {
+        return v;
+    }
+    let device_ref = v.pointer(name).and_then(Value::as_str).map(|n| match host {
+        Some(h) => format!("{h}/{n}"),
+        None => n.to_owned(),
+    });
+    if let Some(o) = v.as_object_mut() {
+        o.insert("host".into(), json!(host));
+        if let Some(r) = device_ref {
+            o.insert("device_ref".into(), json!(r));
+        }
+    }
+    v
+}
+
+/// Remembers the lease `command` returned on `host`, or forgets the one it
+/// ended there.
+fn track_lease(leases: &Mutex<Vec<HeldLease>>, command: &str, result: &Value, host: Option<&str>) {
+    let simulator = command.starts_with("simulator.");
+    match command {
+        "pool.get" | "simulator.lease" => {
+            let lease = &result["lease"];
+            if let Some(id) = lease["id"].as_str() {
+                held(leases).push(HeldLease {
+                    id: id.to_string(),
+                    simulator,
+                    host: host.map(str::to_owned),
+                    // A TTL lease is not tied to the connection.
+                    connection: lease["holder"]["kind"] == "connection",
+                });
+            }
+        }
+        "pool.release" | "simulator.release" => {
+            if let Some(id) = result["released"].as_str() {
+                held(leases).retain(|l| {
+                    l.id != id || l.simulator != simulator || l.host.as_deref() != host
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The host a recorded lease was taken on (`Some(None)`: this machine);
+/// `None` when this session didn't record it.
+fn lease_host(leases: &Mutex<Vec<HeldLease>>, id: &str, simulator: bool) -> Option<Option<String>> {
+    held(leases)
+        .iter()
+        .find(|l| l.id == id && l.simulator == simulator)
+        .map(|l| l.host.clone())
+}
+
 fn ok_json(v: Value) -> CallToolResult {
     let text = serde_json::to_string_pretty(&v).unwrap_or_default();
     let mut r = CallToolResult::success(vec![ContentBlock::text(text)]);
@@ -551,23 +654,18 @@ impl JidrMcp {
     }
 
     /// Serves `targets`: this machine and the saved hosts, or only X.
-    pub fn with_targets(targets: Targets, opts: McpOptions) -> Self {
-        let leases = Arc::new(Mutex::new(Vec::new()));
-        // A local connection never reconnects: nothing to watch.
-        if let Some(client) = targets.home().filter(|c| c.is_remote()) {
-            match tokio::runtime::Handle::try_current() {
-                Ok(rt) => {
-                    rt.spawn(renew_after_reconnects(
-                        Arc::downgrade(&client),
-                        client.subscribe_reconnects(),
-                        leases.clone(),
-                    ));
-                }
-                Err(_) => {
-                    tracing::warn!("no async runtime: leases are not renewed after a reconnect")
-                }
-            }
+    pub fn with_targets(mut targets: Targets, opts: McpOptions) -> Self {
+        let leases = Held::default();
+        // One watcher per remote client: home's now (X under `--host X`, or
+        // `single`'s remote client), each saved host's at its first connect.
+        if let Some(client) = targets.home() {
+            let home = targets.home_host().map(str::to_owned);
+            watch_reconnects(&client, home, leases.clone());
         }
+        let held = leases.clone();
+        targets.on_connect(Box::new(move |host, client| {
+            watch_reconnects(client, Some(host.to_owned()), held.clone());
+        }));
         Self {
             targets,
             opts,
@@ -699,30 +797,58 @@ impl JidrMcp {
         Ok(json!({ "jobs": jobs, "unreachable": unreachable }))
     }
 
-    /// Remembers the lease `command` returned, or forgets the one it ended.
-    fn track_lease(&self, command: &str, result: &Value) {
-        let simulator = command.starts_with("simulator.");
-        match command {
-            "pool.get" | "simulator.lease" => {
-                let lease = &result["lease"];
-                // A TTL lease is not tied to the connection.
-                if lease["holder"]["kind"] != "connection" {
-                    return;
-                }
-                if let Some(id) = lease["id"].as_str() {
-                    held(&self.leases).push(HeldLease {
-                        id: id.to_string(),
-                        simulator,
-                    });
-                }
-            }
-            "pool.release" | "simulator.release" => {
-                if let Some(id) = result["released"].as_str() {
-                    held(&self.leases).retain(|l| l.id != id || l.simulator != simulator);
-                }
-            }
-            _ => {}
+    /// Runs a lease command on `host` (from [`Targets::host_param`]) and
+    /// says where its device is ([`placed`]); the lease is recorded under
+    /// that host.
+    async fn lease_on(
+        &self,
+        host: Option<String>,
+        run: CommandRunArgs,
+        name: &str,
+    ) -> JidrResult<Value> {
+        async {
+            let on = self.on(host.as_deref()).await?;
+            let v = self.command_run(&on, run).await?;
+            Ok(placed(v, on.host.as_deref(), name))
         }
+        .await
+        .map_err(|e| from_host(host.as_deref(), e))
+    }
+
+    /// `pool.release` / `simulator.release` where the lease is: a lease on
+    /// the host it was recorded on (one this session didn't record: this
+    /// machine, or X), a device on the host its `host/` prefix names.
+    async fn release(
+        &self,
+        command: &str,
+        lease: Option<String>,
+        device: Option<String>,
+    ) -> JidrResult<Value> {
+        let simulator = command.starts_with("simulator.");
+        let (host, params) = match (lease, device) {
+            (Some(l), None) => (
+                lease_host(&self.leases, &l, simulator)
+                    .unwrap_or_else(|| self.targets.home_host().map(str::to_owned)),
+                json!({ "lease": l }),
+            ),
+            (None, Some(d)) => {
+                let (host, d) = self.targets.route(&d)?;
+                (host, json!({ "device": d }))
+            }
+            _ => return Err(JidrError::usage("give either lease or device")),
+        };
+        let run = CommandRunArgs {
+            command: command.into(),
+            params: Some(params),
+            host: None,
+            timeout_s: None,
+        };
+        async {
+            self.command_run(&self.on(host.as_deref()).await?, run)
+                .await
+        }
+        .await
+        .map_err(|e| from_host(host.as_deref(), e))
     }
 
     pub fn tools() -> Vec<Tool> {
@@ -743,7 +869,7 @@ impl JidrMcp {
             ),
             tool::<PoolGetArgs>(
                 "pool_get",
-                "Get your own throwaway Android device: a fresh clone of a base, booted in seconds. Returns its serial; use that device, never the user's (e.g. not emulator-5554). Call pool_release when done.",
+                "Get your own throwaway Android device: a fresh clone of a base, booted in seconds, on this machine or on the saved host `host`. Returns its serial, its `host` and its `device_ref`: pass device_ref as `device` to the other tools. Use that device, never the user's (e.g. not emulator-5554). Call pool_release when done.",
                 ToolAnnotations::new()
                     .read_only(false)
                     .destructive(false)
@@ -761,7 +887,7 @@ impl JidrMcp {
             ),
             tool::<SimLeaseArgs>(
                 "simulator_lease",
-                "Get your own fresh iOS simulator (needs Xcode on this Mac): created, booted and slimmed for you (about 1 GB of RAM; `slim: false` for a stock one), with input ready (a few minutes; longer the first time or on a busy Mac). Returns its UDID; pass that as `device` to screenshot/tap/swipe/type_text/press_key/ui_dump, never another simulator's. It's deleted when this session ends; call simulator_release when done. Other simulator.* commands (install, launch, open_url, location, appearance, privacy…) go through command_run.",
+                "Get your own fresh iOS simulator (needs Xcode on this Mac, or on the saved Mac `host`): created, booted and slimmed for you (about 1 GB of RAM; `slim: false` for a stock one), with input ready (a few minutes; longer the first time or on a busy Mac). Returns its UDID, its `host` and its `device_ref`; pass device_ref as `device` to screenshot/tap/swipe/type_text/press_key/ui_dump, never another simulator's. It's deleted when this session ends; call simulator_release when done. Other simulator.* commands (install, launch, open_url, location, appearance, privacy…) go through command_run.",
                 ToolAnnotations::new()
                     .read_only(false)
                     .destructive(false)
@@ -981,7 +1107,7 @@ impl JidrMcp {
         let prepared = client.prepare_files(&spec.id, params).await?;
         match Self::run_command(client, &spec.id, prepared.params().clone(), args.timeout_s).await {
             Ok(Ran::Done(v)) => {
-                self.track_lease(&spec.id, &v);
+                track_lease(&self.leases, &spec.id, &v, on.host.as_deref());
                 prepared.finish(client, v).await
             }
             // The job still uses its files, so they stay. Nothing removes
@@ -1082,8 +1208,8 @@ impl JidrMcp {
             let on = self.on(host.as_deref()).await.map_err(tag)?;
             return self.device_tool(&on, name, args).await.map_err(tag);
         }
-        // The command and job tools go to the host they name (D58); the
-        // pool and simulator tools to this machine (or X under `--host X`).
+        // Every other tool goes to the host it names (D58); a release goes to
+        // the host of its lease or device.
         match name {
             "command_list" => {
                 let a: CommandListArgs = parse(args)?;
@@ -1107,6 +1233,7 @@ impl JidrMcp {
             }
             "pool_get" => {
                 let a: PoolGetArgs = parse(args)?;
+                let host = self.targets.host_param(a.host.as_deref())?;
                 let mut params = json!({ "base": a.base });
                 if let Some(t) = a.ttl_s {
                     params["ttl_s"] = json!(t);
@@ -1120,25 +1247,17 @@ impl JidrMcp {
                     host: None,
                     timeout_s: a.timeout_s.map(|t| t + 300),
                 };
-                Ok(ok_json(self.command_run(&self.on(None).await?, run).await?))
+                Ok(ok_json(self.lease_on(host, run, "/device/name").await?))
             }
             "pool_release" => {
                 let a: PoolReleaseArgs = parse(args)?;
-                let params = match (a.lease, a.device) {
-                    (Some(l), None) => json!({ "lease": l }),
-                    (None, Some(d)) => json!({ "device": d }),
-                    _ => return Err(JidrError::usage("give either lease or device")),
-                };
-                let run = CommandRunArgs {
-                    command: "pool.release".into(),
-                    params: Some(params),
-                    host: None,
-                    timeout_s: None,
-                };
-                Ok(ok_json(self.command_run(&self.on(None).await?, run).await?))
+                Ok(ok_json(
+                    self.release("pool.release", a.lease, a.device).await?,
+                ))
             }
             "simulator_lease" => {
                 let a: SimLeaseArgs = parse(args)?;
+                let host = self.targets.host_param(a.host.as_deref())?;
                 let run = CommandRunArgs {
                     command: "simulator.lease".into(),
                     params: Some(json!({
@@ -1150,22 +1269,13 @@ impl JidrMcp {
                     host: None,
                     timeout_s: Some(900),
                 };
-                Ok(ok_json(self.command_run(&self.on(None).await?, run).await?))
+                Ok(ok_json(self.lease_on(host, run, "/udid").await?))
             }
             "simulator_release" => {
                 let a: SimReleaseArgs = parse(args)?;
-                let params = match (a.lease, a.device) {
-                    (Some(l), None) => json!({ "lease": l }),
-                    (None, Some(d)) => json!({ "device": d }),
-                    _ => return Err(JidrError::usage("give either lease or device")),
-                };
-                let run = CommandRunArgs {
-                    command: "simulator.release".into(),
-                    params: Some(params),
-                    host: None,
-                    timeout_s: None,
-                };
-                Ok(ok_json(self.command_run(&self.on(None).await?, run).await?))
+                Ok(ok_json(
+                    self.release("simulator.release", a.lease, a.device).await?,
+                ))
             }
             "jobs_list" => Ok(ok_json(self.jobs_list(parse(args)?).await?)),
             "jobs_cancel" => {
@@ -1390,6 +1500,73 @@ mod tests {
         assert!(looks_like_udid("5CB58484-F3D8-4482-A8CA-6A979D33FB66"));
         assert!(!looks_like_udid("emulator-5554"));
         assert!(!looks_like_udid("Pixel 8"));
+    }
+
+    fn leased(id: &str, kind: &str) -> Value {
+        json!({ "lease": { "id": id, "holder": { "kind": kind } } })
+    }
+
+    /// Leases are recorded and released per host (D58): a release on one
+    /// host never forgets another host's lease with the same id.
+    #[test]
+    fn leases_on_host_are_tracked_per_host() {
+        let leases = Mutex::new(Vec::new());
+        track_lease(
+            &leases,
+            "pool.get",
+            &leased("a", "connection"),
+            Some("mini"),
+        );
+        track_lease(&leases, "pool.get", &leased("b", "connection"), Some("lab"));
+        track_lease(&leases, "pool.get", &leased("c", "ttl"), None);
+        track_lease(&leases, "simulator.lease", &leased("a", "connection"), None);
+        assert_eq!(lease_host(&leases, "a", false), Some(Some("mini".into())));
+        assert_eq!(lease_host(&leases, "a", true), Some(None));
+        assert_eq!(
+            lease_host(&leases, "c", false),
+            Some(None),
+            "a TTL lease too"
+        );
+        assert_eq!(lease_host(&leases, "z", false), None);
+        assert!(!held(&leases)[2].connection);
+
+        // Released on lab: mini's "a" stays.
+        track_lease(
+            &leases,
+            "pool.release",
+            &json!({ "released": "a" }),
+            Some("lab"),
+        );
+        assert_eq!(lease_host(&leases, "a", false), Some(Some("mini".into())));
+        // By device on mini: the result names the lease, so it's forgotten.
+        let by_device = json!({ "released": "a", "device": "x", "name": "Base-1" });
+        track_lease(&leases, "pool.release", &by_device, Some("mini"));
+        assert_eq!(lease_host(&leases, "a", false), None);
+        assert_eq!(
+            lease_host(&leases, "a", true),
+            Some(None),
+            "the simulator's stays"
+        );
+        assert_eq!(lease_host(&leases, "b", false), Some(Some("lab".into())));
+    }
+
+    #[test]
+    fn lease_results_say_where_the_device_is() {
+        let got = json!({ "lease": {}, "device": { "name": "Base-1" }, "serial": "emulator-5554" });
+        let v = placed(got.clone(), Some("mini"), "/device/name");
+        assert_eq!(
+            (&v["host"], &v["device_ref"]),
+            (&json!("mini"), &json!("mini/Base-1"))
+        );
+        let v = placed(got, None, "/device/name");
+        assert_eq!(
+            (&v["host"], &v["device_ref"]),
+            (&Value::Null, &json!("Base-1"))
+        );
+        let v = placed(json!({ "udid": "U" }), Some("mini"), "/udid");
+        assert_eq!(v["device_ref"], "mini/U");
+        let pending = json!({ "job": {}, "pending": true, "host": "mini" });
+        assert_eq!(placed(pending.clone(), Some("mini"), "/udid"), pending);
     }
 
     #[test]

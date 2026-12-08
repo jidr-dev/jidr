@@ -583,3 +583,157 @@ async fn host_params_follow_a_job_to_its_host() {
     drop(mcp);
     hosts.stop().await;
 }
+
+/// A base `Base` on `d`, made from a started fake-backend device; returns a
+/// client of `d` over its own socket (not through the fake `ssh`).
+async fn base_on(d: &TestDaemon) -> Client {
+    let human = Client::connect(&d.paths.endpoint(), "test").await.unwrap();
+    human
+        .call(
+            "device.create",
+            json!({ "name": "Src", "image": "35", "profile": "agent-lean" }),
+        )
+        .await
+        .unwrap();
+    human
+        .run("device.start", json!({ "device": "Src" }), |_| {})
+        .await
+        .unwrap();
+    human
+        .run(
+            "base.create",
+            json!({ "from_device": "Src", "name": "Base" }),
+            |_| {},
+        )
+        .await
+        .unwrap();
+    human
+}
+
+/// The names of the devices `c`'s daemon has.
+async fn names_on(c: &Client) -> Vec<String> {
+    let list = c.call("device.list", json!({})).await.unwrap();
+    list.as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d["name"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// The only lease in `c`'s daemon's `pool.list`.
+async fn only_lease(c: &Client) -> Value {
+    let rows = c.call("pool.list", json!({})).await.unwrap();
+    assert_eq!(rows.as_array().map(Vec::len), Some(1), "{rows}");
+    rows[0]["lease"].clone()
+}
+
+/// `pool_get {host}` leases on that host and says so (`host`, `device_ref`);
+/// the lease is recorded under it, so after mini's `ssh` dies only mini's
+/// lease is renewed on mini's new connection, lab's is left alone, and
+/// `pool_release` by lease or by `device_ref` releases each where it is.
+#[tokio::test]
+async fn pool_lease_on_host_is_renewed_and_released_there() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hosts = MultiHost::start(
+        tmp.path(),
+        None,
+        vec![HostSpec::new("mini"), HostSpec::new("lab")],
+    )
+    .await;
+    let mini = base_on(hosts.daemon(Some("mini"))).await;
+    let lab = base_on(hosts.daemon(Some("lab"))).await;
+    let local = Client::connect(&hosts.daemon(None).paths.endpoint(), "test")
+        .await
+        .unwrap();
+    let mcp = hosts.mcp().await;
+
+    let got = mcp
+        .ok("pool_get", json!({ "base": "Base", "host": "mini" }))
+        .await;
+    let name = got["device"]["name"].as_str().unwrap().to_owned();
+    assert_eq!(got["host"], "mini", "{got}");
+    assert_eq!(got["device_ref"], format!("mini/{name}"), "{got}");
+    assert!(names_on(&mini).await.contains(&name));
+    assert!(!names_on(&lab).await.contains(&name));
+    assert!(!names_on(&local).await.contains(&name));
+    let details = mcp
+        .ok(
+            "command_run",
+            json!({ "command": "device.details", "params": { "device": got["device_ref"] } }),
+        )
+        .await;
+    assert_eq!(details["device"]["id"], got["device"]["id"], "{details}");
+    let mini_lease = got["lease"]["id"].as_str().unwrap().to_owned();
+    let first = only_lease(&mini).await["holder"]["id"].as_u64().unwrap();
+
+    let on_lab = mcp
+        .ok("pool_get", json!({ "base": "Base", "host": "lab" }))
+        .await;
+    assert_eq!(on_lab["host"], "lab", "{on_lab}");
+    let lab_before = only_lease(&lab).await;
+
+    // Placement comes later (AG5): refused before any host is asked.
+    for (tool, args) in [
+        ("pool_get", json!({ "base": "Base", "host": "any" })),
+        ("simulator_lease", json!({ "host": "any" })),
+    ] {
+        let e = mcp.err(tool, args).await;
+        assert_eq!(e["code"], "usage", "{tool}: {e}");
+        let msg = e["message"].as_str().unwrap();
+        assert!(msg.contains("pool_get and simulator_lease"), "{msg}");
+    }
+
+    // mini's `ssh` dies: its lease moves to the new connection and isn't
+    // counting down a grace period; lab's is untouched.
+    hosts.kill_ssh("mini");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let l = only_lease(&mini).await;
+            if l["id"] == mini_lease.as_str()
+                && l["holder"]["kind"] == "connection"
+                && l["holder"]["id"].as_u64() != Some(first)
+                && l["expires_at"].is_null()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("mini's lease renewed on its new connection");
+    assert_eq!(only_lease(&lab).await, lab_before);
+
+    // Released where each lease is: by lease (its recorded host) and by
+    // `device_ref` (its prefix).
+    let released = mcp.ok("pool_release", json!({ "lease": mini_lease })).await;
+    assert_eq!(released["released"], mini_lease.as_str(), "{released}");
+    assert_eq!(mini.call("pool.list", json!({})).await.unwrap(), json!([]));
+    mcp.ok("pool_release", json!({ "device": on_lab["device_ref"] }))
+        .await;
+    assert_eq!(lab.call("pool.list", json!({})).await.unwrap(), json!([]));
+
+    drop(mcp);
+    hosts.stop().await;
+}
+
+/// `simulator_lease {host}` and `simulator_release` by `host/UDID` go to
+/// that host, whose error says so. Linux only: on a Mac the daemon would
+/// run the real `xcrun`.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn simulator_lease_on_host_goes_to_that_host() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hosts = MultiHost::start(tmp.path(), None, vec![HostSpec::new("mini")]).await;
+    let mcp = hosts.mcp().await;
+    let e = mcp.err("simulator_lease", json!({ "host": "mini" })).await;
+    assert_eq!(e["data"]["host"], "mini", "{e}");
+    let e = mcp
+        .err(
+            "simulator_release",
+            json!({ "device": "mini/5CB58484-F3D8-4482-A8CA-6A979D33FB66" }),
+        )
+        .await;
+    assert_eq!(e["data"]["host"], "mini", "{e}");
+    drop(mcp);
+    hosts.stop().await;
+}

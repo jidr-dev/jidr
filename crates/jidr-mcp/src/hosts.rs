@@ -18,6 +18,10 @@ use tokio::sync::OnceCell;
 /// The client name MCP gives the connections it opens.
 const CLIENT_NAME: &str = "mcp";
 
+/// Told about a saved host's client once, right after its first connect
+/// (MCP starts the host's lease renewal there).
+pub type OnConnect = Box<dyn Fn(&str, &Arc<Client>) + Send + Sync>;
+
 /// The clients one MCP server calls, by host.
 pub struct Targets {
     /// This machine's client: where plain names and the machine-wide tools
@@ -29,6 +33,9 @@ pub struct Targets {
     /// The saved hosts; `None` for [`Targets::single`], which never reads
     /// `hosts.json`.
     saved: Option<Saved>,
+    /// Called with each saved host's client when its cell is first filled
+    /// by a connect (not for X's, which [`Targets::only`] is given).
+    on_connect: Option<OnConnect>,
 }
 
 struct Saved {
@@ -64,6 +71,7 @@ impl Targets {
             local: Some(Arc::new(client)),
             only: None,
             saved: None,
+            on_connect: None,
         }
     }
 
@@ -74,6 +82,7 @@ impl Targets {
             local: Some(Arc::new(local)),
             only: None,
             saved: Some(Saved::new(paths, ssh)),
+            on_connect: None,
         }
     }
 
@@ -89,7 +98,14 @@ impl Targets {
             local: None,
             only: Some(host.to_owned()),
             saved: Some(saved),
+            on_connect: None,
         }
+    }
+
+    /// Calls `f` with each saved host's client right after its first
+    /// connect, once per host.
+    pub(crate) fn on_connect(&mut self, f: OnConnect) {
+        self.on_connect = Some(f);
     }
 
     /// Where `device` goes: `(host, name)` with the `host/` prefix removed;
@@ -148,9 +164,13 @@ impl Targets {
             .or_default()
             .clone();
         cell.get_or_try_init(|| async {
-            Client::connect_host_with(&saved.paths, host, CLIENT_NAME, &saved.ssh)
-                .await
-                .map(Arc::new)
+            let client = Arc::new(
+                Client::connect_host_with(&saved.paths, host, CLIENT_NAME, &saved.ssh).await?,
+            );
+            if let Some(f) = &self.on_connect {
+                f(host, &client);
+            }
+            Ok(client)
         })
         .await
         .cloned()
@@ -290,6 +310,7 @@ mod tests {
             local: None,
             only: only.map(str::to_owned),
             saved: Some(Saved::new(paths, SshOptions::default())),
+            on_connect: None,
         }
     }
 
