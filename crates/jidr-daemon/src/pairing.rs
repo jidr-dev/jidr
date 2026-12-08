@@ -17,9 +17,6 @@ use serde_json::{Value, json};
 use crate::Daemon;
 use crate::audit::{Origin, RemoteConn};
 
-/// The connection-scoped method that pairs an unpaired TLS key.
-pub(crate) const PAIR_METHOD: &str = "pair";
-
 /// Pending tokens at once; one more `server.pair` is `busy`.
 pub(crate) const MAX_PENDING: usize = 8;
 

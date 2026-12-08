@@ -177,6 +177,13 @@ fn is_ssh_word(s: &str) -> bool {
 /// paired TLS clients' names the same way (D57).
 pub use jidr_core::check_host_name;
 
+/// The error for a host name already in `hosts.json`.
+pub(crate) fn name_taken(name: &str) -> JidrError {
+    JidrError::usage(format!(
+        "a host named '{name}' already exists; remove it first"
+    ))
+}
+
 /// The contents of `hosts.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hosts {
@@ -241,7 +248,7 @@ impl Hosts {
     }
 
     /// Adds a host. The name must be valid and unused, the URL `ssh://` (a
-    /// `jidr://` host needs a pin, which this doesn't take).
+    /// `jidr://` host needs a pin: [`add_paired`](Self::add_paired)).
     pub fn add(&mut self, name: &str, url: &str) -> JidrResult<&Host> {
         check_host_name(name)?;
         let host = Host {
@@ -251,10 +258,30 @@ impl Hosts {
             pin: None,
         };
         host.target()?;
-        if self.get(name).is_some() {
+        self.push(host)
+    }
+
+    /// Adds a `jidr://` host paired with the server whose key is `pin`
+    /// (D57). The name must be valid and unused.
+    pub fn add_paired(&mut self, name: &str, url: &str, pin: &jidr_tls::Pin) -> JidrResult<&Host> {
+        check_host_name(name)?;
+        let host = Host {
+            name: name.to_owned(),
+            url: url.to_owned(),
+            added_at: Utc::now(),
+            pin: Some(pin.to_string()),
+        };
+        if let Target::Ssh(_) = host.target()? {
             return Err(JidrError::usage(format!(
-                "a host named '{name}' already exists; remove it first"
+                "'{url}' is an ssh:// URL; only a jidr:// host is paired"
             )));
+        }
+        self.push(host)
+    }
+
+    fn push(&mut self, host: Host) -> JidrResult<&Host> {
+        if self.get(&host.name).is_some() {
+            return Err(name_taken(&host.name));
         }
         self.hosts.push(host);
         Ok(&self.hosts[self.hosts.len() - 1])

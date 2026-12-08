@@ -3066,6 +3066,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "uuid",
  "zip",
 ]

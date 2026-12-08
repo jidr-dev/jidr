@@ -10,7 +10,7 @@ use jidr_adb::Adb;
 use jidr_core::provider::{
     BytesFn, CallCtx, CommandSpec, DaemonContext, PathDir, PathNote, ProgressFn, parse_params,
 };
-use jidr_core::rpc::{DIAL_METHOD, DialParams, Notification};
+use jidr_core::rpc::{DIAL_METHOD, DialParams, Notification, PAIR_METHOD};
 use jidr_core::{Endpoint, ErrorCode, JidrError, JidrResult, RemotePaths};
 use jidr_tls::Pin;
 use schemars::JsonSchema;
@@ -23,7 +23,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::Daemon;
 use crate::audit::{Origin, RemoteConn};
-use crate::pairing::{self, PAIR_METHOD};
+use crate::pairing;
 use crate::rpc::{
     self, HelloParams, HelloResult, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR, Request,
     Response, RpcError,
