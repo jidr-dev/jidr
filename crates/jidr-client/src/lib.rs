@@ -200,7 +200,8 @@ enum Origin {
         client: String,
     },
     Remote {
-        paths: JidrPaths,
+        // Boxed: on Windows `Local` is far smaller (clippy::large_enum_variant).
+        paths: Box<JidrPaths>,
         name: String,
         target: hosts::SshTarget,
         client: String,
@@ -432,7 +433,7 @@ impl Client {
             Err(e) => return Err(ssh.explain(e).await),
         };
         let origin = Origin::Remote {
-            paths: paths.clone(),
+            paths: Box::new(paths.clone()),
             name: name.to_owned(),
             target: target.clone(),
             client: client.to_owned(),

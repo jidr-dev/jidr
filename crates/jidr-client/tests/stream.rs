@@ -112,12 +112,23 @@ async fn the_halves_work_from_two_tasks_and_a_client_close_ends_the_target() {
     let (mut reader, mut writer) = c.open_stream(adb_params("E")).await.unwrap().split();
     let (mut adb, _) = listener.accept().await.unwrap();
 
+    // Says when the target's reply has arrived: the client's close stops the
+    // daemon forwarding, so bytes still in flight then would be dropped.
+    let (pong_tx, pong_rx) = tokio::sync::oneshot::channel();
     let read = tokio::spawn(async move {
         let mut got = Vec::new();
+        let mut pong_tx = Some(pong_tx);
         loop {
             // After the client's own close the daemon just hangs up.
             match reader.next().await {
-                Ok(StreamEvent::Data(bytes)) => got.extend(bytes),
+                Ok(StreamEvent::Data(bytes)) => {
+                    got.extend(bytes);
+                    if got.ends_with(b"pong")
+                        && let Some(tx) = pong_tx.take()
+                    {
+                        let _ = tx.send(());
+                    }
+                }
                 Ok(StreamEvent::Close(_)) | Err(_) => return got,
             }
         }
@@ -131,6 +142,10 @@ async fn the_halves_work_from_two_tasks_and_a_client_close_ends_the_target() {
     adb.read_exact(&mut ping).await.unwrap();
     assert_eq!(&ping, b"ping");
     adb.write_all(b"pong").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), pong_rx)
+        .await
+        .unwrap()
+        .unwrap();
 
     let mut writer = write.await.unwrap();
     writer.close().await.unwrap();
