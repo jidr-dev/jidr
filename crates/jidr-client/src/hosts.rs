@@ -101,18 +101,24 @@ pub fn check_host_name(name: &str) -> JidrResult<()> {
     }
 }
 
-/// Names MCP's placement uses (`host: "any"`) and `local`: refused for a new
-/// host (D58). [`Hosts::load`] doesn't check them, so an older entry with one
-/// still loads and is reached through its `name/` prefix.
-const RESERVED_NAMES: [&str; 2] = ["any", "local"];
+/// The names MCP's `host` param gives a meaning, with that meaning: refused
+/// for a new host (D58). [`Hosts::load`] doesn't check them, so an older
+/// entry with one still loads and is reached through its `name/` prefix.
+const RESERVED_NAMES: [(&str, &str); 2] = [
+    ("any", "any host, in MCP's placement"),
+    ("local", "this machine, in MCP"),
+];
 
 fn check_new_host_name(name: &str) -> JidrResult<()> {
-    if RESERVED_NAMES.iter().any(|r| name.eq_ignore_ascii_case(r)) {
-        return Err(JidrError::usage(format!(
-            "'{name}' is reserved: it means any host in MCP's placement; pick another name"
-        )));
+    match RESERVED_NAMES
+        .iter()
+        .find(|(r, _)| name.eq_ignore_ascii_case(r))
+    {
+        Some((_, means)) => Err(JidrError::usage(format!(
+            "'{name}' is reserved: it means {means}; pick another name"
+        ))),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// The contents of `hosts.json`.

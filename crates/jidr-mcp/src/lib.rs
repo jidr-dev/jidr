@@ -204,25 +204,32 @@ async fn renew_leases(client: &Client, leases: &Mutex<Vec<HeldLease>>, host: Opt
         tracing::warn!("simulator leases not renewed after the reconnect: {e}");
     }
     for lease in all {
-        let give_up = Instant::now() + RENEW_GIVE_UP;
-        let mut pause = RENEW_PAUSE_START;
-        loop {
-            match client
-                .call(lease.renew_command(), json!({ "lease": lease.id }))
-                .await
-            {
-                Ok(_) => break,
-                Err(e) if e.code == ErrorCode::Busy && Instant::now() < give_up => {
-                    tokio::time::sleep(pause).await;
-                    pause = (pause * 2).min(RENEW_PAUSE_MAX);
+        renew_lease(client, leases, &lease).await;
+    }
+}
+
+/// Moves one connection lease to the client's current connection, retrying
+/// `busy` until the grace period would have ended; one the server no longer
+/// has is forgotten.
+async fn renew_lease(client: &Client, leases: &Mutex<Vec<HeldLease>>, lease: &HeldLease) {
+    let give_up = Instant::now() + RENEW_GIVE_UP;
+    let mut pause = RENEW_PAUSE_START;
+    loop {
+        match client
+            .call(lease.renew_command(), json!({ "lease": lease.id }))
+            .await
+        {
+            Ok(_) => return,
+            Err(e) if e.code == ErrorCode::Busy && Instant::now() < give_up => {
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(RENEW_PAUSE_MAX);
+            }
+            Err(e) => {
+                tracing::warn!(lease = %lease.id, "lease not renewed after the reconnect: {e}");
+                if e.code == ErrorCode::NotFound {
+                    held(leases).retain(|l| l != lease);
                 }
-                Err(e) => {
-                    tracing::warn!(lease = %lease.id, "lease not renewed after the reconnect: {e}");
-                    if e.code == ErrorCode::NotFound {
-                        held(leases).retain(|l| *l != lease);
-                    }
-                    break;
-                }
+                return;
             }
         }
     }
@@ -613,22 +620,27 @@ fn placed(mut v: Value, host: Option<&str>, name: &str) -> Value {
     v
 }
 
-/// Remembers the lease `command` returned on `host`, or forgets the one it
-/// ended there.
-fn track_lease(leases: &Mutex<Vec<HeldLease>>, command: &str, result: &Value, host: Option<&str>) {
+/// Remembers the lease `command` returned on `host` and returns it, or
+/// forgets the one it ended there.
+fn track_lease(
+    leases: &Mutex<Vec<HeldLease>>,
+    command: &str,
+    result: &Value,
+    host: Option<&str>,
+) -> Option<HeldLease> {
     let simulator = command.starts_with("simulator.");
     match command {
         "pool.get" | "simulator.lease" => {
             let lease = &result["lease"];
-            if let Some(id) = lease["id"].as_str() {
-                held(leases).push(HeldLease {
-                    id: id.to_string(),
-                    simulator,
-                    host: host.map(str::to_owned),
-                    // A TTL lease is not tied to the connection.
-                    connection: lease["holder"]["kind"] == "connection",
-                });
-            }
+            let recorded = HeldLease {
+                id: lease["id"].as_str()?.to_string(),
+                simulator,
+                host: host.map(str::to_owned),
+                // A TTL lease is not tied to the connection.
+                connection: lease["holder"]["kind"] == "connection",
+            };
+            held(leases).push(recorded.clone());
+            Some(recorded)
         }
         "pool.release" | "simulator.release" => {
             if let Some(id) = result["released"].as_str() {
@@ -636,8 +648,19 @@ fn track_lease(leases: &Mutex<Vec<HeldLease>>, command: &str, result: &Value, ho
                     l.id != id || l.simulator != simulator || l.host.as_deref() != host
                 });
             }
+            None
         }
-        _ => {}
+        _ => None,
+    }
+}
+
+/// The lease command `command_run` sends with `params.lease`: whether it is a
+/// simulator's. `None` for any other command.
+fn lease_command(command: &str) -> Option<bool> {
+    match command {
+        "pool.renew" | "pool.release" => Some(false),
+        "simulator.renew" | "simulator.release" => Some(true),
+        _ => None,
     }
 }
 
@@ -734,17 +757,23 @@ impl JidrMcp {
     /// The host `command_run` goes to (`None`: this machine): its `host`
     /// param, or the `host/` prefix of `params.device`, which is taken off.
     /// Both naming different hosts is `usage`, worded like the CLI's
-    /// `--host` with another host's device.
+    /// `--host` with another host's device. With neither, a lease command's
+    /// `params.lease` goes to the host this session recorded it on, as
+    /// `pool_release {lease}` does.
     fn run_host(&self, a: &mut CommandRunArgs) -> JidrResult<Option<String>> {
         let given = self.targets.host_param(a.host.as_deref())?;
+        let default = |a: &CommandRunArgs| match (&a.host, self.recorded_lease_host(a)) {
+            (None, Some(recorded)) => recorded,
+            _ => given.clone(),
+        };
         let Some(Value::String(device)) = a.params.as_mut().and_then(|p| p.get_mut("device"))
         else {
-            return Ok(given);
+            return Ok(default(a));
         };
         let (named, name) = self.targets.route(device)?;
         // No host prefix: the name goes as given.
         if name == *device {
-            return Ok(given);
+            return Ok(default(a));
         }
         *device = name;
         match &a.host {
@@ -754,6 +783,16 @@ impl JidrMcp {
             ))),
             _ => Ok(named),
         }
+    }
+
+    /// The host (`Some(None)`: this machine) this session recorded the lease
+    /// of a `pool.renew` / `pool.release` / `simulator.renew` /
+    /// `simulator.release` call on; `None` for another command or a lease it
+    /// didn't record.
+    fn recorded_lease_host(&self, a: &CommandRunArgs) -> Option<Option<String>> {
+        let simulator = lease_command(&a.command)?;
+        let lease = a.params.as_ref()?.get("lease")?.as_str()?;
+        lease_host(&self.leases, lease, simulator)
     }
 
     /// The saved host `command_run` left job `job` running on.
@@ -766,12 +805,13 @@ impl JidrMcp {
     }
 
     /// `host`'s jobs (`None`: this machine), each carrying its `host`,
-    /// within [`JOBS_LIST_TIMEOUT`]; errors carry `data.host`.
+    /// within [`JOBS_LIST_TIMEOUT`], its connect included; a connect still
+    /// going then goes on for the next call. Errors carry `data.host`.
     async fn jobs_on(&self, host: Option<&str>, all: bool) -> JidrResult<Vec<Value>> {
         let asked = tokio::time::timeout(JOBS_LIST_TIMEOUT, async {
-            self.on(host)
+            self.targets
+                .client_detached(host)
                 .await?
-                .client
                 .call("jobs.list", json!({ "all": all }))
                 .await
         })
@@ -900,8 +940,10 @@ impl JidrMcp {
 
     /// Runs `ask` with each host's client at once, connecting the ones not
     /// connected yet, [`HOST_TIMEOUT`] each with the connect included. The
-    /// answers come in the order of `hosts`; a host that fails to connect or
-    /// is late is its error, with `data.host`.
+    /// limit stops only the waiting: a connect still going goes on
+    /// ([`Targets::client_detached`]), so a slow host is connected for the
+    /// next call. The answers come in the order of `hosts`; a host that fails
+    /// to connect or is late is its error, with `data.host`.
     async fn on_each<T, F, Fut>(&self, hosts: &[Option<String>], ask: F) -> Vec<JidrResult<T>>
     where
         T: Send + 'static,
@@ -915,7 +957,7 @@ impl JidrMcp {
             asking.spawn(async move {
                 let name = host.clone();
                 let answer = tokio::time::timeout(HOST_TIMEOUT, async move {
-                    let client = targets.client(name.as_deref()).await?;
+                    let client = targets.client_detached(name.as_deref()).await?;
                     Ok(ask(client, name).await)
                 })
                 .await
@@ -944,6 +986,11 @@ impl JidrMcp {
     /// never the tool's.
     async fn hosts_list(&self) -> JidrResult<Value> {
         let hosts = self.every_host()?;
+        // Before `on_each` connects them: whether each was connected already.
+        let connected: Vec<bool> = hosts
+            .iter()
+            .map(|h| self.targets.connected(h.as_deref()))
+            .collect();
         let answers = self
             .on_each(&hosts, |client, _| async move {
                 let budget = client.call("host.budget", json!({})).await;
@@ -952,24 +999,27 @@ impl JidrMcp {
             .await;
         let list: Vec<Value> = hosts
             .iter()
+            .zip(connected)
             .zip(answers)
-            .map(|(host, asked)| self.host_entry(host.as_deref(), asked))
+            .map(|((host, connected), asked)| self.host_entry(host.as_deref(), connected, asked))
             .collect();
         Ok(json!({ "hosts": list }))
     }
 
-    /// One `hosts_list` entry. `local` is this machine's own daemon: the one
+    /// One `hosts_list` entry; `connected` is whether the host was connected
+    /// before this call. `local` is this machine's own daemon: the one
     /// client of [`Targets::single`] may be remote.
     fn host_entry(
         &self,
         host: Option<&str>,
+        connected: bool,
         asked: JidrResult<(Arc<Client>, JidrResult<Value>)>,
     ) -> Value {
         let local = host.is_none() && self.targets.home().is_some_and(|c| !c.is_remote());
         let mut entry = serde_json::Map::new();
         entry.insert("host".into(), json!(host));
         entry.insert("local".into(), json!(local));
-        entry.insert("connected".into(), json!(self.targets.connected(host)));
+        entry.insert("connected".into(), json!(connected));
         let budget = match asked {
             Ok((client, budget)) => {
                 let hello = client.daemon();
@@ -1101,7 +1151,7 @@ impl JidrMcp {
             ),
             tool::<jidr_core::provider::NoParams>(
                 "hosts_list",
-                "This machine and every saved host this server serves: whether each is connected, its OS, arch, Jidr version and RAM budget (budget_mb, used_mb, free_mb). A host that doesn't answer in 10 s has `error` instead. Device names on a saved host are `host/device`.",
+                "This machine and every saved host this server serves: whether each was connected before this call, its OS, arch, Jidr version and RAM budget (budget_mb, used_mb, free_mb). A host that doesn't answer in 10 s has `error` instead. Device names on a saved host are `host/device`.",
                 read_only(),
             ),
             tool::<PoolGetArgs>(
@@ -1342,9 +1392,20 @@ impl JidrMcp {
         // On a remote host `in` files go up first and `out` files come down
         // after (D53); on a local connection `prepared` is `params` as given.
         let prepared = client.prepare_files(&spec.id, params).await?;
+        let reconnects = client.subscribe_reconnects();
+        let before = *reconnects.borrow();
         match Self::run_command(client, &spec.id, prepared.params().clone(), args.timeout_s).await {
             Ok(Ran::Done(v)) => {
-                track_lease(&self.leases, &spec.id, &v, on.host.as_deref());
+                let recorded = track_lease(&self.leases, &spec.id, &v, on.host.as_deref());
+                let reconnected = *reconnects.borrow() != before;
+                // The link came back while the job ran: the watcher renewed
+                // this host's leases before this one was recorded, so it may
+                // still be bound to the old connection, which the server
+                // reaps after its grace period. Moved to the new one now.
+                if let Some(lease) = recorded.filter(|l| l.connection && reconnected) {
+                    let (client, leases) = (on.client.clone(), self.leases.clone());
+                    tokio::spawn(async move { renew_lease(&client, &leases, &lease).await });
+                }
                 prepared.finish(client, v).await
             }
             // The job still uses its files, so they stay. Nothing removes

@@ -67,14 +67,22 @@ fn bad_names_urls_and_duplicates_are_refused() {
     assert_eq!(h.list().len(), 1, "nothing was added");
 }
 
-/// `any` and `local` are reserved for new hosts (D58), whatever the case.
+/// `any` and `local` are reserved for new hosts (D58), whatever the case,
+/// and the refusal says what each one means.
 #[test]
 fn reserved_names_are_refused_by_add() {
     let mut h = Hosts::default();
-    for name in ["any", "Any", "ANY", "local", "Local"] {
+    for (name, means) in [
+        ("any", "any host"),
+        ("Any", "any host"),
+        ("ANY", "any host"),
+        ("local", "this machine"),
+        ("Local", "this machine"),
+    ] {
         let e = h.add(name, "ssh://me@x").unwrap_err();
         assert_eq!(e.code, ErrorCode::Usage, "{name}");
         assert!(e.message.contains("reserved"), "{}", e.message);
+        assert!(e.message.contains(means), "{name}: {}", e.message);
     }
     assert!(h.list().is_empty());
     h.add("anywhere", "ssh://me@x").unwrap();

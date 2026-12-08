@@ -340,6 +340,89 @@ async fn routes_to_a_host_saved_after_start() {
     hosts.stop().await;
 }
 
+/// A saved host given another URL while MCP runs is reached at the new one,
+/// and one removed is cut off at once: its prefix is a plain name again,
+/// and `host: "mini"` isn't a host any more, although MCP had connected it.
+#[tokio::test]
+async fn a_removed_or_repointed_host_is_cut_off() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hosts = MultiHost::start(
+        tmp.path(),
+        None,
+        vec![HostSpec::new("mini"), HostSpec::new("lab")],
+    )
+    .await;
+    let on_mini = format!("mini/{SERIAL}");
+    // Once mini isn't a host, `mini/<serial>` is this machine's adb serial.
+    phones(
+        hosts.daemon(None),
+        &[SERIAL, &on_mini],
+        1000,
+        "local says hi",
+    );
+    phones(hosts.daemon(Some("mini")), &[SERIAL], 1100, "mini says hi");
+    phones(hosts.daemon(Some("lab")), &[SERIAL], 1200, "lab says hi");
+    let mcp = hosts.mcp().await;
+    assert_eq!(width(&mcp, &on_mini).await, 1100);
+    mcp.ok("command_list", json!({ "host": "mini" })).await;
+
+    // mini now points at lab's address.
+    let mut saved = jidr_client::hosts::Hosts::load(&hosts.paths).unwrap();
+    saved.remove("mini").unwrap();
+    let lab = format!("ssh://{}", hosts.remote("lab").destination);
+    saved.add("mini", &lab).unwrap();
+    saved.save(&hosts.paths).unwrap();
+    assert_eq!(width(&mcp, &on_mini).await, 1200, "the new URL");
+
+    // mini removed.
+    let mut saved = jidr_client::hosts::Hosts::load(&hosts.paths).unwrap();
+    saved.remove("mini").unwrap();
+    saved.save(&hosts.paths).unwrap();
+    assert_eq!(width(&mcp, &on_mini).await, 1000, "a local name again");
+    let e = mcp.err("command_list", json!({ "host": "mini" })).await;
+    assert_eq!(e["code"], "not_found", "{e}");
+    let list = mcp.ok("hosts_list", json!({})).await;
+    let names: Vec<&Value> = list["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| &h["host"])
+        .collect();
+    assert_eq!(names, [&Value::Null, &json!("lab")], "{list}");
+    assert_eq!(width(&mcp, &format!("lab/{SERIAL}")).await, 1200);
+
+    drop(mcp);
+    hosts.stop().await;
+}
+
+/// A caller that stops waiting for a connect (the 10 s of `hosts_list`,
+/// placement and `jobs_list`) leaves it to finish: the host is connected
+/// for the next call instead of its `ssh` being killed half way.
+#[tokio::test]
+async fn a_connect_outlives_a_caller_that_stopped_waiting() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hosts = MultiHost::start(tmp.path(), None, vec![HostSpec::new("mini")]).await;
+    let targets = std::sync::Arc::new(hosts.targets().await);
+    let waited = tokio::time::timeout(
+        Duration::from_millis(1),
+        targets.client_detached(Some("mini")),
+    )
+    .await;
+    assert!(waited.is_err(), "a connect takes longer than 1 ms");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !targets.connected(Some("mini")) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the connect finished on its own");
+    let opened: Vec<String> = targets.opened().into_iter().map(|(n, _)| n).collect();
+    assert_eq!(opened, ["mini"]);
+
+    drop(targets);
+    hosts.stop().await;
+}
+
 /// The names in a `device.list` answer.
 fn device_names(list: &Value) -> Vec<String> {
     list["result"]
@@ -665,6 +748,15 @@ async fn pool_lease_on_host_is_renewed_and_released_there() {
     assert_eq!(details["device"]["id"], got["device"]["id"], "{details}");
     let mini_lease = got["lease"]["id"].as_str().unwrap().to_owned();
     let first = only_lease(&mini).await["holder"]["id"].as_u64().unwrap();
+    // `command_run pool.renew {lease}` without `host` goes where the lease
+    // was taken, as the docs tell agents to call it.
+    let renewed = mcp
+        .ok(
+            "command_run",
+            json!({ "command": "pool.renew", "params": { "lease": mini_lease } }),
+        )
+        .await;
+    assert!(renewed.to_string().contains(&mini_lease), "{renewed}");
 
     let on_lab = mcp
         .ok("pool_get", json!({ "base": "Base", "host": "lab" }))
@@ -700,6 +792,106 @@ async fn pool_lease_on_host_is_renewed_and_released_there() {
     mcp.ok("pool_release", json!({ "device": on_lab["device_ref"] }))
         .await;
     assert_eq!(lab.call("pool.list", json!({})).await.unwrap(), json!([]));
+
+    drop(mcp);
+    hosts.stop().await;
+}
+
+/// The lease on `c`'s daemon, if there is one.
+async fn any_lease(c: &Client) -> Option<Value> {
+    let rows = c.call("pool.list", json!({})).await.unwrap();
+    rows.as_array()?.first().map(|r| r["lease"].clone())
+}
+
+/// A `pool_get` whose boot is still going when mini's `ssh` dies: the
+/// watcher renews mini's leases at the reconnect, before this one is
+/// recorded, so MCP renews it itself once the job ends. Without that, the
+/// lease stays with the dead connection and is reaped after its grace.
+/// `command_run pool.release {lease}` without `host` then releases it on
+/// mini.
+#[tokio::test]
+async fn a_lease_recorded_after_a_reconnect_moves_to_the_new_connection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hosts = MultiHost::start(tmp.path(), None, vec![HostSpec::new("mini")]).await;
+    let mini = base_on(hosts.daemon(Some("mini"))).await;
+    let mcp = hosts.mcp().await;
+    let gate = hosts.daemon(Some("mini")).backend.gate_starts();
+
+    let get = mcp.call("pool_get", json!({ "base": "Base", "host": "mini" }));
+    let drive = async {
+        // The clone's lease exists, held by MCP's first connection, while
+        // its boot waits for the gate.
+        let first = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Some(l) = any_lease(&mini).await {
+                    break l["holder"]["id"].as_u64().unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("pool.get's lease");
+        hosts.kill_ssh("mini");
+        // The server saw that connection close: the lease is in its grace.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while any_lease(&mini)
+                .await
+                .is_some_and(|l| l["expires_at"].is_null())
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the lease in its grace period");
+        // MCP's link to mini is back.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let r = mcp
+                    .call(
+                        "command_run",
+                        json!({ "command": "host.budget", "host": "mini" }),
+                    )
+                    .await;
+                if r.is_error != Some(true) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("mini reconnected");
+        gate.add_permits(1);
+        first
+    };
+    let (got, first) = tokio::join!(get, drive);
+    assert_ne!(got.is_error, Some(true), "{}", text(&got));
+    let got = got.structured_content.unwrap_or_default();
+    let lease = got["lease"]["id"].as_str().unwrap().to_owned();
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let l = only_lease(&mini).await;
+            if l["id"] == lease.as_str()
+                && l["holder"]["kind"] == "connection"
+                && l["holder"]["id"].as_u64() != Some(first)
+                && l["expires_at"].is_null()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the lease moved to MCP's new connection");
+
+    let released = mcp
+        .ok(
+            "command_run",
+            json!({ "command": "pool.release", "params": { "lease": lease } }),
+        )
+        .await;
+    assert_eq!(released["released"], lease.as_str(), "{released}");
+    assert_eq!(mini.call("pool.list", json!({})).await.unwrap(), json!([]));
 
     drop(mcp);
     hosts.stop().await;
@@ -786,7 +978,8 @@ async fn hosts_list_lists_every_host_with_its_budget() {
             json!({ "budget_mb": budget_mb, "used_mb": 0, "free_mb": budget_mb }),
             "{h}"
         );
-        assert_eq!(h["connected"], true, "{h}");
+        // Connected before this call: only this machine.
+        assert_eq!(h["connected"], h["host"].is_null(), "{h}");
         assert!(
             h["os"].is_string() && h["arch"].is_string() && h["version"].is_string(),
             "{h}"
@@ -804,6 +997,20 @@ async fn hosts_list_lists_every_host_with_its_budget() {
     assert!(down["error"]["code"].is_string(), "{down}");
     assert_eq!(down["error"]["data"]["host"], "down", "{down}");
     assert!(down.get("budget").is_none(), "{down}");
+
+    // The first call connected mini and lab.
+    let list = mcp.ok("hosts_list", json!({})).await;
+    let connected: Vec<&Value> = list["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| &h["connected"])
+        .collect();
+    assert_eq!(
+        connected,
+        [&json!(true), &json!(true), &json!(true), &json!(false)],
+        "{list}"
+    );
     drop(mcp);
 
     let only = Mcp::connect_targets(hosts.only("mini").await, McpOptions::default()).await;
@@ -811,8 +1018,12 @@ async fn hosts_list_lists_every_host_with_its_budget() {
     let entries = list["hosts"].as_array().unwrap();
     assert_eq!(entries.len(), 1, "{list}");
     assert_eq!(
-        (&entries[0]["host"], &entries[0]["local"]),
-        (&json!("mini"), &json!(false)),
+        (
+            &entries[0]["host"],
+            &entries[0]["local"],
+            &entries[0]["connected"]
+        ),
+        (&json!("mini"), &json!(false), &json!(true)),
         "{list}"
     );
     assert_eq!(entries[0]["budget"]["budget_mb"], budget_of(64 * 1024));

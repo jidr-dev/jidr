@@ -41,13 +41,23 @@ pub struct Targets {
 struct Saved {
     paths: JidrPaths,
     ssh: SshOptions,
-    /// The copy of `hosts.json` routing uses; `None` until a name first needs
-    /// it (or while the file fails to load).
+    /// The last copy of `hosts.json` that loaded; `None` until a name first
+    /// needs it (or while the file has never loaded).
     hosts: Mutex<Option<Hosts>>,
-    /// One cell per host. The mutex is held only to get or insert a cell,
-    /// never across a connect; racing calls share the cell's one connect,
-    /// and a failed connect leaves it empty, so the next call retries.
-    remote: Mutex<HashMap<String, Arc<OnceCell<Arc<Client>>>>>,
+    /// One cell per saved host. The mutex is held only to get, insert or
+    /// drop a cell, never across a connect; racing calls share the cell's
+    /// one connect, and a failed connect leaves it empty, so the next call
+    /// retries.
+    remote: Mutex<HashMap<String, Cell>>,
+}
+
+/// A saved host's client, connected on first use.
+struct Cell {
+    /// The URL `hosts.json` gave the host when the cell was made: a cell
+    /// whose host is gone from the file, or has another URL now, is dropped.
+    /// `None` for X under `--host X`, which is never dropped.
+    url: Option<String>,
+    client: Arc<OnceCell<Arc<Client>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -92,7 +102,10 @@ impl Targets {
         let saved = Saved::new(paths, SshOptions::default());
         lock(&saved.remote).insert(
             host.to_owned(),
-            Arc::new(OnceCell::new_with(Some(Arc::new(client)))),
+            Cell {
+                url: None,
+                client: Arc::new(OnceCell::new_with(Some(Arc::new(client)))),
+            },
         );
         Self {
             local: None,
@@ -110,28 +123,28 @@ impl Targets {
 
     /// Where `device` goes: `(host, name)` with the `host/` prefix removed;
     /// `host: None` is this machine. Under `--host X` every name goes to X,
-    /// and a prefix naming another saved host is `usage`. `hosts.json` is
-    /// read again when a prefix isn't in the copy held, so a host saved
-    /// while MCP runs is reached; a file that fails to load fails this call.
+    /// and a prefix naming another saved host is `usage`. A name with a `/`
+    /// reads `hosts.json` again ([`reload`](Self::reload)), so a host saved
+    /// while MCP runs is reached and one removed is not; a file that fails
+    /// to load fails this call. A name with a `:` and no `/` is checked
+    /// against the copy held (read once when there is none): `mini:x` is
+    /// `usage` only when that copy knows `mini`, and a file that fails to
+    /// load never fails such a name (an adb-over-Wi-Fi serial is local).
     pub fn route(&self, device: &str) -> JidrResult<(Option<String>, String)> {
         let plain = (self.only.clone(), device.to_owned());
         let Some(saved) = &self.saved else {
             return Ok(plain);
         };
         // Only a `/` or a `:` can name a host: other names never read the file.
-        if !device.contains('/') && !device.contains(':') {
-            return Ok(plain);
-        }
-        let mut held = lock(&saved.hosts);
-        let unknown = |h: &Hosts| {
-            device
-                .split_once('/')
-                .is_some_and(|(prefix, _)| h.get(prefix).is_none())
-        };
-        if held.as_ref().is_none_or(unknown) {
-            *held = Some(Hosts::load(&saved.paths)?);
-        }
-        let Some(hosts) = held.as_ref() else {
+        let hosts = if device.contains('/') {
+            self.reload(saved)?
+        } else if device.contains(':') {
+            let held = lock(&saved.hosts).clone();
+            match held.map_or_else(|| self.reload(saved), Ok) {
+                Ok(hosts) => hosts,
+                Err(_) => return Ok(plain),
+            }
+        } else {
             return Ok(plain);
         };
         match hosts.resolve(device)? {
@@ -159,10 +172,31 @@ impl Targets {
         let Some(saved) = &self.saved else {
             return Err(JidrError::not_found(format!("no host named '{host}'")));
         };
-        let cell = lock(&saved.remote)
-            .entry(host.to_owned())
-            .or_default()
-            .clone();
+        // X's cell is filled from the start. Any other host is looked up in
+        // `hosts.json` as it is now, and gets a cell only when it is saved.
+        let only = match self.only.as_deref() {
+            Some(only) if only == host => lock(&saved.remote).get(host).map(|c| c.client.clone()),
+            _ => None,
+        };
+        let cell = match only {
+            Some(cell) => cell,
+            None => {
+                let hosts = self.reload(saved)?;
+                let url = hosts
+                    .get(host)
+                    .ok_or_else(|| JidrError::not_found(format!("no host named '{host}'")))?
+                    .url
+                    .clone();
+                lock(&saved.remote)
+                    .entry(host.to_owned())
+                    .or_insert_with(|| Cell {
+                        url: Some(url),
+                        client: Arc::default(),
+                    })
+                    .client
+                    .clone()
+            }
+        };
         cell.get_or_try_init(|| async {
             let client = Arc::new(
                 Client::connect_host_with(&saved.paths, host, CLIENT_NAME, &saved.ssh).await?,
@@ -176,6 +210,33 @@ impl Targets {
         .cloned()
     }
 
+    /// [`client`](Self::client) with the connect in a task of its own: a
+    /// caller that stops waiting (a timeout) leaves the connect to finish
+    /// and fill the host's cell for the next call, instead of killing its
+    /// `ssh` half way.
+    pub async fn client_detached(self: &Arc<Self>, host: Option<&str>) -> JidrResult<Arc<Client>> {
+        let targets = self.clone();
+        let host = host.map(str::to_owned);
+        tokio::spawn(async move { targets.client(host.as_deref()).await })
+            .await
+            .map_err(|e| JidrError::unexpected(format!("connecting the host failed: {e}")))?
+    }
+
+    /// Reads `hosts.json` again and keeps the copy. A saved host that is
+    /// gone from it, or whose URL changed, loses its client: the cell is
+    /// dropped (its `ssh` and lease watcher end once no call uses it), so
+    /// routing, [`served`](Self::served) and the next connect follow the
+    /// file. X under `--host X` keeps its client.
+    fn reload(&self, saved: &Saved) -> JidrResult<Hosts> {
+        let hosts = Hosts::load(&saved.paths)?;
+        lock(&saved.remote).retain(|name, cell| match &cell.url {
+            None => true,
+            Some(url) => hosts.get(name).is_some_and(|h| h.url == *url),
+        });
+        *lock(&saved.hosts) = Some(hosts.clone());
+        Ok(hosts)
+    }
+
     /// The client that holds this session's leases and runs the
     /// machine-wide tools: this machine's, or X's under `--host X`.
     pub fn home(&self) -> Option<Arc<Client>> {
@@ -184,7 +245,7 @@ impl Targets {
         }
         let only = self.only.as_deref()?;
         let saved = self.saved.as_ref()?;
-        lock(&saved.remote).get(only)?.get().cloned()
+        lock(&saved.remote).get(only)?.client.get().cloned()
     }
 
     /// The saved host the home client reaches: X under `--host X`, `None`
@@ -219,8 +280,9 @@ impl Targets {
     }
 
     /// The saved hosts this server serves, by name: X under `--host X`, else
-    /// every host in `hosts.json`, read again so a host saved while MCP runs
-    /// is in; none for [`Targets::single`]. Never connects.
+    /// every host in `hosts.json`, read again ([`reload`](Self::reload)) so
+    /// a host saved while MCP runs is in and one removed is out; none for
+    /// [`Targets::single`]. Never connects.
     pub fn served(&self) -> JidrResult<Vec<String>> {
         if let Some(only) = &self.only {
             return Ok(vec![only.clone()]);
@@ -228,19 +290,25 @@ impl Targets {
         let Some(saved) = &self.saved else {
             return Ok(Vec::new());
         };
-        let hosts = Hosts::load(&saved.paths)?;
+        let hosts = self.reload(saved)?;
         Ok(hosts.list().iter().map(|h| h.name.clone()).collect())
     }
 
     /// The saved hosts that have a client (connected once), by name, whether
-    /// or not the link is up now; under `--host X`, X. Never connects.
+    /// or not the link is up now; under `--host X`, X. `hosts.json` is read
+    /// again first ([`reload`](Self::reload)), so a host removed from it is
+    /// left out; a file that fails to load leaves the clients as they are.
+    /// Never connects.
     pub fn opened(&self) -> Vec<(String, Arc<Client>)> {
         let Some(saved) = &self.saved else {
             return Vec::new();
         };
+        if let Err(e) = self.reload(saved) {
+            tracing::debug!("hosts.json not read again: {e}");
+        }
         let mut opened: Vec<(String, Arc<Client>)> = lock(&saved.remote)
             .iter()
-            .filter_map(|(name, cell)| Some((name.clone(), cell.get()?.clone())))
+            .filter_map(|(name, cell)| Some((name.clone(), cell.client.get()?.clone())))
             .collect();
         opened.sort_by(|a, b| a.0.cmp(&b.0));
         opened
@@ -254,7 +322,7 @@ impl Targets {
             Some(h) => self
                 .saved
                 .as_ref()
-                .and_then(|s| lock(&s.remote).get(h)?.get().cloned()),
+                .and_then(|s| lock(&s.remote).get(h)?.client.get().cloned()),
         };
         client.is_some_and(|c| c.is_connected())
     }
@@ -364,10 +432,52 @@ mod tests {
         hosts.save(&paths).unwrap();
         assert_eq!(r("late/x").unwrap(), (Some("late".into()), "x".into()));
 
-        // A broken file fails the call that needs it, not plain names.
+        // Removed later: its prefix is a plain name again, although the copy
+        // held knew it.
+        let mut hosts = Hosts::load(&paths).unwrap();
+        hosts.remove("lab").unwrap();
+        hosts.save(&paths).unwrap();
+        assert_eq!(r("lab/R5CT").unwrap(), (None, "lab/R5CT".into()));
+
+        // A broken file fails the `/` names, which need it, not plain names
+        // nor `:` names, which go by the copy held.
         std::fs::write(paths.hosts_file(), "{").unwrap();
         assert!(r("other/x").is_err());
+        assert!(r("mini/Pixel").is_err());
         assert_eq!(r("Pixel").unwrap(), (None, "Pixel".into()));
+        assert_eq!(r("10.0.0.5:5555").unwrap(), (None, "10.0.0.5:5555".into()));
+        assert_eq!(
+            r("mini:Pixel").unwrap_err().code,
+            jidr_core::ErrorCode::Usage
+        );
+    }
+
+    /// A `hosts.json` that never loaded fails no name with a `:` and no `/`:
+    /// with no copy to go by, `mini:x` is a local name too.
+    #[test]
+    fn colon_names_never_fail_on_a_broken_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = saved(tmp.path(), &["mini"]);
+        std::fs::write(paths.hosts_file(), "{").unwrap();
+        let t = targets(paths, None);
+        for name in ["10.0.0.5:5555", "mini:Pixel"] {
+            assert_eq!(t.route(name).unwrap(), (None, name.into()), "{name}");
+        }
+        assert!(t.route("mini/Pixel").is_err());
+    }
+
+    /// A `host` that isn't a saved host is `not_found` and leaves no cell
+    /// behind, so names an agent makes up don't grow the map.
+    #[tokio::test]
+    async fn unknown_hosts_get_no_cell() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = targets(saved(tmp.path(), &["mini"]), None);
+        for name in ["nope", "other"] {
+            let e = t.client(Some(name)).await.unwrap_err();
+            assert_eq!(e.code, jidr_core::ErrorCode::NotFound, "{e:?}");
+        }
+        let cells = t.saved.as_ref().map(|s| lock(&s.remote).len());
+        assert_eq!(cells, Some(0));
     }
 
     #[test]
