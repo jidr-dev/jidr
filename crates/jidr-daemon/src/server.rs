@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::Daemon;
-use crate::audit::RemoteConn;
+use crate::audit::{Origin, RemoteConn};
 use crate::rpc::{
     self, HelloParams, HelloResult, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR, Request,
     Response, RpcError,
@@ -141,7 +141,7 @@ pub(crate) async fn handle_connection(daemon: Arc<Daemon>, r: Reader, mut w: Wri
             let Some(source) = source else {
                 break;
             };
-            remote = Some(Arc::new(RemoteConn::new(source)));
+            remote = Some(Arc::new(RemoteConn::new(Origin::Ssh(source))));
             daemon.remote_connected();
             continue;
         }

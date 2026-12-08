@@ -13,31 +13,47 @@ pub struct AuditLog {
     path: PathBuf,
 }
 
-/// What the daemon knows about a remote connection: where it came from (the
-/// `dial` line) and, after `hello`, what it calls itself.
+/// How a remote connection reached the daemon.
+#[derive(Debug)]
+pub(crate) enum Origin {
+    /// Bridged by `jidr daemon dial` over `ssh`; the `dial` line's params.
+    Ssh(DialParams),
+}
+
+/// What the daemon knows about a remote connection: where it came from and,
+/// after `hello`, what it calls itself.
 #[derive(Debug)]
 pub(crate) struct RemoteConn {
-    pub(crate) source: DialParams,
+    pub(crate) origin: Origin,
     pub(crate) client: std::sync::OnceLock<String>,
 }
 
 impl RemoteConn {
-    pub(crate) fn new(source: DialParams) -> Self {
+    pub(crate) fn new(origin: Origin) -> Self {
         Self {
-            source,
+            origin,
             client: std::sync::OnceLock::new(),
         }
     }
 
     fn entry(&self, event: &str, conn: u64) -> Value {
-        json!({
+        let mut entry = json!({
             "time": chrono::Utc::now().to_rfc3339(),
             "event": event,
             "connection": conn,
             "client": self.client.get(),
-            "ssh_client": self.source.ssh_client,
-            "ssh_connection": self.source.ssh_connection,
-        })
+        });
+        let Some(obj) = entry.as_object_mut() else {
+            return entry;
+        };
+        match &self.origin {
+            Origin::Ssh(dial) => {
+                obj.insert("transport".into(), json!("ssh"));
+                obj.insert("ssh_client".into(), json!(dial.ssh_client));
+                obj.insert("ssh_connection".into(), json!(dial.ssh_connection));
+            }
+        }
+        entry
     }
 }
 

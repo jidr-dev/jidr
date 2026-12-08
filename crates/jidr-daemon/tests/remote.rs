@@ -156,6 +156,7 @@ async fn remote_connections_and_destructive_commands_are_audited() {
     assert_eq!(lines.len(), 2, "{text}");
     assert_eq!(lines[0]["event"], "connection");
     assert_eq!(lines[0]["client"], "remote-test");
+    assert_eq!(lines[0]["transport"], "ssh");
     assert_eq!(lines[0]["ssh_client"], "10.0.0.2 5000 22");
     assert_eq!(lines[1]["event"], "command");
     assert_eq!(lines[1]["method"], "device.delete");
