@@ -615,6 +615,44 @@ pub fn syncs(v: &Value) -> String {
     )
 }
 
+/// One batch of a remote sync (`jidr sync start` on a host): what went to
+/// the host's staging folder.
+pub fn sync_batch(put: u64, deleted: u64, bytes: u64, sent: u64) -> String {
+    let mut parts = Vec::new();
+    if put > 0 {
+        parts.push(format!(
+            "sent {put} {} ({}, {} over the connection)",
+            if put == 1 { "file" } else { "files" },
+            size(bytes),
+            size(sent)
+        ));
+    }
+    if deleted > 0 {
+        parts.push(format!(
+            "deleted {deleted} {}",
+            if deleted == 1 { "path" } else { "paths" }
+        ));
+    }
+    if parts.is_empty() {
+        return "Synced: nothing changed.".into();
+    }
+    format!("Synced: {}.", parts.join(", "))
+}
+
+/// A byte count for people: `512 B`, `1.5 kB`, `2.4 MB`, `1.1 GB`.
+pub fn size(bytes: u64) -> String {
+    let b = bytes as f64;
+    if bytes < 1000 {
+        format!("{bytes} B")
+    } else if b < 1e6 {
+        format!("{:.1} kB", b / 1e3)
+    } else if b < 1e9 {
+        format!("{:.1} MB", b / 1e6)
+    } else {
+        format!("{:.1} GB", b / 1e9)
+    }
+}
+
 /// The first 8 characters of an id (enough for `jidr sync stop`).
 fn short_id(id: &str) -> &str {
     id.get(..8).unwrap_or(id)
@@ -698,6 +736,23 @@ mod tests {
         assert_eq!(recording(&v), "Saved /m/a.mp4 (5 s).");
         let v = json!({ "path": "/m/a.mp4", "duration_s": 4.9, "audio": false });
         assert_eq!(recording(&v), "Saved /m/a.mp4 (5 s, no audio).");
+    }
+
+    #[test]
+    fn remote_sync_batches_and_sizes() {
+        assert_eq!(size(999), "999 B");
+        assert_eq!(size(1_500), "1.5 kB");
+        assert_eq!(size(2_400_000), "2.4 MB");
+        assert_eq!(
+            sync_batch(1, 0, 1_500, 0),
+            "Synced: sent 1 file (1.5 kB, 0 B over the connection)."
+        );
+        assert_eq!(
+            sync_batch(3, 2, 3_000, 2_000),
+            "Synced: sent 3 files (3.0 kB, 2.0 kB over the connection), deleted 2 paths."
+        );
+        assert_eq!(sync_batch(0, 1, 0, 0), "Synced: deleted 1 path.");
+        assert_eq!(sync_batch(0, 0, 0, 0), "Synced: nothing changed.");
     }
 
     #[test]

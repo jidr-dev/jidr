@@ -516,6 +516,15 @@ async fn run(mut cli: Cli, out: Out) -> JidrResult<()> {
     {
         return forward::run(client, &paths, out, host, device, *port).await;
     }
+    // Runs until Ctrl-C and then stops the sync; `jidr shell` would take
+    // that Ctrl-C for itself and leave the sync running.
+    if client.is_remote()
+        && let Cmd::Sync {
+            cmd: cmd @ SyncCmd::Start { .. },
+        } = cli.cmd
+    {
+        return sync(&client, out, cmd).await;
+    }
     dispatch(&client, cli.cmd, out).await
 }
 
@@ -625,12 +634,29 @@ fn remove_server_service(home: &Path) -> JidrResult<Option<PathBuf>> {
 
 /// `jidr sync …` (#27).
 async fn sync(c: &Client, out: Out, cmd: SyncCmd) -> JidrResult<()> {
-    if c.is_remote() {
-        return Err(JidrError::usage(
-            "`sync` is not available on remote hosts yet",
-        ));
-    }
     match cmd {
+        SyncCmd::Start {
+            device,
+            local,
+            remote,
+            ignore,
+            no_default_ignore,
+            max_files,
+            no_wait,
+        } if c.is_remote() => {
+            if no_wait {
+                return Err(JidrError::usage(
+                    "`--no-wait` doesn't apply on a remote host: a remote sync runs while this command runs (Ctrl-C stops it)",
+                ));
+            }
+            let opts = jidr_client::sync::SyncOptions {
+                remote,
+                ignore,
+                no_default_ignore,
+                max_files,
+            };
+            remote_sync(c, out, &device, &local, opts).await?;
+        }
         SyncCmd::Start {
             device,
             local,
@@ -688,6 +714,172 @@ async fn sync(c: &Client, out: Out, cmd: SyncCmd) -> JidrResult<()> {
         }
     }
     Ok(())
+}
+
+/// `jidr sync start` on a remote host (D53): the folder is mirrored into a
+/// staging folder on the host while this command runs (the host can't read
+/// it), until Ctrl-C stops the sync and exits 0. Prints the first copy's
+/// progress and one line per batch; `--json` prints one object, the sync,
+/// once the first copy is on the host (or the stopped sync on a Ctrl-C
+/// before that). A sync that ends on the host is an error.
+async fn remote_sync(
+    c: &Client,
+    out: Out,
+    device: &str,
+    local: &Path,
+    opts: jidr_client::sync::SyncOptions,
+) -> JidrResult<()> {
+    let mut sync = jidr_client::sync::RemoteSync::start(c, device, local, opts)
+        .await
+        .map_err(|e| missing_provider("file.sync.start", e))?;
+    let mut rx = sync.events();
+    // Polled once now, so a Ctrl-C from here on is caught, not fatal.
+    let mut ctrl_c = std::pin::pin!(tokio::signal::ctrl_c());
+    let _ = tokio::time::timeout(Duration::ZERO, ctrl_c.as_mut()).await;
+    let mut report = SyncReport {
+        out,
+        id: sync.id(),
+        local: sync.local().display().to_string(),
+        dest: format!("{device}:{}", sync.remote()),
+        shown: false,
+        progress: false,
+    };
+    let ended = {
+        let mut run = std::pin::pin!(sync.run());
+        loop {
+            tokio::select! {
+                r = &mut run => break Some(r),
+                _ = ctrl_c.as_mut() => break None,
+                Some(ev) = rx.recv() => report.event(c, ev).await,
+            }
+        }
+    };
+    while let Ok(ev) = rx.try_recv() {
+        report.event(c, ev).await;
+    }
+    report.end_progress();
+    match ended {
+        Some(Ok(stopped)) => Err(sync_ended(&stopped, &report.local)),
+        Some(Err(e)) => Err(e),
+        None => {
+            let v = sync.stop().await?.unwrap_or(Value::Null);
+            if !(out.json && report.shown) {
+                out.ok(&v, |_| {
+                    format!("Stopped syncing {} to {}.", report.local, report.dest)
+                });
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Prints what a remote sync does (`jidr sync start` on a host).
+struct SyncReport {
+    out: Out,
+    /// The sync's id, new after a reconnect.
+    id: Uuid,
+    local: String,
+    dest: String,
+    /// The result (the sync after its first copy) was printed.
+    shown: bool,
+    /// A progress line is open on stderr.
+    progress: bool,
+}
+
+impl SyncReport {
+    async fn event(&mut self, c: &Client, ev: jidr_client::sync::SyncEvent) {
+        use jidr_client::sync::SyncEvent;
+        match ev {
+            SyncEvent::Copying { files, .. } => self.progress(&format!("Copying 0/{files} files")),
+            SyncEvent::Copied {
+                files, total_files, ..
+            } => self.progress(&format!("Copying {files}/{total_files} files")),
+            SyncEvent::Mirrored { files, bytes, sent } => {
+                self.end_progress();
+                let text = format!(
+                    "{files} files ({}, {} sent)",
+                    output::size(bytes),
+                    output::size(sent)
+                );
+                if self.shown {
+                    self.out.info(&format!("Copied the folder again: {text}."));
+                    return;
+                }
+                self.shown = true;
+                // The sync as the host has it now, as `jidr sync list` shows it.
+                let list = c.call("file.sync.list", json!({})).await.ok();
+                let v = list
+                    .as_ref()
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.iter().find(|s| s["id"] == json!(self.id)).cloned())
+                    .unwrap_or_else(|| json!({ "id": self.id }));
+                self.out.ok(&v, |_| {
+                    format!(
+                        "Syncing {} to {}: {text} copied; watching for changes.",
+                        self.local, self.dest
+                    )
+                });
+                self.out.info("Press Ctrl-C to stop syncing.");
+            }
+            SyncEvent::Batch {
+                put,
+                deleted,
+                bytes,
+                sent,
+            } => {
+                self.end_progress();
+                self.out
+                    .info(&output::sync_batch(put, deleted, bytes, sent));
+            }
+            SyncEvent::Failed { path, message } => {
+                self.end_progress();
+                self.out.info(&format!("Couldn't sync {path}: {message}"));
+            }
+            SyncEvent::Reconnecting => {
+                self.end_progress();
+                self.out
+                    .info("The connection was lost; the sync starts again once it is back.");
+            }
+            SyncEvent::Restarted { id, .. } => {
+                self.id = id;
+                self.out.info("Reconnected; checking the folder again.");
+            }
+            SyncEvent::DeviceError { message } => {
+                self.end_progress();
+                self.out.info(&format!(
+                    "Copying to the device failed: {message}; still watching."
+                ));
+            }
+            SyncEvent::Pushed { .. } | SyncEvent::Stopped(_) => {}
+        }
+    }
+
+    fn progress(&mut self, text: &str) {
+        self.out.progress_text(text);
+        self.progress = true;
+    }
+
+    fn end_progress(&mut self) {
+        if std::mem::take(&mut self.progress) {
+            self.out.progress_done();
+        }
+    }
+}
+
+/// The error of a remote sync that ended on the host or here: `not_found`
+/// (exit 3) like a local sync that stops before its first copy ends, except
+/// a watcher that failed (`unexpected`).
+fn sync_ended(stopped: &jidr_client::sync::Stopped, local: &str) -> JidrError {
+    let reason = stopped.reason.as_str();
+    let e = match reason {
+        "device_stopped" => JidrError::not_found("the sync ended: its device stopped"),
+        "device_deleted" => JidrError::not_found("the sync ended: its device was deleted"),
+        "requested" => JidrError::not_found("the sync was stopped (`jidr sync stop`)"),
+        "folder_gone" => JidrError::not_found(format!("the sync ended: {local} is gone")),
+        "watch_failed" => JidrError::unexpected(format!("the sync ended: watching {local} failed")),
+        _ => JidrError::not_found(format!("the sync ended ({reason})")),
+    };
+    e.with_data(json!({ "id": stopped.id, "reason": reason }))
 }
 
 /// Follows a new sync's events until its first copy ends; returns the sync
@@ -768,6 +960,13 @@ async fn dispatch(c: &Client, cmd: Cmd, out: Out) -> JidrResult<()> {
         } => {
             return Err(JidrError::usage(
                 "`remote adb` can't run inside `jidr shell`; run it in a terminal",
+            ));
+        }
+        Cmd::Sync {
+            cmd: SyncCmd::Start { .. },
+        } if c.is_remote() => {
+            return Err(JidrError::usage(
+                "`sync start` on a remote host can't run inside `jidr shell`; run it in a terminal",
             ));
         }
         Cmd::Completions { .. }

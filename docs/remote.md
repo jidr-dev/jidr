@@ -162,7 +162,7 @@ What is not there yet (the CLI and MCP only; no desktop app):
 
 - **No desktop app.** Jidr.app doesn't show remote hosts or their devices yet (phase 2, [#140](https://github.com/jidr-dev/jidr/issues/140)). There is no remote video stream, so there is no remote player.
 - **Interactive shells need a macOS or Linux client.** `jidr phone shell mini/<serial>` without a command opens a shell on the phone through a stream (raw terminal, window resizes, the shell's exit code); on a Windows client it is a usage error (exit 2), give it a command. `jidr device shell mini/<name>` (an emulator) works the same way through a `shell` stream; with a command (`jidr device shell mini/<name> echo hi`) it runs with no PTY and no stdin, like `phone shell … <command…>`, on every client. Neither interactive form runs inside `jidr shell`.
-- **No synced folders.** `jidr sync …` is not available on a host (exit 2).
+- **Synced folders run in the foreground.** `jidr --host mini sync start Pixel ./dist` keeps running while it syncs and Ctrl-C stops it; there is no `--no-wait`, and the sync ends when the connection is gone for good. See [cli.md](cli.md#remote-hosts).
 - **adb forwarding is for emulators.** `jidr remote adb` reaches a running emulator's adb port, not its console or gRPC ports, and not a USB phone (use `jidr phone shell` for a phone).
 - **One host per MCP server.** `jidr mcp --host` serves one host; there is no multi-host MCP and no placement across hosts.
 - **Folders.** Pulling a folder from a device is not supported on a host, and `push` of a folder is refused.
