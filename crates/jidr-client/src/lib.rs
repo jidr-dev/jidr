@@ -32,6 +32,7 @@ pub mod hosts;
 pub mod resolve;
 pub mod ssh;
 pub mod stream;
+pub mod sync;
 pub mod transport;
 
 /// The client version sent in `hello`; must equal the daemon's.
@@ -57,6 +58,7 @@ const FIRST_RELEASE: &[(&str, &str)] = &[
     ("transfer.list", "0.12.0"),
     ("transfer.delete", "0.12.0"),
     ("stream.open", "0.12.0"),
+    ("transfer.put", "0.12.0"),
 ];
 
 /// The release that first had `command`, when the table knows it.

@@ -3055,11 +3055,13 @@ version = "0.11.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
+ "futures",
  "hex",
  "jidr-backend",
  "jidr-core",
  "jidr-daemon",
  "jidr-testkit",
+ "notify",
  "serde",
  "serde_json",
  "sha2",
