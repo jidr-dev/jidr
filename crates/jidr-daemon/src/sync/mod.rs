@@ -12,6 +12,13 @@
 //! a daemon restart: the folder may have changed a lot meanwhile, and a new
 //! `file.sync.start` checks its size again instead of writing to a device
 //! that was started for something else.
+//!
+//! A remote connection (D53) can't name a folder on the server. Without
+//! `local`, `file.sync.start` creates a staging folder,
+//! `<transfers>/sync/<sync id>/`, and syncs it like any folder; the client
+//! mirrors its own folder into it. Such a sync belongs to its connection: it
+//! ends with `client_gone` when the connection closes, and its staging
+//! folder is deleted whenever it ends.
 
 pub mod plan;
 
@@ -50,9 +57,13 @@ const ADB_TIMEOUT: Duration = Duration::from_secs(600);
 pub struct StartParams {
     /// Device name or id (must be running).
     pub device: String,
-    /// Folder on this machine (an absolute path).
-    pub local: PathBuf,
-    /// Folder on the device; default `/sdcard/Download/<the local folder's name>`.
+    /// Folder on this machine (an absolute path). Required on a local
+    /// connection; refused on a remote one, which leaves it out and fills
+    /// the returned `staging` folder instead.
+    #[serde(default)]
+    pub local: Option<PathBuf>,
+    /// Folder on the device; default `/sdcard/Download/<the local folder's
+    /// name>`. Required without `local`.
     #[serde(default)]
     pub remote: Option<String>,
     /// More file or folder names to skip at any depth (exact names, not
@@ -65,6 +76,11 @@ pub struct StartParams {
     /// Refuse a folder with more files than this, after skips (default 10000).
     #[serde(default)]
     pub max_files: Option<u64>,
+    /// A remote sync (one with a staging folder) to stop first, such as the
+    /// one this client started before it reconnected. An id that names no
+    /// sync is ignored.
+    #[serde(default)]
+    pub replace: Option<Uuid>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -100,7 +116,12 @@ pub struct SyncInfo {
     pub device: Uuid,
     /// The device's name when the sync started.
     pub name: String,
+    /// The synced folder on this machine: the staging folder of a remote sync.
     pub local: PathBuf,
+    /// A remote sync's staging folder (`<transfers>/sync/<id>`), for the
+    /// client to fill; absent for a sync of a local folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging: Option<PathBuf>,
     pub remote: String,
     pub state: SyncState,
     /// Files in the folder when the sync started, after skips.
@@ -129,6 +150,78 @@ pub enum StopReason {
     DeviceDeleted,
     FolderGone,
     WatchFailed,
+    /// The connection that started a remote sync closed.
+    ClientGone,
+}
+
+// ---- staging folders ------------------------------------------------------
+
+/// The folder under the transfers folder that holds staging folders.
+pub const STAGING_DIR: &str = "sync";
+
+/// A remote sync's staging folder and the connection it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedSync {
+    pub connection: u64,
+    pub folder: PathBuf,
+}
+
+/// Remote syncs' staging folders by sync id (D53), shared by the sync and
+/// transfers providers. Whoever removes an entry deletes its folder.
+#[derive(Debug, Default)]
+pub struct Staging {
+    syncs: Mutex<HashMap<Uuid, StagedSync>>,
+}
+
+impl Staging {
+    /// Sync `id`'s staging folder and connection; `None` when it isn't a
+    /// remote sync (or has ended).
+    pub fn get(&self, id: Uuid) -> Option<StagedSync> {
+        lock(&self.syncs).get(&id).cloned()
+    }
+
+    /// The remote syncs of connection `conn`, those still starting included.
+    pub fn of_connection(&self, conn: u64) -> Vec<Uuid> {
+        lock(&self.syncs)
+            .iter()
+            .filter(|(_, s)| s.connection == conn)
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    fn insert(&self, id: Uuid, staged: StagedSync) {
+        lock(&self.syncs).insert(id, staged);
+    }
+
+    /// Forgets sync `id` and deletes its staging folder. `false` when it
+    /// wasn't there.
+    fn remove(&self, id: Uuid) -> bool {
+        let Some(staged) = lock(&self.syncs).remove(&id) else {
+            return false;
+        };
+        if let Err(e) = std::fs::remove_dir_all(&staged.folder)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(sync = %id, "removing {}: {e}", staged.folder.display());
+        }
+        true
+    }
+}
+
+/// A staging entry that is removed again, folder and all, unless the start
+/// that made it went through.
+struct Staged<'a> {
+    staging: &'a Staging,
+    id: Uuid,
+    keep: bool,
+}
+
+impl Drop for Staged<'_> {
+    fn drop(&mut self) {
+        if !self.keep {
+            self.staging.remove(self.id);
+        }
+    }
 }
 
 // ---- provider -----------------------------------------------------------
@@ -143,14 +236,16 @@ type Syncs = Mutex<HashMap<Uuid, Entry>>;
 pub struct SyncProvider {
     state: Arc<State>,
     syncs: Arc<Syncs>,
+    staging: Arc<Staging>,
     listening: AtomicBool,
 }
 
 impl SyncProvider {
-    pub fn new(state: Arc<State>) -> Self {
+    pub fn new(state: Arc<State>, staging: Arc<Staging>) -> Self {
         Self {
             state,
             syncs: Arc::new(Mutex::new(HashMap::new())),
+            staging,
             listening: AtomicBool::new(false),
         }
     }
@@ -164,16 +259,54 @@ impl SyncProvider {
         let rx = self.state.subscribe();
         let syncs = Arc::downgrade(&self.syncs);
         let state = Arc::downgrade(&self.state);
-        tokio::spawn(watch_devices(rx, syncs, state));
+        tokio::spawn(watch_devices(rx, syncs, self.staging.clone(), state));
     }
 
-    async fn start(&self, p: StartParams) -> JidrResult<Value> {
+    async fn start(&self, ctx: &CallCtx, p: StartParams) -> JidrResult<Value> {
         self.listen();
+        match (&p.local, ctx.remote) {
+            // `confine` refuses it first; kept here so a remote connection
+            // can never name a folder on this machine.
+            (Some(_), true) => {
+                return Err(JidrError::usage(
+                    "file.sync.start is not available on remote hosts yet",
+                ));
+            }
+            (Some(_), false) if p.replace.is_some() => {
+                return Err(JidrError::usage(
+                    "replace only applies to a remote sync, started without local",
+                ));
+            }
+            (None, false) => {
+                return Err(JidrError::usage("invalid params: missing field `local`"));
+            }
+            (None, true) if p.remote.is_none() => {
+                return Err(JidrError::usage(
+                    "remote (the device folder) is required on a remote connection",
+                ));
+            }
+            _ => {}
+        }
         let d = self.state.device(&p.device).await?;
         let info = self.state.connect_info(d.id).await?;
-        let local = host_folder(&p.local)?;
-        let remote = device_folder(p.remote.as_deref(), &local)?;
-        taken(&lock(&self.syncs), d.id, &d.name, &remote)?;
+        if let Some(old) = p.replace {
+            self.replace(old)?;
+        }
+        let id = Uuid::new_v4();
+        let (local, remote, mut staged) = match &p.local {
+            Some(local) => {
+                let local = host_folder(local)?;
+                let remote = device_folder(p.remote.as_deref(), &local)?;
+                taken(&lock(&self.syncs), d.id, &d.name, &remote)?;
+                (local, remote, None)
+            }
+            None => {
+                let remote = device_folder(p.remote.as_deref(), Path::new(""))?;
+                taken(&lock(&self.syncs), d.id, &d.name, &remote)?;
+                let (folder, guard) = self.stage(id, ctx.connection.unwrap_or(0))?;
+                (folder, remote, Some(guard))
+            }
+        };
         let ignore = Ignore::new(!p.no_default_ignore, &p.ignore);
         let max = p.max_files.unwrap_or(DEFAULT_MAX_FILES);
         let mirror = {
@@ -191,10 +324,11 @@ impl SyncProvider {
             .watch(&local, notify::RecursiveMode::Recursive)
             .map_err(|e| JidrError::unexpected(format!("can't watch {}: {e}", local.display())))?;
         let sync = SyncInfo {
-            id: Uuid::new_v4(),
+            id,
             device: d.id,
             name: d.name.clone(),
             local: local.clone(),
+            staging: staged.is_some().then(|| local.clone()),
             remote,
             state: SyncState::Mirroring,
             files: mirror.files,
@@ -220,12 +354,23 @@ impl SyncProvider {
             info: shared.clone(),
             state: Arc::downgrade(&self.state),
             syncs: Arc::downgrade(&self.syncs),
+            staging: self.staging.clone(),
         };
         {
             // Checked again under the lock: another start may have won
             // while this one scanned.
             let mut syncs = lock(&self.syncs);
             taken(&syncs, d.id, &d.name, &sync.remote)?;
+            // The connection closed, or a `replace` ended this sync, while
+            // it started.
+            if staged.is_some() && self.staging.get(id).is_none() {
+                return Err(JidrError::unexpected(
+                    "the sync was stopped while it started",
+                ));
+            }
+            if let Some(g) = staged.as_mut() {
+                g.keep = true;
+            }
             self.state.emit("file.sync.started", to_value(&sync)?);
             // The watcher lives as long as the task.
             let task = tokio::spawn(async move {
@@ -236,10 +381,69 @@ impl SyncProvider {
         }
         // The device may have stopped before the listener saw it.
         if self.state.instance(d.id).is_none() {
-            end(&self.syncs, &self.state, sync.id, StopReason::DeviceStopped);
+            end(
+                &self.syncs,
+                &self.staging,
+                &self.state,
+                sync.id,
+                StopReason::DeviceStopped,
+            );
             return Err(JidrError::not_found(format!("{} stopped", d.name)));
         }
         to_value(&sync)
+    }
+
+    /// Creates sync `id`'s staging folder, `<transfers>/sync/<id>`, owned by
+    /// connection `conn`: its canonical path, and the entry to keep.
+    fn stage(&self, id: Uuid, conn: u64) -> JidrResult<(PathBuf, Staged<'_>)> {
+        let transfers = self.state.paths.transfers_dir();
+        let dir = transfers.join(STAGING_DIR).join(id.to_string());
+        let made = crate::transfers::create_dir(&transfers)
+            .and_then(|()| std::fs::create_dir_all(&dir))
+            .and_then(|()| std::fs::canonicalize(&dir));
+        let folder = match made {
+            Ok(folder) => folder,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(JidrError::unexpected(format!(
+                    "creating the staging folder {}: {e}",
+                    dir.display()
+                )));
+            }
+        };
+        self.staging.insert(
+            id,
+            StagedSync {
+                connection: conn,
+                folder: folder.clone(),
+            },
+        );
+        let guard = Staged {
+            staging: &self.staging,
+            id,
+            keep: false,
+        };
+        Ok((folder, guard))
+    }
+
+    /// `replace`: ends remote sync `old` (its connection may stay open a
+    /// while after the client reconnected). An unknown id is ignored; a sync
+    /// of a local folder is `usage`.
+    fn replace(&self, old: Uuid) -> JidrResult<()> {
+        if self.staging.get(old).is_some() {
+            end(
+                &self.syncs,
+                &self.staging,
+                &self.state,
+                old,
+                StopReason::Requested,
+            );
+        } else if lock(&self.syncs).contains_key(&old) {
+            return Err(JidrError::usage(format!(
+                "sync {old} is not a remote sync; stop it with file.sync.stop"
+            )));
+        }
+        Ok(())
     }
 
     fn find(&self, sel: &str) -> JidrResult<Uuid> {
@@ -294,20 +498,39 @@ impl CommandProvider for SyncProvider {
         ]
     }
 
-    async fn call(&self, _ctx: &CallCtx, method: &str, params: Value) -> JidrResult<Value> {
+    async fn call(&self, ctx: &CallCtx, method: &str, params: Value) -> JidrResult<Value> {
         match method {
-            "file.sync.start" => self.start(parse_params(params)?).await,
+            "file.sync.start" => self.start(ctx, parse_params(params)?).await,
             "file.sync.stop" => {
                 let p: StopParams = parse_params(params)?;
                 let id = self.find(&p.id)?;
-                let info = end(&self.syncs, &self.state, id, StopReason::Requested)
-                    .ok_or_else(|| JidrError::not_found(format!("no sync {id}")))?;
+                let info = end(
+                    &self.syncs,
+                    &self.staging,
+                    &self.state,
+                    id,
+                    StopReason::Requested,
+                )
+                .ok_or_else(|| JidrError::not_found(format!("no sync {id}")))?;
                 to_value(&info)
             }
             "file.sync.list" => self.list(parse_params(params)?).await,
             other => Err(JidrError::usage(format!(
                 "sync provider has no command {other}"
             ))),
+        }
+    }
+
+    /// A remote sync belongs to its connection: it ends with `client_gone`.
+    fn connection_closed(&self, conn: u64) {
+        for id in self.staging.of_connection(conn) {
+            end(
+                &self.syncs,
+                &self.staging,
+                &self.state,
+                id,
+                StopReason::ClientGone,
+            );
         }
     }
 }
@@ -358,10 +581,21 @@ pub fn overlaps(a: &str, b: &str) -> bool {
     a == b || inside(a, b) || inside(b, a)
 }
 
-/// Removes a sync, stops its task and announces it. `None` if it was gone.
-fn end(syncs: &Syncs, state: &State, id: Uuid, reason: StopReason) -> Option<SyncInfo> {
-    let entry = lock(syncs).remove(&id)?;
-    entry.task.abort();
+/// Removes a sync, stops its task, deletes a remote sync's staging folder
+/// (also of one still starting) and announces it. `None` if it was gone.
+fn end(
+    syncs: &Syncs,
+    staging: &Staging,
+    state: &State,
+    id: Uuid,
+    reason: StopReason,
+) -> Option<SyncInfo> {
+    let entry = lock(syncs).remove(&id);
+    if let Some(e) = &entry {
+        e.task.abort();
+    }
+    staging.remove(id);
+    let entry = entry?;
     let info = lock(&entry.info).clone();
     state.emit(
         "file.sync.stopped",
@@ -375,6 +609,7 @@ fn end(syncs: &Syncs, state: &State, id: Uuid, reason: StopReason) -> Option<Syn
 async fn watch_devices(
     mut rx: broadcast::Receiver<jidr_core::rpc::Event>,
     syncs: Weak<Syncs>,
+    staging: Arc<Staging>,
     state: Weak<State>,
 ) {
     loop {
@@ -407,7 +642,7 @@ async fn watch_devices(
             Err(broadcast::error::RecvError::Closed) => return,
         };
         for (id, reason) in ended {
-            end(&syncs, &state, id, reason);
+            end(&syncs, &staging, &state, id, reason);
         }
     }
 }
@@ -433,6 +668,7 @@ struct Run {
     info: Arc<Mutex<SyncInfo>>,
     state: Weak<State>,
     syncs: Weak<Syncs>,
+    staging: Arc<Staging>,
 }
 
 impl Run {
@@ -625,6 +861,7 @@ impl Run {
             return;
         };
         if lock(&syncs).remove(&self.id).is_some() {
+            self.staging.remove(self.id);
             state.emit(
                 "file.sync.stopped",
                 json!({ "id": self.id, "device": self.device, "reason": reason }),

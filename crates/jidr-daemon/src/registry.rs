@@ -68,6 +68,14 @@ impl Registry {
     pub fn providers(&self) -> &[Arc<dyn CommandProvider>] {
         &self.providers
     }
+
+    /// Tells every provider, in registration order, that connection `conn`
+    /// closed.
+    pub fn connection_closed(&self, conn: u64) {
+        for p in &self.providers {
+            p.connection_closed(conn);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -33,6 +33,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::state::{State, lock};
+use crate::sync::Staging;
 
 /// The size of a `transfer.write` and `transfer.read` chunk (decoded).
 pub const CHUNK_SIZE: usize = 1024 * 1024;
@@ -657,15 +658,26 @@ impl Folder {
 pub struct TransfersProvider {
     state: Arc<State>,
     folder: Arc<Folder>,
+    staging: Arc<Staging>,
 }
 
 impl TransfersProvider {
-    pub fn new(state: Arc<State>) -> Self {
+    pub fn new(state: Arc<State>, staging: Arc<Staging>) -> Self {
         let folder = Arc::new(Folder {
             dir: state.paths.transfers_dir(),
             uploads: Mutex::new(HashMap::new()),
         });
-        Self { state, folder }
+        Self {
+            state,
+            folder,
+            staging,
+        }
+    }
+
+    /// Remote syncs' staging folders, shared with the sync provider: who
+    /// owns which `sync/<id>` folder.
+    pub fn staging(&self) -> &Arc<Staging> {
+        &self.staging
     }
 }
 

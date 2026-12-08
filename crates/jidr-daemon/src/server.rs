@@ -319,11 +319,17 @@ impl Daemon {
         .map_err(|e| JidrError::unexpected(e.to_string()))
     }
 
-    /// The rules for a remote connection (D53): `file.sync.start` isn't
-    /// available, and with `remote_paths: confined` every declared path param
-    /// must be inside the transfers folder.
+    /// The rules for a remote connection (D53): a command whose paths are
+    /// folders on this machine (`file.sync.start`) can't name one, and with
+    /// `remote_paths: confined` every declared path param must be inside the
+    /// transfers folder.
     fn confine(&self, spec: &CommandSpec, params: &Value) -> JidrResult<()> {
-        if spec.path_note == Some(PathNote::LocalFolder) {
+        let names_a_path = || {
+            spec.paths
+                .keys()
+                .any(|p| params.get(p).is_some_and(|v| !v.is_null()))
+        };
+        if spec.path_note == Some(PathNote::LocalFolder) && names_a_path() {
             return Err(JidrError::usage(format!(
                 "{} is not available on remote hosts yet",
                 spec.id
