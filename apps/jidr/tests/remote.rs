@@ -531,14 +531,13 @@ fn a_file_a_command_writes_on_a_host_is_downloaded_to_the_local_path() {
 }
 
 #[test]
-fn sync_and_an_interactive_phone_shell_are_not_available_on_a_host() {
+fn sync_is_not_available_on_a_host() {
     let h = hosted_with_mini();
     let dir = tempfile::tempdir().unwrap();
     for args in [
         vec!["sync", "start", "Pixel", dir.path().to_str().unwrap()],
         vec!["sync", "list"],
         vec!["sync", "stop", "abc"],
-        vec!["phone", "shell", "P1"],
     ] {
         let mut all = vec!["--host", "mini"];
         all.extend(args);

@@ -724,18 +724,17 @@ pub(crate) fn diff(
     out
 }
 
-/// `selector` when it is the serial of a ready phone (not an emulator):
-/// `logcat.follow` takes phones too.
-pub async fn ready_serial(adb: &Adb, selector: &str) -> Option<String> {
-    let entries = adb.clone().with_timeout(QUICK).devices_long().await.ok()?;
-    entries
-        .into_iter()
-        .find(|e| {
-            e.serial == selector
-                && !adbp::is_emulator_serial(&e.serial)
-                && PhoneState::from_adb(&e.state) == PhoneState::Ready
-        })
-        .map(|e| e.serial)
+/// The adb serial of the ready phone `selector` names, resolved the way every
+/// `physical.*` command does (a serial, or a model only one phone has; never
+/// an emulator or one of Jidr's devices). `stream.open`'s `physical.shell`
+/// and `logcat.follow` use it; `not_found` or `usage` says why not.
+pub(crate) async fn ready_serial(
+    daemon: Arc<dyn DaemonContext>,
+    selector: &str,
+) -> JidrResult<String> {
+    let ctx = CallCtx::new(daemon);
+    let (_, phone) = PhysicalProvider::new().ready(&ctx, selector).await?;
+    Ok(phone.serial)
 }
 
 /// adb serials of Jidr's running devices (their `adb connect` TCP ones too).

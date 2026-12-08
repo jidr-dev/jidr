@@ -328,6 +328,16 @@ pub enum RemoteCmd {
     Rm { name: String },
     /// Connect to a host and report its version, devices and RAM budget.
     Test { name: String },
+    /// Reach an emulator on a host with the adb on this computer: listens on
+    /// 127.0.0.1, runs `adb connect` to it and stops (`adb disconnect`) on
+    /// Ctrl-C.
+    Adb {
+        /// `<host>/<device>` (a plain device name with `--host`).
+        device: String,
+        /// The local port to listen on (default: a free one outside 5555-5585).
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+        port: Option<u16>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -510,6 +520,14 @@ pub enum DeviceCmd {
     },
     /// gRPC endpoint, token and adb serial of a running device.
     ConnectInfo { device: String },
+    /// Run a shell command on a running device, or open an interactive shell
+    /// without one.
+    Shell {
+        device: String,
+        /// The command line to run.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
     /// Zip a device's settings, emulator and crash logs and logcat (for bug reports).
     Logs {
         device: String,
@@ -1327,6 +1345,7 @@ impl Cmd {
                 | DeviceCmd::Reset { device, .. }
                 | DeviceCmd::Edit { device, .. }
                 | DeviceCmd::ConnectInfo { device }
+                | DeviceCmd::Shell { device, .. }
                 | DeviceCmd::Logs { device, .. } => Some(device),
                 DeviceCmd::Create { .. }
                 | DeviceCmd::Start { .. }
@@ -1347,6 +1366,9 @@ impl Cmd {
                 SyncCmd::List { device } => device.as_mut(),
                 SyncCmd::Stop { .. } => None,
             },
+            Cmd::Remote {
+                cmd: RemoteCmd::Adb { device, .. },
+            } => Some(device),
             Cmd::Phone { cmd } => cmd.phone_mut(),
             Cmd::Sim { cmd } => cmd.sim_mut(),
             Cmd::Root { cmd } => match cmd {
@@ -1441,6 +1463,7 @@ impl Cmd {
                 | DeviceCmd::Reset { .. }
                 | DeviceCmd::Edit { .. }
                 | DeviceCmd::ConnectInfo { .. }
+                | DeviceCmd::Shell { .. }
                 | DeviceCmd::Logs { .. } => &mut [],
             },
             Cmd::Daemon { .. }

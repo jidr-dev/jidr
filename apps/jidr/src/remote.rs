@@ -31,8 +31,22 @@ fn route_with(
     flag: Option<&str>,
     load: impl FnOnce() -> JidrResult<Hosts>,
 ) -> JidrResult<Option<String>> {
+    let host = route_named(cmd, flag, load)?;
+    match (&host, cmd_device(cmd)) {
+        (None, Some(device)) => Err(JidrError::usage(format!(
+            "{device} is on this computer; use adb directly"
+        ))),
+        _ => Ok(host),
+    }
+}
+
+fn route_named(
+    cmd: &mut Cmd,
+    flag: Option<&str>,
+    load: impl FnOnce() -> JidrResult<Hosts>,
+) -> JidrResult<Option<String>> {
     // The saved hosts are managed on this machine, whatever `--host` says.
-    if matches!(cmd, Cmd::Remote { .. }) {
+    if matches!(cmd, Cmd::Remote { cmd } if !matches!(cmd, RemoteCmd::Adb { .. })) {
         return Ok(None);
     }
     // It asks every host itself, so it can't also be sent to one.
@@ -102,6 +116,16 @@ fn route_with(
         )));
     }
     Ok(host)
+}
+
+/// The device `jidr remote adb` names.
+fn cmd_device(cmd: &Cmd) -> Option<&str> {
+    match cmd {
+        Cmd::Remote {
+            cmd: RemoteCmd::Adb { device, .. },
+        } => Some(device),
+        _ => None,
+    }
 }
 
 /// Takes `host/` off `name`; returns the host it named.
@@ -237,6 +261,10 @@ pub async fn run(paths: &JidrPaths, cmd: &RemoteCmd, out: Out) -> JidrResult<()>
             out.ok(&v, test_text);
             Ok(())
         }
+        // Needs the connection to the device's host: `main::run` handles it.
+        RemoteCmd::Adb { .. } => Err(JidrError::unexpected(
+            "`remote adb` runs with a host connection",
+        )),
     }
 }
 

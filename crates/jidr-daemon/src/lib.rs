@@ -15,6 +15,8 @@ pub mod locks;
 pub mod physical;
 pub mod pool;
 pub mod protocol_doc;
+#[cfg(unix)]
+pub(crate) mod pty;
 pub mod registry;
 pub use jidr_core::rpc;
 pub mod server;
@@ -22,6 +24,7 @@ pub mod sim_runner;
 pub mod simulator;
 pub mod state;
 pub mod store;
+pub(crate) mod streams;
 pub mod sync;
 #[cfg(feature = "testing")]
 pub mod testing;

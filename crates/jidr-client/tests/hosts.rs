@@ -195,5 +195,6 @@ fn the_version_table_names_the_first_release() {
     assert_eq!(first_release("ui.dump"), Some("0.11.0"));
     assert_eq!(first_release("transfer.upload"), Some("0.12.0"));
     assert_eq!(first_release("simulator.renew"), Some("0.12.0"));
+    assert_eq!(first_release("stream.open"), Some("0.12.0"));
     assert_eq!(first_release("device.list"), None);
 }
