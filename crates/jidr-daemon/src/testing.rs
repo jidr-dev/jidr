@@ -12,8 +12,10 @@ use jidr_core::provider::CommandProvider;
 use jidr_core::{ImageRef, JidrPaths, JidrResult};
 use jidr_sdk::host::HostMemory;
 use jidr_testkit::install_fake;
+use jidr_tls::Pin;
 use serde_json::json;
 
+use crate::tls_listener::{ClientsFile, PairedClient, TlsLimits};
 use crate::{Daemon, DaemonConfig};
 
 /// The image the fake SDK provides (API 35 `google_apis`, host ABI), plus its
@@ -80,12 +82,19 @@ impl TestDaemon {
 
     /// Like [`start`](Self::start), on a host with this much RAM.
     pub async fn start_with_memory(root: &Path, memory: HostMemory) -> JidrResult<Self> {
-        Self::start_inner(root, memory, Vec::new(), false).await
+        Self::start_inner(root, memory, Vec::new(), false, TlsLimits::default()).await
     }
 
     /// Like [`start`](Self::start), built with the server flag
-    /// (`jidr daemon --server`, D53).
+    /// (`jidr daemon --server`, D53). Its TLS listener (D57) binds the
+    /// address in `<data>/tls/listen.json`, if any.
     pub async fn start_in_server_mode(root: &Path) -> JidrResult<Self> {
+        Self::start_in_server_mode_with(root, TlsLimits::default()).await
+    }
+
+    /// Like [`start_in_server_mode`](Self::start_in_server_mode), with the
+    /// TLS listener's limits overridden (short timeouts, D57).
+    pub async fn start_in_server_mode_with(root: &Path, tls: TlsLimits) -> JidrResult<Self> {
         Self::start_inner(
             root,
             HostMemory {
@@ -94,8 +103,28 @@ impl TestDaemon {
             },
             Vec::new(),
             true,
+            tls,
         )
         .await
+    }
+
+    /// Pairs the TLS client key `pin` as `name` (D57), for a daemon about to
+    /// start on `root`: the paired clients are read when the daemon starts.
+    pub fn trust(root: &Path, pin: &Pin, name: &str) -> JidrResult<()> {
+        let paths = JidrPaths::under(root.join("j"));
+        let file = paths.paired_clients_file();
+        let mut clients = ClientsFile::read(&file)?;
+        clients.clients.push(PairedClient {
+            name: name.into(),
+            pin: pin.to_string(),
+            paired_at: chrono::Utc::now(),
+            last_seen: None,
+        });
+        let text = serde_json::to_string_pretty(&clients)
+            .map_err(|e| jidr_core::JidrError::unexpected(e.to_string()))?;
+        std::fs::create_dir_all(paths.tls_dir())
+            .and_then(|()| std::fs::write(&file, text))
+            .map_err(|e| jidr_core::JidrError::unexpected(format!("{}: {e}", file.display())))
     }
 
     /// Like [`start`](Self::start), with extra command providers (e.g. the
@@ -112,6 +141,7 @@ impl TestDaemon {
             },
             providers,
             false,
+            TlsLimits::default(),
         )
         .await
     }
@@ -121,6 +151,7 @@ impl TestDaemon {
         memory: HostMemory,
         providers: Vec<Arc<dyn CommandProvider>>,
         server: bool,
+        tls: TlsLimits,
     ) -> JidrResult<Self> {
         let paths = JidrPaths::under(root.join("j"));
         let studio = fake_studio(&root.join("studio"))
@@ -146,7 +177,8 @@ impl TestDaemon {
             backend.clone(),
         )
         .host_memory(memory)
-        .server(server);
+        .server(server)
+        .tls_limits(tls);
         for p in providers {
             builder = builder.provider(p);
         }

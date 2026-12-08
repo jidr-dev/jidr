@@ -145,6 +145,32 @@ impl JidrPaths {
         self.data.join("hosts.json")
     }
 
+    /// Remote hosts over TLS (D57): keys, paired clients and the listen
+    /// address.
+    pub fn tls_dir(&self) -> PathBuf {
+        self.data.join("tls")
+    }
+
+    /// A server daemon's TLS key (D57), mode 0600.
+    pub fn server_key_file(&self) -> PathBuf {
+        self.tls_dir().join("server.key")
+    }
+
+    /// The clients paired with a server daemon (D57).
+    pub fn paired_clients_file(&self) -> PathBuf {
+        self.tls_dir().join("clients.json")
+    }
+
+    /// The address a server daemon's TLS listener binds (D57).
+    pub fn listen_file(&self) -> PathBuf {
+        self.tls_dir().join("listen.json")
+    }
+
+    /// This install's TLS client key (D57), mode 0600.
+    pub fn client_key_file(&self) -> PathBuf {
+        self.tls_dir().join("client.key")
+    }
+
     /// The audit log of remote connections (D53).
     pub fn audit_log(&self) -> PathBuf {
         self.logs.join("audit.log")

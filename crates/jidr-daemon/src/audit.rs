@@ -2,6 +2,7 @@
 //! object per line.
 
 use std::io::Write;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use jidr_core::rpc::DialParams;
@@ -18,6 +19,13 @@ pub struct AuditLog {
 pub(crate) enum Origin {
     /// Bridged by `jidr daemon dial` over `ssh`; the `dial` line's params.
     Ssh(DialParams),
+    /// Accepted by the TLS listener (D57): the peer's address, its key's pin
+    /// and, for a paired key, the client's name.
+    Tls {
+        peer: SocketAddr,
+        pin: String,
+        client: Option<String>,
+    },
 }
 
 /// What the daemon knows about a remote connection: where it came from and,
@@ -51,6 +59,12 @@ impl RemoteConn {
                 obj.insert("transport".into(), json!("ssh"));
                 obj.insert("ssh_client".into(), json!(dial.ssh_client));
                 obj.insert("ssh_connection".into(), json!(dial.ssh_connection));
+            }
+            Origin::Tls { peer, pin, client } => {
+                obj.insert("transport".into(), json!("tls"));
+                obj.insert("peer".into(), json!(peer.to_string()));
+                obj.insert("pin".into(), json!(pin));
+                obj.insert("client_name".into(), json!(client));
             }
         }
         entry
