@@ -116,7 +116,7 @@ jidr remote test mini                       # version, devices and RAM budget
 jidr remote rm mini                         # forget it (nothing changes on the server)
 ```
 
-`remote add` saves the host in `hosts.json` in Jidr's data folder, and removes it again if the check fails. The error names the cause: an untrusted host key (connect once with plain `ssh` to accept it), a refused key, a server without `jidr` on its `PATH`, or an unreachable host. The URL form is `ssh://[user@]host[:port]`; host names and the exact rules are in [cli.md](cli.md#remote-hosts).
+`remote add` saves the host in `hosts.json` in Jidr's data folder, and removes it again if the check fails. The names `any` and `local` are reserved and refused. The error names the cause: an untrusted host key (connect once with plain `ssh` to accept it), a refused key, a server without `jidr` on its `PATH`, or an unreachable host. The URL form is `ssh://[user@]host[:port]`; host names and the exact rules are in [cli.md](cli.md#remote-hosts).
 
 ## Using a server from the CLI
 
@@ -154,7 +154,9 @@ Files you name move for you: an input file is uploaded and removed after the com
 
 ## Using a server from an AI agent
 
-`jidr mcp --host mini` serves the MCP tools for the server's devices, and screenshots come back inline. Add it to Claude Code with `claude mcp add jidr-mini -- jidr mcp --host mini`. Leases survive a dropped connection. The setup, file handling and lease rules are in [mcp.md](mcp.md#remote-hosts).
+`jidr mcp` serves this machine and every saved host: an agent passes `mini/<device>` (a device name, a phone's serial or a simulator's UDID) to `screenshot`, `tap`, `ui_dump` and the other device tools, and MCP connects to `mini` the first time a call names it. So an agent that runs `jidr mcp` can reach every host in your `hosts.json`. A host you add while it runs works without a restart. `jidr mcp --host mini` serves the server's devices alone: add it to Claude Code with `claude mcp add jidr-mini -- jidr mcp --host mini`. `pool_get {base, host: "mini"}` and `simulator_lease {host: "mini"}` lease a device on `mini` and return its `device_ref` (`mini/<name>`) for the other tools; leases on a host survive a dropped connection either way. Screenshots come back inline either way. The routing, file handling and lease rules are in [mcp.md](mcp.md#remote-hosts).
+
+An agent doesn't have to pick the host. `hosts_list` shows this machine and every saved host with its connection, OS, Jidr version and free RAM budget (a host that doesn't answer in 10 s has an `error`). `pool_get {base, host: "any"}` asks every host at once for its budget and its bases and leases on the one that has the base and the most free room (`simulator_lease {host: "any"}`: the Mac with the most free room); a host that can't be reached is skipped. Its result's `placed` says where it went and what every host said, and if that host filled up meanwhile, the next one that fits is tried once. The ranking is in [mcp.md](mcp.md#placement-host-any).
 
 ## What doesn't work yet
 
@@ -164,7 +166,7 @@ What is not there yet (the CLI and MCP only; no desktop app):
 - **Interactive shells need a macOS or Linux client.** `jidr phone shell mini/<serial>` without a command opens a shell on the phone through a stream (raw terminal, window resizes, the shell's exit code); on a Windows client it is a usage error (exit 2), give it a command. `jidr device shell mini/<name>` (an emulator) works the same way through a `shell` stream; with a command (`jidr device shell mini/<name> echo hi`) it runs with no PTY and no stdin, like `phone shell … <command…>`, on every client. Neither interactive form runs inside `jidr shell`.
 - **Synced folders run in the foreground.** `jidr --host mini sync start Pixel ./dist` keeps running while it syncs and Ctrl-C stops it (a second Ctrl-C, or 10 seconds without an answer, quits at once; the server ends the sync when the connection closes); there is no `--no-wait`, and the sync ends when the connection is gone for good. After a dropped connection the sync starts again and keeps the server's copy, so files you deleted meanwhile are deleted on the device too. The server takes only names Windows could hold too: a name with `:`, `\`, `"<>|?*` or a control character, one ending in `.` or a space, or a Windows device name (`CON`, `NUL`, `AUX`, `COM1`, `LPT1`…, with any extension, so `aux.c` too) isn't synced (each change prints "Couldn't sync …"), though a local sync takes it. See [cli.md](cli.md#remote-hosts).
 - **adb forwarding is for emulators.** `jidr remote adb` reaches a running emulator's adb port, not its console or gRPC ports, and not a USB phone (use `jidr phone shell` for a phone).
-- **One host per MCP server.** `jidr mcp --host` serves one host; there is no multi-host MCP and no placement across hosts.
+- **Placement is MCP's only.** `host: "any"` places `pool_get` and `simulator_lease` leases; the CLI has no `--host any` and the app doesn't place yet. Persistent devices (`device.create`, `device.start`) go where you name them, and there is no budget shared across hosts: two agents placing at once can pick the same host, where `pool.get` waits for room.
 - **Folders.** Pulling a folder from a device is not supported on a host, and `push` of a folder is refused.
 - **Windows clients are untested** and have no connection sharing; Windows can't be a server.
 - **`ssh` only.** There is no native TLS listener or pairing; use a VPN such as Tailscale (above).
