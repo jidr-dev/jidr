@@ -21,9 +21,9 @@ use std::time::Duration;
 
 use clap::{CommandFactory, Parser};
 use cli::{
-    AudioCmd, BaseCmd, CacheCmd, CertCmd, Cli, Cmd, DaemonCmd, DeviceCmd, FingerCmd, GamepadCmd,
-    Hardware, ImageCmd, InputCmd, JobsCmd, NetworkCmd, PoolCmd, ProfileCmd, ProxyCmd, RemoteCmd,
-    RootCmd, SdkCmd, Selection, ServerCmd, SettingsCmd, SnapshotCmd, SyncCmd,
+    AudioCmd, BaseCmd, CacheCmd, CertCmd, Cli, ClientsCmd, Cmd, DaemonCmd, DeviceCmd, FingerCmd,
+    GamepadCmd, Hardware, ImageCmd, InputCmd, JobsCmd, NetworkCmd, PoolCmd, ProfileCmd, ProxyCmd,
+    RemoteCmd, RootCmd, SdkCmd, Selection, ServerCmd, SettingsCmd, SnapshotCmd, SyncCmd,
 };
 use jidr_client::{Client, SpawnOptions};
 use jidr_core::{ErrorCode, JidrError, JidrPaths, JidrResult, Job, JobState};
@@ -817,6 +817,24 @@ async fn dispatch(c: &Client, cmd: Cmd, out: Out) -> JidrResult<()> {
             let report = server::status(c).await?;
             out.ok(&report, server::text);
         }
+        Cmd::Server {
+            cmd: ServerCmd::Listen { addr, off },
+        } => server::listen(c, out, addr.as_deref(), off).await?,
+        Cmd::Server {
+            cmd: ServerCmd::Pair { name, ttl, address },
+        } => {
+            let ttl_s = ttl.as_deref().map(ttl_s).transpose()?;
+            server::pair(c, out, name.as_deref(), ttl_s, address.as_deref()).await?;
+        }
+        Cmd::Server {
+            cmd: ServerCmd::Clients { sub: None },
+        } => server::clients(c, out).await?,
+        Cmd::Server {
+            cmd:
+                ServerCmd::Clients {
+                    sub: Some(ClientsCmd::Rm { name }),
+                },
+        } => server::remove_client(c, out, &name).await?,
         Cmd::Device { cmd } => device(c, out, cmd).await?,
         Cmd::Install {
             device,

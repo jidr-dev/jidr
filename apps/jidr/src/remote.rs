@@ -160,8 +160,9 @@ fn put_call_params(cmd: &mut Cmd, params: Option<(Value, String)>) {
     }
 }
 
-/// `doctor`, `uninstall` and `daemon run|stop` act on this machine only: with
-/// a host they would silently do that, so they are refused. `daemon dial`
+/// `doctor`, `uninstall`, `daemon run|stop` and the server's own setup
+/// (`server install|uninstall|listen|pair|clients`) act on this machine only:
+/// with a host they would silently do that, so they are refused. `daemon dial`
 /// is left out: it runs on the server, where a `JIDR_HOST` that an `ssh`
 /// session passed on must not stop it.
 pub fn local_only(cmd: &Cmd, host: Option<&str>) -> JidrResult<()> {
@@ -174,6 +175,16 @@ pub fn local_only(cmd: &Cmd, host: Option<&str>) -> JidrResult<()> {
         Cmd::Server {
             cmd: ServerCmd::Uninstall,
         } => "server uninstall",
+        // The listener and its clients are this machine's (D57).
+        Cmd::Server {
+            cmd: ServerCmd::Listen { .. },
+        } => "server listen",
+        Cmd::Server {
+            cmd: ServerCmd::Pair { .. },
+        } => "server pair",
+        Cmd::Server {
+            cmd: ServerCmd::Clients { .. },
+        } => "server clients",
         Cmd::Daemon {
             action: None | Some(DaemonCmd::Run),
             ..
@@ -197,7 +208,49 @@ pub fn local_only(cmd: &Cmd, host: Option<&str>) -> JidrResult<()> {
 pub async fn connect(paths: &JidrPaths, host: &str) -> JidrResult<Client> {
     Client::connect_host(paths, host, "cli")
         .await
-        .map_err(|e| stale_message(e, host))
+        .map_err(|e| not_paired_message(stale_message(e, host), host))
+}
+
+/// Whether `e` is an error answer with this `details.reason` (D57).
+fn has_reason(e: &JidrError, reason: &str) -> bool {
+    e.data.as_ref().is_some_and(|d| d["reason"] == reason)
+}
+
+/// A `jidr://` host that removed this machine's key: says how to pair again.
+fn not_paired_message(mut e: JidrError, host: &str) -> JidrError {
+    if e.code == ErrorCode::Usage && has_reason(&e, "not_paired") {
+        e.message = format!(
+            "{}\nhost '{host}' no longer trusts this machine: get a new token with `jidr server pair` on the server, then `jidr remote rm {host}` and `jidr remote add {host} jidr://… --pair <token>` here",
+            e.message
+        );
+    }
+    e
+}
+
+/// The daemon's answer to a `pair` from a key it already trusts (the host
+/// was removed here, not there), in words that say what to do (D57).
+fn pair_message(mut e: JidrError) -> JidrError {
+    if e.code == ErrorCode::Usage && e.message.contains("whose key isn't paired yet") {
+        e.message = "this machine is already paired with that server: ask its owner to run `jidr server clients rm <name>` there (`jidr server clients` lists the names), then run this again (the token wasn't used)".to_owned();
+    }
+    e
+}
+
+/// `ssh` or `tls`: how a saved host is reached.
+fn transport(url: &str) -> &'static str {
+    if url.starts_with("jidr://") {
+        "tls"
+    } else {
+        "ssh"
+    }
+}
+
+/// A saved host's JSON with its `transport` added.
+fn with_transport(mut host: Value) -> Value {
+    if let Some(url) = host["url"].as_str() {
+        host["transport"] = json!(transport(url));
+    }
+    host
 }
 
 /// Whether `e` is a `daemon_stale` about a remote host.
@@ -217,9 +270,55 @@ fn stale_message(mut e: JidrError, host: &str) -> JidrError {
 
 pub async fn run(paths: &JidrPaths, cmd: &RemoteCmd, out: Out) -> JidrResult<()> {
     match cmd {
-        RemoteCmd::Add { name, url } => {
+        RemoteCmd::Add {
+            name,
+            url,
+            pair: Some(token),
+            client_name,
+        } => {
+            if transport(url) != "tls" {
+                return Err(JidrError::usage(
+                    "--pair is for a jidr:// URL (the server's TLS listener); an ssh:// host needs no token",
+                ));
+            }
+            jidr_client::pair_host(paths, name, url, token, client_name.as_deref())
+                .await
+                .map_err(|e| {
+                    let mut e = pair_message(e);
+                    e.message = format!("host '{name}' was not saved: {}", e.message);
+                    e
+                })?;
+            let host = Hosts::load(paths)?
+                .get(name)
+                .and_then(|h| serde_json::to_value(h).ok())
+                .unwrap_or(Value::Null);
+            // Paired and saved: the token is spent, so a failed check
+            // keeps the host (`remote test` tries again).
+            let test = probe(paths, name).await.map_err(|mut e| {
+                e.message = format!(
+                    "host '{name}' was paired and saved, but the check failed: {}",
+                    e.message
+                );
+                e
+            })?;
+            let v = json!({ "host": with_transport(host), "test": test });
+            out.ok(&v, |v| {
+                format!(
+                    "Paired with host {name} and added it.\n{}",
+                    test_text(&v["test"])
+                )
+            });
+            Ok(())
+        }
+        RemoteCmd::Add { name, url, .. } => {
+            if transport(url) == "tls" {
+                return Err(JidrError::usage(format!(
+                    "a jidr:// host is paired: run `jidr server pair` on the server, then `jidr remote add {name} {url} --pair <token>` here"
+                )));
+            }
             let mut hosts = Hosts::load(paths)?;
-            let host = serde_json::to_value(hosts.add(name, url)?).unwrap_or(Value::Null);
+            let host =
+                with_transport(serde_json::to_value(hosts.add(name, url)?).unwrap_or(Value::Null));
             hosts.save(paths)?;
             match probe(paths, name).await {
                 Ok(test) => {
@@ -243,8 +342,12 @@ pub async fn run(paths: &JidrPaths, cmd: &RemoteCmd, out: Out) -> JidrResult<()>
         }
         RemoteCmd::Ls => {
             let hosts = Hosts::load(paths)?;
-            let v = serde_json::to_value(hosts.list()).unwrap_or(Value::Null);
-            out.ok(&v, hosts_text);
+            let v: Vec<Value> = hosts
+                .list()
+                .iter()
+                .map(|h| with_transport(serde_json::to_value(h).unwrap_or(Value::Null)))
+                .collect();
+            out.ok(&json!(v), hosts_text);
             Ok(())
         }
         RemoteCmd::Rm { name } => {
@@ -328,8 +431,13 @@ fn tag_host(list: Value, host: Option<&str>) -> Vec<Value> {
         .collect()
 }
 
-/// Connects to a saved host (ssh, `dial`, `hello`) and reads what `remote test` reports.
+/// Connects to a saved host (ssh and `dial`, or TLS; `hello`) and reads what
+/// `remote test` reports. The transport's own key (`ssh` or `tls`) says it
+/// connected.
 async fn probe(paths: &JidrPaths, name: &str) -> JidrResult<Value> {
+    let via = Hosts::load(paths)?
+        .get(name)
+        .map_or("ssh", |h| transport(&h.url));
     let c = connect(paths, name).await?;
     let hello = c.daemon();
     let devices = c.call("device.list", json!({})).await?;
@@ -340,16 +448,18 @@ async fn probe(paths: &JidrPaths, name: &str) -> JidrResult<Value> {
         .count();
     // An older server may lack it; the rest of the report still stands.
     let budget = c.call("host.budget", json!({})).await.ok();
-    Ok(json!({
+    let mut v = json!({
         "host": name,
-        "ssh": "ok",
+        "transport": via,
         "version": hello.version,
         "protocol": hello.protocol,
         "server": hello.host,
         "devices": list.len(),
         "running": running,
         "budget": budget,
-    }))
+    });
+    v[via] = json!("ok");
+    Ok(v)
 }
 
 fn hosts_text(v: &Value) -> String {
@@ -358,16 +468,16 @@ fn hosts_text(v: &Value) -> String {
         .into_iter()
         .flatten()
         .map(|h| {
-            ["name", "url", "added_at"]
+            ["name", "transport", "url", "added_at"]
                 .iter()
                 .map(|k| h[k].as_str().unwrap_or_default().to_owned())
                 .collect()
         })
         .collect();
     if rows.is_empty() {
-        return "No remote hosts. Save one with `jidr remote add <name> ssh://user@host`.".into();
+        return "No remote hosts. Save one with `jidr remote add <name> ssh://user@host`, or pair one with `jidr remote add <name> jidr://host:port --pair <token>`.".into();
     }
-    output::table(&["NAME", "URL", "ADDED"], rows)
+    output::table(&["NAME", "TRANSPORT", "URL", "ADDED"], rows)
 }
 
 fn test_text(v: &Value) -> String {
@@ -384,8 +494,9 @@ fn test_text(v: &Value) -> String {
         )
     };
     let mut text = format!(
-        "{}: ssh ok, jidr {} (protocol {}){machine}\n{} devices, {} running",
+        "{}: {} ok, jidr {} (protocol {}){machine}\n{} devices, {} running",
         s(&v["host"]),
+        v["transport"].as_str().unwrap_or("ssh"),
         s(&v["version"]),
         s(&v["protocol"]),
         v["devices"],
@@ -528,6 +639,52 @@ mod tests {
         }
         let (r, _) = routed(&["daemon", "status"], Some("mini"));
         assert_eq!(r.unwrap().as_deref(), Some("mini"));
+    }
+
+    #[test]
+    fn the_listener_and_its_clients_refuse_a_host() {
+        for args in [
+            &["server", "listen"][..],
+            &["server", "listen", "--addr", "127.0.0.1:7444"],
+            &["server", "pair", "--name", "laptop"],
+            &["server", "clients"],
+            &["server", "clients", "rm", "laptop"],
+        ] {
+            let (r, _) = routed(args, Some("mini"));
+            assert_eq!(r.unwrap_err().code, ErrorCode::Usage, "{args:?}");
+            let (r, _) = routed(args, None);
+            assert_eq!(r.unwrap(), None, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn pairing_errors_say_what_to_do() {
+        let already =
+            JidrError::usage("pair is only for a TLS connection whose key isn't paired yet");
+        let e = pair_message(already);
+        assert!(e.message.contains("jidr server clients rm"), "{e:?}");
+        let refused = JidrError::usage("the token was wrong, used or expired")
+            .with_data(json!({ "reason": "pair_refused" }));
+        assert_eq!(pair_message(refused.clone()).message, refused.message);
+
+        let revoked = JidrError::usage("this client's key is not paired with the server")
+            .with_data(json!({ "reason": "not_paired" }));
+        let e = not_paired_message(revoked, "mini");
+        assert!(
+            e.message.starts_with("this client's key is not paired"),
+            "{e:?}"
+        );
+        assert!(e.message.contains("jidr remote rm mini"), "{e:?}");
+        let other = JidrError::usage("bad params");
+        assert_eq!(not_paired_message(other, "mini").message, "bad params");
+    }
+
+    #[test]
+    fn hosts_carry_their_transport() {
+        let ssh = with_transport(json!({ "name": "mini", "url": "ssh://me@mini" }));
+        assert_eq!(ssh["transport"], "ssh");
+        let tls = with_transport(json!({ "name": "lab", "url": "jidr://100.64.0.5:7444" }));
+        assert_eq!(tls["transport"], "tls");
     }
 
     #[test]

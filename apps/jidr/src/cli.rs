@@ -226,13 +226,14 @@ pub enum Cmd {
         cmd: SettingsCmd,
     },
     /// Remote hosts: Macs and Linux machines running Jidr that this machine
-    /// reaches over ssh (D53). Use one with `--host <name>` or `<name>/<device>`.
+    /// reaches over ssh (D53) or a paired TLS connection (D57). Use one with
+    /// `--host <name>` or `<name>/<device>`.
     Remote {
         #[command(subcommand)]
         cmd: RemoteCmd,
     },
     /// Run this computer as a Jidr server for remote hosts (D53): check how
-    /// it is set up.
+    /// it is set up, and pair clients with its TLS listener (D57).
     Server {
         #[command(subcommand)]
         cmd: ServerCmd,
@@ -308,17 +309,65 @@ pub enum ServerCmd {
     Install,
     /// Stop the service and remove its file. Runs on this machine only.
     Uninstall,
+    /// Show, start, move or stop the TLS listener that paired clients reach
+    /// without ssh (D57). It is off until `--addr` names an address; a
+    /// Tailscale or VPN address is best. Runs on this machine only.
+    Listen {
+        /// Where to listen: `ip:port`, or an IP for port 7444 (port 0 picks a
+        /// free one). Saved, so it survives restarts.
+        #[arg(long, value_name = "IP:PORT", conflicts_with = "off")]
+        addr: Option<String>,
+        /// Stop listening; open connections stay until they close.
+        #[arg(long)]
+        off: bool,
+    },
+    /// Make a one-time pairing token and print the `jidr remote add` line to
+    /// run on the client. Needs the listener. Runs on this machine only.
+    Pair {
+        /// The client's name on this server (default: the name the client
+        /// gives with `--as`, else `client-<8 hex>`).
+        #[arg(long)]
+        name: Option<String>,
+        /// How long the token works: `90s`, `30m`, `1h` (1 minute to 1 hour;
+        /// default 10 minutes).
+        #[arg(long)]
+        ttl: Option<String>,
+        /// The address clients dial (`ip`, `host`, `ip:port` or `host:port`);
+        /// needed when the listener is on 0.0.0.0 or ::.
+        #[arg(long)]
+        address: Option<String>,
+    },
+    /// The clients paired with the TLS listener; `rm` removes one. Runs on
+    /// this machine only.
+    Clients {
+        #[command(subcommand)]
+        sub: Option<ClientsCmd>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ClientsCmd {
+    /// Unpair a client and close its open connections at once.
+    Rm { name: String },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum RemoteCmd {
     /// Save a host after checking that it answers (ssh, `jidr daemon dial`,
-    /// its version and devices); nothing is saved when the check fails.
+    /// its version and devices); nothing is saved when the check fails. A
+    /// `jidr://` host is paired with the token `jidr server pair` printed.
     Add {
         /// Name to use with `--host` and `<name>/<device>`.
         name: String,
-        /// `ssh://[user@]host[:port]`.
+        /// `ssh://[user@]host[:port]`, or `jidr://host[:port]` with `--pair`.
         url: String,
+        /// The pairing token from `jidr server pair` (`jidr://` URLs only).
+        #[arg(long, value_name = "TOKEN")]
+        pair: Option<String>,
+        /// This machine's name on the server, with `--pair` (default: the
+        /// server's choice).
+        #[arg(long = "as", value_name = "NAME", requires = "pair")]
+        client_name: Option<String>,
     },
     /// The saved hosts.
     #[command(alias = "list")]
