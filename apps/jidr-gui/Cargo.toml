@@ -10,8 +10,17 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
+jidr-core.workspace = true
 jidr-ui.workspace = true
 tracing-subscriber.workspace = true
+
+# Not host-gated: a `[target.'cfg(windows)'.build-dependencies]` table follows the host, so a
+# Linux-to-Windows cross build would compile build.rs without it. build.rs checks the target.
+[build-dependencies]
+winresource.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

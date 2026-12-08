@@ -29,10 +29,6 @@ msgstr "جارٍ الاتصال بالخدمة الخلفية…"
 msgid "Reconnecting to the daemon…"
 msgstr "جارٍ إعادة الاتصال بالخدمة الخلفية…"
 
-#: src/desktop.rs
-msgid "Install zenity or kdialog to type a path here"
-msgstr "ثبّت zenity أو kdialog لتكتب مسارًا هنا"
-
 #: src/device_form/mod.rs src/wizard/mod.rs
 msgid "Installed · {}"
 msgstr "مثبَّت · ⁨{}⁩"
@@ -613,6 +609,10 @@ msgid "Appearance"
 msgstr "المظهر"
 
 #: src/phones.rs
+msgid "Path of the file on the phone"
+msgstr "مسار الملف على الهاتف"
+
+#: src/phones.rs
 msgid "Couldn't open a terminal; run: {}"
 msgstr "تعذّر فتح نافذة طرفية؛ شغّل: ⁨{}⁩"
 
@@ -887,7 +887,7 @@ msgstr "جارٍ الحفظ…"
 msgid "Save"
 msgstr "حفظ"
 
-#: src/root/props/props.slint src/root/root.slint ui/device_form.slint ui/forms.slint ui/snapshots.slint ui/wizard.slint
+#: src/root/props/props.slint src/root/root.slint ui/device_form.slint ui/forms.slint ui/phones.slint ui/snapshots.slint ui/wizard.slint
 msgid "Cancel"
 msgstr "إلغاء"
 
@@ -2078,6 +2078,18 @@ msgstr "جارٍ الاتصال بالشاشة…"
 #: ui/phones.slint
 msgid "Recording… press the record button again to save it"
 msgstr "جارٍ التسجيل… اضغط زر التسجيل مرة أخرى لحفظه"
+
+#: ui/phones.slint
+msgid "Pull a file from {}"
+msgstr "جلب ملف من ⁨{}⁩"
+
+#: ui/phones.slint
+msgid "Path on the phone"
+msgstr "المسار على الهاتف"
+
+#: ui/phones.slint
+msgid "Pull"
+msgstr "جلب"
 
 #: ui/player.slint
 msgid "Filter tag, pid or text"
