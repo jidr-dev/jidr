@@ -194,12 +194,21 @@ impl Running {
 
     /// Sends Ctrl-C to the whole process group, as a terminal does (so the
     /// fake `ssh` and the `jidr daemon dial` it runs get it too), then waits.
-    fn interrupt(self) -> (Option<i32>, Vec<Value>) {
-        let st = Command::new("kill")
-            .args(["-INT", &format!("-{}", self.child.id())])
-            .status()
+    fn interrupt(mut self) -> (Option<i32>, Vec<Value>) {
+        // `-s INT -- -<pgid>`: procps-ng `kill` reads a bare `-<number>` after
+        // `-INT` as another signal, not a process group.
+        let out = Command::new("kill")
+            .args(["-s", "INT", "--", &format!("-{}", self.child.id())])
+            .output()
             .unwrap();
-        assert!(st.success());
+        assert!(
+            out.status.success(),
+            "kill -s INT -- -{} failed: {} (stderr: {:?}; child already exited: {:?})",
+            self.child.id(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr),
+            self.child.try_wait(),
+        );
         self.wait()
     }
 }

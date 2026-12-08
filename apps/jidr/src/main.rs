@@ -2213,6 +2213,8 @@ mod tests {
             // A file inside the transfers folder, read or deleted there.
             ("transfer.read", "path"),
             ("transfer.delete", "path"),
+            // A relative path inside the sync's staging folder on the server.
+            ("transfer.put", "path"),
         ];
         let tmp = tempfile::tempdir().unwrap();
         let daemon = build_daemon(JidrPaths::under(tmp.path()), false).unwrap();
