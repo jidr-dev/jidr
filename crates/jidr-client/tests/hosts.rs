@@ -272,21 +272,31 @@ fn a_jidr_host_needs_a_valid_pin() {
     assert!(h.list().is_empty());
 }
 
+/// `connect_host` dials a saved `jidr://` host over TLS (D57): with nothing
+/// listening it fails at once with `data.tls: "unreachable"` and the host.
 #[tokio::test]
-async fn connect_host_refuses_jidr_hosts_for_now() {
+async fn connect_host_dials_a_jidr_host() {
     let tmp = tempfile::tempdir().unwrap();
     let p = paths(&tmp);
     std::fs::create_dir_all(&p.data).unwrap();
+    // A port nothing listens on: reserved, then let go.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
     let text = serde_json::json!({ "hosts": [{
         "name": "lab",
-        "url": "jidr://127.0.0.1:7444",
+        "url": format!("jidr://127.0.0.1:{port}"),
         "added_at": "2026-01-01T00:00:00Z",
         "pin": format!("sha256:{}", "ab".repeat(32)),
     }]});
     std::fs::write(p.hosts_file(), text.to_string()).unwrap();
     let e = Client::connect_host(&p, "lab", "test").await.unwrap_err();
-    assert_eq!(e.code, ErrorCode::Usage);
-    assert!(e.message.contains("jidr://"), "{}", e.message);
+    assert_eq!(e.code, ErrorCode::Unexpected, "{e:?}");
+    let data = e.data.clone().unwrap_or_default();
+    assert_eq!(data["tls"], "unreachable", "{e:?}");
+    assert_eq!(data["host"], "lab", "{e:?}");
 }
 
 #[test]
