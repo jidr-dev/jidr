@@ -37,7 +37,8 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::state::{State, lock};
-use plan::{Batch, Debouncer, Ignore, Mirror, Op};
+use jidr_core::sync::{DEFAULT_MAX_FILES, Debouncer, Ignore, device_folder};
+use plan::{Batch, Mirror, Op};
 
 /// adb pushes of one batch and the shell scripts.
 const ADB_TIMEOUT: Duration = Duration::from_secs(600);
@@ -174,7 +175,7 @@ impl SyncProvider {
         let remote = device_folder(p.remote.as_deref(), &local)?;
         taken(&lock(&self.syncs), d.id, &d.name, &remote)?;
         let ignore = Ignore::new(!p.no_default_ignore, &p.ignore);
-        let max = p.max_files.unwrap_or(plan::DEFAULT_MAX_FILES);
+        let max = p.max_files.unwrap_or(DEFAULT_MAX_FILES);
         let mirror = {
             let (local, ignore) = (local.clone(), ignore.clone());
             tokio::task::spawn_blocking(move || plan::scan(&local, Path::new(""), &ignore, max))
@@ -333,31 +334,6 @@ fn host_folder(local: &Path) -> JidrResult<PathBuf> {
         )));
     }
     Ok(dir)
-}
-
-/// The device folder: absolute, without `.`/`..` parts or a trailing `/`,
-/// and not `/` itself.
-pub fn device_folder(remote: Option<&str>, local: &Path) -> JidrResult<String> {
-    let remote = match remote {
-        Some(r) => r.trim().to_string(),
-        None => {
-            let name = local
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .ok_or_else(|| JidrError::usage("name the device folder with remote"))?;
-            format!("/sdcard/Download/{name}")
-        }
-    };
-    let bad = !remote.starts_with('/')
-        || remote.contains(['\n', '\r', '\0'])
-        || remote.split('/').any(|p| p == "." || p == "..");
-    let trimmed = remote.trim_end_matches('/');
-    if bad || trimmed.is_empty() {
-        return Err(JidrError::usage(format!(
-            "remote must be an absolute device folder other than /, without . or .. (got {remote:?})"
-        )));
-    }
-    Ok(trimmed.to_string())
 }
 
 /// `usage` when `remote` on `device` is already synced, or holds or sits in
@@ -660,30 +636,6 @@ impl Run {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn device_folders_are_absolute_and_tidy() {
-        let local = Path::new("/Users/me/My Site");
-        assert_eq!(
-            device_folder(None, local).unwrap(),
-            "/sdcard/Download/My Site"
-        );
-        assert_eq!(
-            device_folder(Some(" /sdcard/www/ "), local).unwrap(),
-            "/sdcard/www"
-        );
-        for bad in [
-            "sdcard/x",
-            "/",
-            "///",
-            "/sdcard/../data",
-            "/sdcard/./x",
-            "/a\nb",
-        ] {
-            assert!(device_folder(Some(bad), local).is_err(), "{bad:?}");
-        }
-        assert!(device_folder(None, Path::new("/")).is_err());
-    }
 
     #[test]
     fn overlapping_device_folders() {

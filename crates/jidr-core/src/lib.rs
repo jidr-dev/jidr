@@ -12,6 +12,7 @@ pub mod rpc;
 pub mod shot;
 pub mod simulator;
 pub mod stream;
+pub mod sync;
 pub mod track;
 
 pub use cancel::Cancel;
