@@ -86,8 +86,8 @@ fn line(v: &impl serde::Serialize) -> String {
 /// Serves one connection. `origin` is `None` on the daemon's socket, where
 /// a `dial` line may mark the connection remote; a transport that already
 /// knows the origin (the TLS listener, D57) passes it, and the connection
-/// starts out remote. `slot` is an unpaired TLS connection's handshake
-/// slot, given back when it pairs or closes.
+/// starts out remote. `slot` is an unpaired TLS connection's place among
+/// the listener's unpaired connections, given back when it pairs or closes.
 pub(crate) async fn handle_connection(
     daemon: Arc<Daemon>,
     r: Reader,
@@ -232,7 +232,8 @@ pub(crate) async fn handle_connection(
                 match pairing::pair(&daemon, conn, r, req.params) {
                     Ok((name, paired)) => {
                         // Paired: a remote connection like any other, with
-                        // its slot given back and the full line length.
+                        // its unpaired slot given back and the full line
+                        // length.
                         key = paired_key(Some(&paired));
                         revoke = key.map(|pin| daemon.tls.paired.connect(conn, pin));
                         remote = Some(Arc::new(paired));
@@ -267,12 +268,15 @@ pub(crate) async fn handle_connection(
             continue;
         };
         if req.method == PAIR_METHOD {
-            let _ = tx.send(line(&Response::err(
-                id,
-                RpcError::from_jidr(&JidrError::usage(
-                    "pair is only for a TLS connection whose key isn't paired yet",
-                )),
-            )));
+            // A paired key gets a reason, so a client that lost its host can
+            // tell it from a refusal and carry on (D57).
+            let e = if key.is_some() {
+                JidrError::usage("this client's key is already paired with the server")
+                    .with_data(json!({ "reason": "already_paired" }))
+            } else {
+                JidrError::usage("pair is only for a TLS connection whose key isn't paired yet")
+            };
+            let _ = tx.send(line(&Response::err(id, RpcError::from_jidr(&e))));
             continue;
         }
         if req.method == "daemon.shutdown" {
@@ -394,6 +398,10 @@ pub(crate) async fn handle_connection(
     if written.is_none() {
         requests.abort_all();
         writer.abort();
+    } else {
+        // Not revoked: requests still in flight run to completion even when
+        // the writer stopped early (the peer went away), as they always did.
+        requests.detach_all();
     }
     // The writer has flushed every line, `stream.open`'s answer included.
     if let (Some(mut w), Some(prepared)) = (written, opened) {

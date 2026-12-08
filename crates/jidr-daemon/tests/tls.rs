@@ -198,6 +198,7 @@ async fn an_unpaired_connection_that_sends_nothing_is_closed() {
     assert_eq!(defaults.pair_timeout, Duration::from_secs(10));
     assert_eq!(defaults.handshake_timeout, Duration::from_secs(10));
     assert_eq!(defaults.handshakes, 8);
+    assert_eq!(defaults.unpaired, 8);
 
     let tmp = tempfile::tempdir().unwrap();
     let addr = reserve_addr();
@@ -219,10 +220,37 @@ async fn an_unpaired_connection_that_sends_nothing_is_closed() {
     d.stop().await;
 }
 
+/// Waits until the daemon serves `n` remote connections (TLS ones count,
+/// paired or not, once past the handshake and the unpaired slot).
+async fn remote_count_is(d: &TestDaemon, n: usize) {
+    for _ in 0..500 {
+        if d.daemon.remote_count() == n {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{} remote connections, not {n}", d.daemon.remote_count());
+}
+
+/// True when the daemon answers an unpaired connection's `hello` with
+/// `not_paired`, rather than closing it at once (no unpaired slot).
+async fn served_unpaired(c: &mut Conn) -> bool {
+    c.send_raw(
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "hello", "params": hello() }).to_string(),
+    )
+    .await;
+    c.read_timeout = Duration::from_secs(5);
+    c.try_read().await.is_some_and(|r| not_paired(&r))
+}
+
+/// CR-5: eight unpaired connections take every unpaired slot; a ninth is
+/// closed at once, and a paired client still connects.
 #[tokio::test]
-async fn a_ninth_unpaired_connection_waits_for_a_slot() {
+async fn a_ninth_unpaired_connection_is_closed_and_a_paired_one_still_connects() {
     let tmp = tempfile::tempdir().unwrap();
     let addr = reserve_addr();
+    let paired = KeyPair::generate().unwrap();
+    TestDaemon::trust(tmp.path(), &paired.pin(), "laptop").unwrap();
     listen_at(tmp.path(), addr);
     let d = TestDaemon::start_in_server_mode(tmp.path()).await.unwrap();
     let pin = server_pin(tmp.path(), addr).await;
@@ -230,23 +258,63 @@ async fn a_ninth_unpaired_connection_waits_for_a_slot() {
 
     let mut held = Vec::new();
     for _ in 0..8 {
-        held.push(handshake(addr, &key, pin).await);
+        held.push(tls_conn(addr, &key, pin).await);
     }
-    let ninth = {
-        let key = KeyPair::generate().unwrap();
-        tokio::spawn(async move { handshake(addr, &key, pin).await })
-    };
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert!(!ninth.is_finished(), "the ninth handshake didn't wait");
+    remote_count_is(&d, 8).await;
+    let started = Instant::now();
+    let mut ninth = tls_conn(addr, &key, pin).await;
+    assert!(closed(&mut ninth).await);
+    assert!(started.elapsed() < Duration::from_secs(5), "not at once");
+
+    let mut c = tls_conn(addr, &paired, pin).await;
+    c.ok("hello", hello()).await;
+    remote_count_is(&d, 9).await;
 
     // Closing one unpaired connection frees its slot.
     drop(held.pop());
-    let ninth = tokio::time::timeout(Duration::from_secs(5), ninth)
-        .await
-        .expect("the ninth handshake still waits")
-        .unwrap();
-    drop(ninth);
+    remote_count_is(&d, 8).await;
+    let mut again = tls_conn(addr, &key, pin).await;
+    assert!(served_unpaired(&mut again).await);
     drop(held);
+    d.stop().await;
+}
+
+/// CR-5: handshakes have their own slots, held only while a handshake runs
+/// (at most `handshake_timeout`): a paired client waits for one, no more.
+#[tokio::test]
+async fn stalled_handshakes_only_delay_a_paired_client() {
+    let tmp = tempfile::tempdir().unwrap();
+    let addr = reserve_addr();
+    let paired = KeyPair::generate().unwrap();
+    TestDaemon::trust(tmp.path(), &paired.pin(), "laptop").unwrap();
+    listen_at(tmp.path(), addr);
+    let limits = TlsLimits {
+        handshake_timeout: Duration::from_secs(1),
+        ..TlsLimits::default()
+    };
+    let d = TestDaemon::start_in_server_mode_with(tmp.path(), limits)
+        .await
+        .unwrap();
+    let pin = server_pin(tmp.path(), addr).await;
+
+    // Eight TCP connections that never start a handshake.
+    let mut stalled = Vec::new();
+    for _ in 0..8 {
+        stalled.push(TcpStream::connect(addr).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let c = tokio::spawn(async move {
+        let mut c = tls_conn(addr, &paired, pin).await;
+        c.ok("hello", hello()).await;
+        c
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!c.is_finished(), "the handshake didn't wait for a slot");
+    let c = tokio::time::timeout(Duration::from_secs(5), c)
+        .await
+        .expect("the stalled handshakes kept their slots")
+        .unwrap();
+    drop((c, stalled));
     d.stop().await;
 }
 
@@ -330,8 +398,8 @@ async fn server_listen_binds_shows_in_status_and_turns_off() {
         c.ok("daemon.status", json!({})).await["listen"],
         json!({ "addr": addr.to_string(), "pin": pin.to_string() })
     );
-    // `listen.json` keeps the address asked for.
-    assert_eq!(listen_file(tmp.path()), json!({ "addr": "127.0.0.1:0" }));
+    // For port 0, `listen.json` keeps the port picked (CR-1).
+    assert_eq!(listen_file(tmp.path()), json!({ "addr": addr.to_string() }));
 
     // A paired client connects; it can't change the listener.
     let mut tls = tls_conn(addr, &key, pin).await;
@@ -361,9 +429,9 @@ async fn server_listen_binds_shows_in_status_and_turns_off() {
         "{e}"
     );
     drop(taken);
-    assert_eq!(listen_file(tmp.path()), json!({ "addr": "127.0.0.1:0" }));
+    assert_eq!(listen_file(tmp.path()), json!({ "addr": addr.to_string() }));
     let r = listening_again(&mut c).await;
-    let addr: SocketAddr = r["addr"].as_str().unwrap().parse().unwrap();
+    assert_eq!(r["addr"], addr.to_string(), "{r}");
 
     // Off: no new connections, the open one stays.
     let r = c.ok("server.listen", json!({ "off": true })).await;
@@ -403,6 +471,45 @@ async fn server_listen_comes_back_after_a_restart() {
         json!({ "listening": true, "addr": addr.to_string(), "pin": pin.to_string() }),
         "{r}"
     );
+    d.stop().await;
+}
+
+/// CR-1: a listener asked for port 0 comes back on the port it picked, the
+/// one paired clients dial.
+#[tokio::test]
+async fn a_picked_port_survives_a_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = TestDaemon::start_in_server_mode(tmp.path()).await.unwrap();
+    let r = local(&d)
+        .await
+        .ok("server.listen", json!({ "addr": "127.0.0.1:0" }))
+        .await;
+    let addr: SocketAddr = r["addr"].as_str().unwrap().parse().unwrap();
+    assert_ne!(addr.port(), 0, "{r}");
+    d.stop().await;
+
+    let d = TestDaemon::start_in_server_mode(tmp.path()).await.unwrap();
+    server_pin(tmp.path(), addr).await;
+    let r = listening_again(&mut local(&d).await).await;
+    assert_eq!(r["addr"], addr.to_string(), "{r}");
+    d.stop().await;
+}
+
+/// Domain P3-1: `listen.json` and `clients.json` get a private `tls` folder,
+/// whichever is written first.
+#[tokio::test]
+async fn the_tls_folder_is_created_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let d = TestDaemon::start_in_server_mode(tmp.path()).await.unwrap();
+    let dir = paths(tmp.path()).tls_dir();
+    assert!(!dir.exists());
+    local(&d)
+        .await
+        .ok("server.listen", json!({ "off": true }))
+        .await;
+    let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700);
     d.stop().await;
 }
 
@@ -504,11 +611,18 @@ async fn pairing_then_hello_on_the_same_and_a_new_connection() {
     // Still a remote connection with its rules.
     let e = t.err("daemon.shutdown", json!({})).await;
     assert_eq!(e["data"]["code"], "usage", "{e}");
+    // `pair` on a paired key says so, and the connection stays (CR-4).
     let e = t.err("pair", json!({ "secret": secret(&r) })).await;
     assert_eq!(e["data"]["code"], "usage", "{e}");
+    assert_eq!(e["data"]["details"]["reason"], "already_paired", "{e}");
+    t.ok("daemon.status", json!({})).await;
 
-    // A new connection with the same key is paired from the start.
+    // A new connection with the same key is paired from the start, before
+    // `hello` too.
     let mut again = tls_conn(addr, &key, pin).await;
+    let fresh = c.ok("server.pair", json!({})).await;
+    let e = again.err("pair", json!({ "secret": secret(&fresh) })).await;
+    assert_eq!(e["data"]["details"]["reason"], "already_paired", "{e}");
     again.ok("hello", hello()).await;
 
     // `clients.json` has the client, mode 0600.
@@ -645,26 +759,51 @@ async fn two_concurrent_pairs_with_one_secret_have_one_winner() {
     d.stop().await;
 }
 
+/// CR-7: when `clients.json` can't be written the token isn't spent, and
+/// the unpaired peer learns nothing of the server's paths.
 #[tokio::test]
-async fn a_paired_connection_gives_its_handshake_slot_back() {
+async fn a_pairing_that_cannot_be_saved_keeps_the_token() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (d, mut c, addr, pin) = pairing_server(tmp.path()).await;
+    let r = c.ok("server.pair", json!({})).await;
+    // A folder where the file goes: it can't be read or replaced.
+    let file = paths(tmp.path()).paired_clients_file();
+    std::fs::create_dir(&file).unwrap();
+
+    let (e, mut t, _) = pair_as(addr, pin, Some("laptop"), secret(&r)).await;
+    assert_eq!(e["error"]["data"]["code"], "unexpected", "{e}");
+    let text = e.to_string();
+    assert!(!text.contains(tmp.path().to_str().unwrap()), "{text}");
+    assert!(!text.contains("clients.json"), "{text}");
+    assert!(closed(&mut t).await);
+    assert!(audit_lines(&d, "pair_failed").is_empty());
+
+    std::fs::remove_dir(&file).unwrap();
+    let (r, _, _) = pair_as(addr, pin, Some("laptop"), secret(&r)).await;
+    assert_eq!(r["result"]["name"], "laptop", "{r}");
+    d.stop().await;
+}
+
+#[tokio::test]
+async fn a_paired_connection_gives_its_unpaired_slot_back() {
     let tmp = tempfile::tempdir().unwrap();
     let (d, mut c, addr, pin) = pairing_server(tmp.path()).await;
     let r = c.ok("server.pair", json!({})).await;
     let mut held = Vec::new();
     for _ in 0..7 {
-        held.push(handshake(addr, &KeyPair::generate().unwrap(), pin).await);
+        held.push(tls_conn(addr, &KeyPair::generate().unwrap(), pin).await);
     }
     let mut t = tls_conn(addr, &KeyPair::generate().unwrap(), pin).await;
     t.ok("pair", json!({ "secret": secret(&r) })).await;
+    remote_count_is(&d, 8).await;
     // Eight connections are open, but only seven are unpaired: a ninth
-    // handshake gets a slot.
-    let ninth = tokio::time::timeout(
-        Duration::from_secs(5),
-        handshake(addr, &KeyPair::generate().unwrap(), pin),
-    )
-    .await
-    .expect("the paired connection kept its slot");
-    drop((ninth, held));
+    // unpaired one gets a slot.
+    let mut ninth = tls_conn(addr, &KeyPair::generate().unwrap(), pin).await;
+    assert!(
+        served_unpaired(&mut ninth).await,
+        "the paired connection kept its slot"
+    );
+    drop(held);
     t.ok("hello", hello()).await;
     d.stop().await;
 }
@@ -677,6 +816,7 @@ async fn pair_is_usage_on_sockets_and_dial_connections() {
 
     let e = c.err("pair", json!({ "secret": secret(&r) })).await;
     assert_eq!(e["data"]["code"], "usage", "{e}");
+    assert!(e["data"]["details"]["reason"].is_null(), "{e}");
     // Before `hello` too, and the connection stays open.
     let mut fresh = Conn::open(&d.paths.endpoint()).await;
     let e = fresh.err("pair", json!({ "secret": secret(&r) })).await;

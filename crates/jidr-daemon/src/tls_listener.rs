@@ -5,9 +5,12 @@
 //! `<data>/tls/listen.json`. Each accepted connection goes through
 //! [`crate::server::handle_connection`] as a remote connection, exactly like a
 //! `dial` one. A key that isn't in `<data>/tls/clients.json` is unpaired: it
-//! keeps its handshake slot, has a short time to pair and small lines, may
-//! only call `pair` ([`crate::pairing`]), and any other first request is
-//! answered with `not_paired` and closes the connection.
+//! takes one of a few unpaired slots (closed at once when none is free), has
+//! a short time to pair and small lines, may only call `pair`
+//! ([`crate::pairing`]), and any other first request is answered with
+//! `not_paired` and closes the connection. Handshakes have their own slots,
+//! given back once the handshake ends, so unpaired connections never keep a
+//! paired client from connecting.
 //!
 //! `server.listen` (in [`crate::server_provider`]) moves, starts or stops it
 //! while the daemon runs; open connections stay when it stops.
@@ -39,9 +42,12 @@ pub const UNPAIRED_MAX_LINE: usize = 4 * 1024;
 /// [`Default`] is what a daemon uses; tests shorten the times.
 #[derive(Debug, Clone)]
 pub struct TlsLimits {
-    /// Handshakes at once, and unpaired connections at once (each keeps its
-    /// handshake's slot).
+    /// TLS handshakes at once; past it, new connections wait in the kernel's
+    /// backlog (each handshake ends within `handshake_timeout`).
     pub handshakes: usize,
+    /// Unpaired connections open at once, after their handshake; past it, a
+    /// new unpaired connection is closed at once.
+    pub unpaired: usize,
     /// How long a TLS handshake may take.
     pub handshake_timeout: Duration,
     /// How long an unpaired connection stays open.
@@ -55,6 +61,7 @@ impl Default for TlsLimits {
     fn default() -> Self {
         Self {
             handshakes: 8,
+            unpaired: 8,
             handshake_timeout: Duration::from_secs(10),
             pair_timeout: Duration::from_secs(10),
             retry: Duration::from_secs(30),
@@ -167,9 +174,10 @@ impl TlsListener {
     }
 
     /// `server.listen {addr}`: stops the current listener, binds `addr` now
-    /// and saves it in `listen.json`. On an error (`usage` with the OS
-    /// message for a bind error) `listen.json` is unchanged and the listener
-    /// it names starts again.
+    /// and saves it in `listen.json` (for port 0, the bound address, so a
+    /// restart keeps the port paired clients dial). On an error (`usage`
+    /// with the OS message for a bind error) `listen.json` is unchanged and
+    /// the listener it names starts again.
     pub(crate) async fn listen(&self, addr: SocketAddr) -> JidrResult<(SocketAddr, Pin)> {
         let _change = self.changes.lock().await;
         let daemon = self
@@ -184,7 +192,8 @@ impl TlsListener {
             let local = listener
                 .local_addr()
                 .map_err(|e| JidrError::unexpected(format!("TLS listener on {addr}: {e}")))?;
-            write_listen_file(&self.listen_file, Some(addr))?;
+            let saved = if addr.port() == 0 { local } else { addr };
+            write_listen_file(&self.listen_file, Some(saved))?;
             Ok::<_, JidrError>((listener, acceptor, local, pin))
         }
         .await;
@@ -224,14 +233,16 @@ struct ListenFile {
     addr: Option<SocketAddr>,
 }
 
-/// Saves `addr` (`null` for none) in `listen.json`, through a temp file.
+/// Saves `addr` (`null` for none) in `listen.json`, through a temp file. The
+/// folder is created mode 0700 on Unix, like the key's.
 fn write_listen_file(path: &Path, addr: Option<SocketAddr>) -> JidrResult<()> {
     let text = serde_json::to_string(&ListenFile { addr })
         .ctx(ErrorCode::Unexpected, "writing listen.json")?;
+    if let Some(dir) = path.parent() {
+        jidr_tls::create_private_dir(dir)?;
+    }
     let tmp = path.with_extension("json.tmp");
-    path.parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| std::fs::write(&tmp, text))
+    std::fs::write(&tmp, text)
         .and_then(|()| std::fs::rename(&tmp, path))
         .map_err(|e| JidrError::unexpected(format!("writing {}: {e}", path.display())))
 }
@@ -288,6 +299,13 @@ async fn run(
     accept_loop(daemon, listener, acceptor, limits, closing).await;
 }
 
+/// How long to wait after a failed `accept()` (out of file descriptors, for
+/// one), so a lasting error doesn't spin.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+
+/// A failed `accept()` is logged at most this often.
+const ACCEPT_WARN_EVERY: Duration = Duration::from_secs(1);
+
 /// Accepts connections until the daemon closes or the task is aborted.
 async fn accept_loop(
     daemon: Weak<Daemon>,
@@ -296,31 +314,49 @@ async fn accept_loop(
     limits: TlsLimits,
     mut closing: watch::Receiver<bool>,
 ) {
-    let permits = Arc::new(Semaphore::new(limits.handshakes));
+    let handshakes = Arc::new(Semaphore::new(limits.handshakes));
+    let unpaired = Arc::new(Semaphore::new(limits.unpaired));
+    let mut warned: Option<tokio::time::Instant> = None;
     loop {
-        // A slot first: past the limit, new connections wait in the kernel's
-        // backlog, not in the daemon.
+        // A handshake slot first: past the limit, new connections wait in
+        // the kernel's backlog, not in the daemon.
         let permit = tokio::select! {
-            p = permits.clone().acquire_owned() => match p {
+            p = handshakes.clone().acquire_owned() => match p {
                 Ok(p) => p,
                 Err(_) => return,
             },
             _ = closing.wait_for(|c| *c) => return,
         };
-        let (tcp, peer) = tokio::select! {
-            accepted = listener.accept() => match accepted {
-                Ok(a) => a,
-                Err(e) => {
-                    tracing::warn!("TLS accept failed: {e}");
-                    continue;
-                }
-            },
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
             _ = closing.wait_for(|c| *c) => return,
+        };
+        let (tcp, peer) = match accepted {
+            Ok(a) => a,
+            Err(e) => {
+                if warned.is_none_or(|t| t.elapsed() >= ACCEPT_WARN_EVERY) {
+                    tracing::warn!("TLS accept failed: {e}");
+                    warned = Some(tokio::time::Instant::now());
+                }
+                drop(permit);
+                tokio::select! {
+                    () = tokio::time::sleep(ACCEPT_RETRY) => {}
+                    _ = closing.wait_for(|c| *c) => return,
+                }
+                continue;
+            }
         };
         let Some(daemon) = daemon.upgrade() else {
             return;
         };
-        tokio::spawn(accept(daemon, acceptor.clone(), tcp, peer, permit));
+        tokio::spawn(accept(
+            daemon,
+            acceptor.clone(),
+            tcp,
+            peer,
+            permit,
+            unpaired.clone(),
+        ));
     }
 }
 
@@ -337,16 +373,21 @@ async fn bind(key_file: &Path, addr: SocketAddr) -> JidrResult<(TcpListener, Tls
     Ok((listener, TlsAcceptor::from(config), key.pin()))
 }
 
-/// One connection: the handshake under its timeout, then the protocol.
+/// One connection: the handshake under its timeout (holding `handshake`, a
+/// handshake slot), then the protocol. An unpaired key also needs one of the
+/// `unpaired` slots, and is closed at once when none is free.
 async fn accept(
     daemon: Arc<Daemon>,
     acceptor: TlsAcceptor,
     tcp: TcpStream,
     peer: SocketAddr,
-    permit: OwnedSemaphorePermit,
+    handshake: OwnedSemaphorePermit,
+    unpaired: Arc<Semaphore>,
 ) {
     let timeout = daemon.tls.limits.handshake_timeout;
-    let tls = match tokio::time::timeout(timeout, acceptor.accept(tcp)).await {
+    let tls = tokio::time::timeout(timeout, acceptor.accept(tcp)).await;
+    drop(handshake);
+    let tls = match tls {
         Ok(Ok(tls)) => tls,
         Ok(Err(e)) => {
             tracing::debug!(%peer, "TLS handshake failed: {e}");
@@ -362,8 +403,17 @@ async fn accept(
     };
     let client = daemon.tls.paired.lookup(&pin);
     // An unpaired connection keeps its slot until it pairs or closes, so
-    // there are at most `limits.handshakes` of them.
-    let slot = client.is_none().then_some(permit);
+    // there are at most `limits.unpaired` of them.
+    let slot = match client {
+        Some(_) => None,
+        None => match unpaired.try_acquire_owned() {
+            Ok(slot) => Some(slot),
+            Err(_) => {
+                tracing::debug!(%peer, "too many unpaired TLS connections; closed");
+                return;
+            }
+        },
+    };
     let origin = Origin::Tls { peer, pin, client };
     let (r, w) = tokio::io::split(tls);
     crate::server::handle_connection(daemon, Box::new(r), Box::new(w), Some(origin), slot).await;
@@ -400,13 +450,14 @@ impl ClientsFile {
         }
     }
 
-    /// Writes `path` through a temp file and a rename, mode 0600 on Unix.
+    /// Writes `path` through a temp file and a rename, mode 0600 on Unix (its
+    /// folder 0700).
     fn write(&self, path: &Path) -> JidrResult<()> {
         let text = serde_json::to_string_pretty(self)
             .ctx(ErrorCode::Unexpected, "encoding clients.json")?;
         let fail = |e: std::io::Error| JidrError::unexpected(format!("{}: {e}", path.display()));
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(fail)?;
+            jidr_tls::create_private_dir(dir)?;
         }
         let tmp = path.with_extension("json.tmp");
         // A leftover temp file may have other permissions: start afresh.

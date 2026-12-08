@@ -72,10 +72,18 @@ impl Pairing {
         Ok(())
     }
 
-    /// The unexpired token whose secret is `secret`, removed. Checked and
-    /// removed under one lock; every pending secret is compared in constant
-    /// time. `None` leaves the other tokens as they were.
-    pub(crate) fn redeem(&self, secret: &[u8], now: DateTime<Utc>) -> Option<Pending> {
+    /// Runs `use_token` on the unexpired token whose secret is `secret`, and
+    /// removes the token only when that succeeds, so a failure (a
+    /// `clients.json` that can't be written) doesn't spend it. All under one
+    /// lock, so two `pair` calls with one secret can't both win; every
+    /// pending secret is compared in constant time. `None` when no token
+    /// matches, leaving the tokens as they were.
+    pub(crate) fn redeem<T>(
+        &self,
+        secret: &[u8],
+        now: DateTime<Utc>,
+        use_token: impl FnOnce(&Pending) -> JidrResult<T>,
+    ) -> Option<JidrResult<T>> {
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         pending.retain(|p| p.expires_at > now);
         let mut found = None;
@@ -84,7 +92,12 @@ impl Pairing {
                 found = Some(i);
             }
         }
-        found.map(|i| pending.remove(i))
+        let i = found?;
+        let used = use_token(&pending[i]);
+        if used.is_ok() {
+            pending.remove(i);
+        }
+        Some(used)
     }
 }
 
@@ -150,7 +163,9 @@ pub(crate) fn host_alias(host_name: &str) -> String {
 /// `pair {secret, name?}` on the unpaired TLS connection `remote`: redeems
 /// the token, adds the client to `clients.json` and returns its name with
 /// the connection's new, paired origin. Every error closes the connection;
-/// a refused secret is audited as `pair_failed`.
+/// a refused secret is audited as `pair_failed`. When the client can't be
+/// saved the token stays valid, and the peer gets a plain `unexpected`
+/// (the details, with the server's paths, go to the daemon log).
 pub(crate) fn pair(
     daemon: &Daemon,
     conn: u64,
@@ -172,15 +187,31 @@ pub(crate) fn pair(
     }
     let now = Utc::now();
     let mut secret = [0u8; 16];
-    let token = hex::decode_to_slice(p.secret.trim(), &mut secret)
+    let added = hex::decode_to_slice(p.secret.trim(), &mut secret)
         .ok()
-        .and_then(|()| daemon.tls.pairing.redeem(&secret, now));
-    let Some(token) = token else {
-        daemon.audit.pair_failed(conn, remote);
-        return Err(pair_refused());
+        .and_then(|()| {
+            daemon.tls.pairing.redeem(&secret, now, |token| {
+                let wanted = token
+                    .name
+                    .clone()
+                    .or_else(|| p.name.clone())
+                    .unwrap_or_else(|| default_name(pin));
+                daemon.tls.paired.add(pin, &wanted, now)
+            })
+        });
+    let name = match added {
+        Some(Ok(name)) => name,
+        Some(Err(e)) => {
+            tracing::warn!(%peer, "pairing a TLS client failed: {}", e.message);
+            return Err(JidrError::unexpected(
+                "the server couldn't save the pairing (its daemon log says why); the token wasn't used",
+            ));
+        }
+        None => {
+            daemon.audit.pair_failed(conn, remote);
+            return Err(pair_refused());
+        }
     };
-    let wanted = token.name.or(p.name).unwrap_or_else(|| default_name(pin));
-    let name = daemon.tls.paired.add(pin, &wanted, now)?;
     let paired = RemoteConn::new(Origin::Tls {
         peer: *peer,
         pin: *pin,
@@ -200,6 +231,28 @@ mod tests {
         DateTime::from_timestamp(1_800_000_000, 0).unwrap_or_default()
     }
 
+    /// Redeems `secret` with nothing to save: the token's name, if it
+    /// matched.
+    fn take(p: &Pairing, secret: &[u8], now: DateTime<Utc>) -> Option<Option<String>> {
+        p.redeem(secret, now, |t| Ok(t.name.clone()))
+            .map(|r| r.unwrap())
+    }
+
+    /// CR-7: a token whose client couldn't be saved isn't spent.
+    #[test]
+    fn a_failed_use_keeps_the_token() {
+        let p = Pairing::default();
+        let t0 = now();
+        p.issue([1; 16], None, t0 + Duration::minutes(10), t0)
+            .unwrap();
+        let failed = p.redeem(&[1; 16], t0, |_| -> JidrResult<()> {
+            Err(JidrError::unexpected("clients.json: permission denied"))
+        });
+        assert!(matches!(failed, Some(Err(_))));
+        assert!(take(&p, &[1; 16], t0).is_some(), "the token was spent");
+        assert!(take(&p, &[1; 16], t0).is_none());
+    }
+
     #[test]
     fn a_secret_works_once() {
         let p = Pairing::default();
@@ -208,13 +261,13 @@ mod tests {
             .unwrap();
         p.issue([2; 16], None, t0 + Duration::minutes(10), t0)
             .unwrap();
-        assert!(p.redeem(&[3; 16], t0).is_none());
-        assert!(p.redeem(&[1; 15], t0).is_none());
-        let got = p.redeem(&[1; 16], t0).unwrap();
-        assert_eq!(got.name.as_deref(), Some("ci"));
-        assert!(p.redeem(&[1; 16], t0).is_none());
+        assert!(take(&p, &[3; 16], t0).is_none());
+        assert!(take(&p, &[1; 15], t0).is_none());
+        let got = take(&p, &[1; 16], t0).unwrap();
+        assert_eq!(got.as_deref(), Some("ci"));
+        assert!(take(&p, &[1; 16], t0).is_none());
         // A miss left the other token alone.
-        assert!(p.redeem(&[2; 16], t0).is_some());
+        assert!(take(&p, &[2; 16], t0).is_some());
     }
 
     #[test]
@@ -224,9 +277,9 @@ mod tests {
         let expires = t0 + Duration::seconds(60);
         p.issue([1; 16], None, expires, t0).unwrap();
         p.issue([2; 16], None, expires, t0).unwrap();
-        assert!(p.redeem(&[1; 16], expires - Duration::seconds(1)).is_some());
-        assert!(p.redeem(&[2; 16], expires).is_none());
-        assert!(p.redeem(&[2; 16], t0).is_none(), "an expired token is gone");
+        assert!(take(&p, &[1; 16], expires - Duration::seconds(1)).is_some());
+        assert!(take(&p, &[2; 16], expires).is_none());
+        assert!(take(&p, &[2; 16], t0).is_none(), "an expired token is gone");
     }
 
     #[test]
@@ -256,7 +309,7 @@ mod tests {
             .unwrap();
         let wins = std::thread::scope(|s| {
             let handles: Vec<_> = (0..8)
-                .map(|_| s.spawn(|| p.redeem(&[7; 16], t0).is_some()))
+                .map(|_| s.spawn(|| take(&p, &[7; 16], t0).is_some()))
                 .collect();
             handles
                 .into_iter()

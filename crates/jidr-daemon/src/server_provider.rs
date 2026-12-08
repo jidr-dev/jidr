@@ -26,7 +26,8 @@ const MAX_TTL_S: u32 = 3600;
 #[serde(deny_unknown_fields)]
 pub struct ListenParams {
     /// Where to listen, `ip:port` (a Tailscale or VPN address is best; port 0
-    /// picks a free one). Saved in `listen.json`, so it survives restarts.
+    /// picks a free one). Saved in `listen.json` (with the picked port for
+    /// port 0), so it survives restarts.
     #[serde(default)]
     pub addr: Option<String>,
     /// Stop listening; open connections stay until they close.
@@ -147,7 +148,7 @@ impl ServerProvider {
     fn pair(&self, p: PairParams) -> JidrResult<Value> {
         let Some((bound, pin)) = self.tls.listening() else {
             return Err(JidrError::usage(
-                "the TLS listener is off; start it with server.listen {addr} (`jidr server listen <ip:port>`) first",
+                "the TLS listener is off; start it with server.listen {addr} (`jidr server listen --addr <ip:port>`) first",
             ));
         };
         let ttl = p.ttl_s.unwrap_or(DEFAULT_TTL_S);

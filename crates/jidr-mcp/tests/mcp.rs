@@ -278,13 +278,13 @@ async fn server_commands_need_allow_destructive() {
         )
         .await;
     assert!(e["data"]["policy"].is_null(), "{e}");
-    assert!(
-        e["message"]
-            .as_str()
-            .unwrap()
-            .contains("jidr server install"),
-        "{e}"
-    );
+    // On Windows the daemon refuses servers before it asks for server mode.
+    let expected = if cfg!(windows) {
+        "isn't available on Windows"
+    } else {
+        "jidr server install"
+    };
+    assert!(e["message"].as_str().unwrap().contains(expected), "{e}");
     d.stop().await;
 }
 
