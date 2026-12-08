@@ -213,6 +213,25 @@ impl Targets {
         }
     }
 
+    /// Whether this server serves this machine: not under `--host X`.
+    pub fn serves_this_machine(&self) -> bool {
+        self.local.is_some()
+    }
+
+    /// The saved hosts this server serves, by name: X under `--host X`, else
+    /// every host in `hosts.json`, read again so a host saved while MCP runs
+    /// is in; none for [`Targets::single`]. Never connects.
+    pub fn served(&self) -> JidrResult<Vec<String>> {
+        if let Some(only) = &self.only {
+            return Ok(vec![only.clone()]);
+        }
+        let Some(saved) = &self.saved else {
+            return Ok(Vec::new());
+        };
+        let hosts = Hosts::load(&saved.paths)?;
+        Ok(hosts.list().iter().map(|h| h.name.clone()).collect())
+    }
+
     /// The saved hosts that have a client (connected once), by name, whether
     /// or not the link is up now; under `--host X`, X. Never connects.
     pub fn opened(&self) -> Vec<(String, Arc<Client>)> {
@@ -250,6 +269,12 @@ impl Saved {
             remote: Mutex::new(HashMap::new()),
         }
     }
+}
+
+/// Whether a tool's `host` param asks MCP to pick the host (`"any"`,
+/// ignoring ASCII case, like [`Targets::host_param`]).
+pub fn is_any(host: Option<&str>) -> bool {
+    host.is_some_and(|h| h.eq_ignore_ascii_case("any"))
 }
 
 /// A host other than X named under `--host X`.
@@ -377,11 +402,30 @@ mod tests {
             assert!(e.message.contains("pool_get"), "{e:?}");
         }
 
+        assert!(is_any(Some("Any")) && !is_any(Some("mini")) && !is_any(None));
+
         let only = targets(paths, Some("mini"));
         assert_eq!(only.home_host(), Some("mini"));
         assert_eq!(only.host_param(None).unwrap(), Some("mini".into()));
         let e = only.host_param(Some("local")).unwrap_err();
         assert!(e.message.contains("serves only mini"), "{e:?}");
         assert!(only.opened().is_empty(), "nothing connected yet");
+    }
+
+    #[test]
+    fn serves_every_saved_host_or_only_x() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = saved(tmp.path(), &["mini", "lab"]);
+        let all = targets(paths.clone(), None);
+        assert_eq!(all.served().unwrap(), ["mini", "lab"]);
+        assert!(!all.serves_this_machine(), "no local client here");
+
+        // Saved later: served at once.
+        let mut hosts = Hosts::load(&paths).unwrap();
+        hosts.add("late", "ssh://me@late.test").unwrap();
+        hosts.save(&paths).unwrap();
+        assert_eq!(all.served().unwrap(), ["mini", "lab", "late"]);
+
+        assert_eq!(targets(paths, Some("mini")).served().unwrap(), ["mini"]);
     }
 }

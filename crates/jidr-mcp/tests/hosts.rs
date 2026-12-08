@@ -672,17 +672,6 @@ async fn pool_lease_on_host_is_renewed_and_released_there() {
     assert_eq!(on_lab["host"], "lab", "{on_lab}");
     let lab_before = only_lease(&lab).await;
 
-    // Placement comes later (AG5): refused before any host is asked.
-    for (tool, args) in [
-        ("pool_get", json!({ "base": "Base", "host": "any" })),
-        ("simulator_lease", json!({ "host": "any" })),
-    ] {
-        let e = mcp.err(tool, args).await;
-        assert_eq!(e["code"], "usage", "{tool}: {e}");
-        let msg = e["message"].as_str().unwrap();
-        assert!(msg.contains("pool_get and simulator_lease"), "{msg}");
-    }
-
     // mini's `ssh` dies: its lease moves to the new connection and isn't
     // counting down a grace period; lab's is untouched.
     hosts.kill_ssh("mini");
@@ -734,6 +723,279 @@ async fn simulator_lease_on_host_goes_to_that_host() {
         )
         .await;
     assert_eq!(e["data"]["host"], "mini", "{e}");
+    drop(mcp);
+    hosts.stop().await;
+}
+
+/// 75% of `total_mb`: a host's RAM budget at the default `budget_percent`.
+fn budget_of(total_mb: u64) -> u64 {
+    total_mb * 3 / 4
+}
+
+/// The hosts of `v["candidates"]`, in order.
+fn candidate_hosts(v: &Value) -> Vec<Value> {
+    v["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["host"].clone())
+        .collect()
+}
+
+/// The candidate for `host` in `v["candidates"]`.
+fn candidate(v: &Value, host: Value) -> Value {
+    v["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["host"] == host)
+        .unwrap_or_else(|| panic!("no candidate {host} in {v}"))
+        .clone()
+}
+
+/// `hosts_list` lists this machine and every saved host, connecting them,
+/// each with its RAM budget; a host that can't be reached has `error`
+/// instead, and never fails the tool. Under `--host mini`, only mini.
+#[tokio::test]
+async fn hosts_list_lists_every_host_with_its_budget() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hosts = MultiHost::start(
+        tmp.path(),
+        Some(16 * 1024),
+        vec![
+            HostSpec::new("mini").memory(64 * 1024),
+            HostSpec::new("lab").memory(32 * 1024),
+            HostSpec::new("down").broken(),
+        ],
+    )
+    .await;
+    let mcp = hosts.mcp().await;
+
+    let list = mcp.ok("hosts_list", json!({})).await;
+    let entries = list["hosts"].as_array().unwrap();
+    let names: Vec<&Value> = entries.iter().map(|h| &h["host"]).collect();
+    assert_eq!(
+        names,
+        [&Value::Null, &json!("mini"), &json!("lab"), &json!("down")],
+        "{list}"
+    );
+    for (h, total_mb) in entries.iter().zip([16 * 1024, 64 * 1024, 32 * 1024]) {
+        let budget_mb = budget_of(total_mb);
+        assert_eq!(
+            h["budget"],
+            json!({ "budget_mb": budget_mb, "used_mb": 0, "free_mb": budget_mb }),
+            "{h}"
+        );
+        assert_eq!(h["connected"], true, "{h}");
+        assert!(
+            h["os"].is_string() && h["arch"].is_string() && h["version"].is_string(),
+            "{h}"
+        );
+        assert!(h.get("error").is_none(), "{h}");
+    }
+    assert_eq!(entries[0]["local"], true, "{list}");
+    assert_eq!(entries[1]["local"], false, "{list}");
+    let down = &entries[3];
+    assert_eq!(
+        (&down["local"], &down["connected"]),
+        (&json!(false), &json!(false)),
+        "{down}"
+    );
+    assert!(down["error"]["code"].is_string(), "{down}");
+    assert_eq!(down["error"]["data"]["host"], "down", "{down}");
+    assert!(down.get("budget").is_none(), "{down}");
+    drop(mcp);
+
+    let only = Mcp::connect_targets(hosts.only("mini").await, McpOptions::default()).await;
+    let list = only.ok("hosts_list", json!({})).await;
+    let entries = list["hosts"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{list}");
+    assert_eq!(
+        (&entries[0]["host"], &entries[0]["local"]),
+        (&json!("mini"), &json!(false)),
+        "{list}"
+    );
+    assert_eq!(entries[0]["budget"]["budget_mb"], budget_of(64 * 1024));
+
+    drop(only);
+    hosts.stop().await;
+}
+
+/// `pool_get {host: "any"}` leases on the host with the base and the most
+/// free room, says so in `placed`, and records the lease there. This
+/// machine has 16 GB with two lean devices running (8 of its 12 GB budget),
+/// mini 64 GB and lab 32 GB, each with the same base: mini. With mini
+/// unreachable: lab, and mini is listed as `unreachable`.
+#[tokio::test]
+async fn any_places_a_pool_lease_on_the_host_with_the_most_room() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hosts = MultiHost::start(
+        tmp.path(),
+        Some(16 * 1024),
+        vec![
+            HostSpec::new("mini").memory(64 * 1024),
+            HostSpec::new("lab").memory(32 * 1024),
+        ],
+    )
+    .await;
+    let local = base_on(hosts.daemon(None)).await;
+    let mini = base_on(hosts.daemon(Some("mini"))).await;
+    let lab = base_on(hosts.daemon(Some("lab"))).await;
+    for name in ["Busy1", "Busy2"] {
+        local
+            .call(
+                "device.create",
+                json!({ "name": name, "image": "35", "profile": "agent-lean" }),
+            )
+            .await
+            .unwrap();
+        local
+            .run("device.start", json!({ "device": name }), |_| {})
+            .await
+            .unwrap();
+    }
+    let here = local.call("host.budget", json!({})).await.unwrap();
+    let local_free = here["budget_mb"].as_u64().unwrap() - here["used_mb"].as_u64().unwrap();
+    assert!(local_free <= budget_of(16 * 1024) / 2, "{here}");
+    let need = local.call("base.list", json!({})).await.unwrap()[0]["expected_mb"].clone();
+    let mcp = hosts.mcp().await;
+
+    let got = mcp
+        .ok("pool_get", json!({ "base": "Base", "host": "any" }))
+        .await;
+    let name = got["device"]["name"].as_str().unwrap().to_owned();
+    assert_eq!(
+        (&got["host"], &got["device_ref"]),
+        (&json!("mini"), &json!(format!("mini/{name}"))),
+        "{got}"
+    );
+    let placed = &got["placed"];
+    assert_eq!(
+        (&placed["host"], &placed["free_mb"], &placed["need_mb"]),
+        (&json!("mini"), &json!(budget_of(64 * 1024)), &need),
+        "{placed}"
+    );
+    assert_eq!(
+        candidate_hosts(placed),
+        [Value::Null, json!("mini"), json!("lab")]
+    );
+    assert_eq!(candidate(placed, Value::Null)["free_mb"], local_free);
+    assert_eq!(
+        candidate(placed, json!("lab"))["free_mb"],
+        budget_of(32 * 1024)
+    );
+    assert!(
+        names_on(&mini).await.contains(&name),
+        "the clone is on mini"
+    );
+    assert!(!names_on(&lab).await.contains(&name));
+    // Recorded under mini: a release by lease goes there.
+    mcp.ok("pool_release", json!({ "lease": got["lease"]["id"] }))
+        .await;
+    assert_eq!(mini.call("pool.list", json!({})).await.unwrap(), json!([]));
+    drop(mcp);
+
+    hosts.break_host("mini");
+    let mcp = hosts.mcp().await;
+    let got = mcp
+        .ok("pool_get", json!({ "base": "Base", "host": "Any" }))
+        .await;
+    assert_eq!(
+        (&got["host"], &got["placed"]["host"]),
+        (&json!("lab"), &json!("lab")),
+        "{got}"
+    );
+    let skipped = candidate(&got["placed"], json!("mini"));
+    assert_eq!(skipped["skipped"], "unreachable", "{got}");
+    assert!(skipped.get("free_mb").is_none(), "{got}");
+    mcp.ok("pool_release", json!({ "device": got["device_ref"] }))
+        .await;
+    assert_eq!(lab.call("pool.list", json!({})).await.unwrap(), json!([]));
+
+    drop(mcp);
+    hosts.stop().await;
+}
+
+/// With the base only on lab, `host: "any"` picks lab and says why the
+/// others were skipped; a base no host has is `not_found` with every
+/// host's answer in `data.candidates`.
+#[tokio::test]
+async fn any_places_on_the_only_host_with_the_base() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hosts = MultiHost::start(
+        tmp.path(),
+        None,
+        vec![HostSpec::new("mini"), HostSpec::new("lab")],
+    )
+    .await;
+    let lab = base_on(hosts.daemon(Some("lab"))).await;
+    let mcp = hosts.mcp().await;
+
+    let got = mcp
+        .ok("pool_get", json!({ "base": "Base", "host": "any" }))
+        .await;
+    assert_eq!(
+        (&got["host"], &got["placed"]["host"]),
+        (&json!("lab"), &json!("lab")),
+        "{got}"
+    );
+    for host in [Value::Null, json!("mini")] {
+        assert_eq!(
+            candidate(&got["placed"], host)["skipped"],
+            "no_base",
+            "{got}"
+        );
+    }
+    assert_eq!(
+        lab.call("pool.list", json!({}))
+            .await
+            .unwrap()
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+    mcp.ok("pool_release", json!({ "lease": got["lease"]["id"] }))
+        .await;
+    assert_eq!(lab.call("pool.list", json!({})).await.unwrap(), json!([]));
+
+    let e = mcp
+        .err("pool_get", json!({ "base": "Nope", "host": "any" }))
+        .await;
+    assert_eq!(e["code"], "not_found", "{e}");
+    assert!(
+        e["message"]
+            .as_str()
+            .unwrap()
+            .contains("no host has base Nope"),
+        "{e}"
+    );
+    assert_eq!(
+        candidate_hosts(&e["data"]),
+        [Value::Null, json!("mini"), json!("lab")]
+    );
+    for host in [Value::Null, json!("mini"), json!("lab")] {
+        assert_eq!(candidate(&e["data"], host)["skipped"], "no_base", "{e}");
+    }
+
+    drop(mcp);
+    hosts.stop().await;
+}
+
+/// `simulator_lease {host: "any"}` with no Mac among the hosts is `sdk`,
+/// each host skipped as `not_macos`. Linux only: on a Mac the fakes are
+/// Macs and the lease would run the real `xcrun`.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn any_simulator_lease_without_a_mac_is_sdk() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hosts = MultiHost::start(tmp.path(), None, vec![HostSpec::new("mini")]).await;
+    let mcp = hosts.mcp().await;
+    let e = mcp.err("simulator_lease", json!({ "host": "any" })).await;
+    assert_eq!(e["code"], "sdk", "{e}");
+    assert_eq!(candidate_hosts(&e["data"]), [Value::Null, json!("mini")]);
+    for host in [Value::Null, json!("mini")] {
+        assert_eq!(candidate(&e["data"], host)["skipped"], "not_macos", "{e}");
+    }
     drop(mcp);
     hosts.stop().await;
 }

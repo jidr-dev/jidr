@@ -78,6 +78,15 @@ jidr call pool.list
 jidr call device.hibernate '{"device":"agent-phone"}'
 ```
 
+## Across hosts (MCP)
+
+When `jidr mcp` also serves saved hosts (`hosts_list` shows them, each with its free RAM budget), it can pick the machine for you:
+
+- Use `pool_get {base, host: "any"}` (or `simulator_lease {host: "any"}`) when any machine will do, for example when this one is full or several agents test at once. It leases on the host that can take the device with the most free room; `placed` in the result says which host and what every host answered. `not_found` (no host has the base) or `sdk` (no host can lease a simulator) lists them in `data.candidates`. Name a host (`host: "mini"`) only when the task needs that machine.
+- Pass the returned `device_ref` (`mini/<name>`, or the plain name on this machine) as `device` to every other tool and to `command_run`'s `params.device`. The `serial` belongs to that host: your local `adb` can't reach a device on another machine.
+- Release by `lease` (`pool_release {lease}`, `simulator_release {lease}`) or by the `device_ref`: MCP sends it to the host the lease came from.
+- The rule above holds on every host: never touch a device on any host that you didn't lease or create there, even when `device.list` on that host shows it.
+
 ## iOS: a simulator of your own
 
 On a Mac with Xcode, `jidr --json sim lease` (MCP: `simulator_lease`) creates and boots a fresh iOS simulator for you and returns its `udid`; use only that UDID, and `jidr sim release` with it (MCP: `simulator_release`) when done. A CLI lease lasts 2 hours by default (`--ttl 30m`); an MCP lease ends with your session plus 2 minutes, and the simulator is deleted then. A lease is slim with `--slim` (MCP: slim by default): about 170 background services an app test doesn't need are off, so it uses about 1 GB instead of 4 and more fit (iOS 18.5 or later; slimming adds a minute or two). Ask for a stock one (`slim: false`, or leave out `--slim`) only when the test needs remote push from APNs, StoreKit, iCloud or Siri. Booted simulators count against the same RAM budget at the larger of 1 GB slim or 4 GB stock and what they really use, so a full machine refuses one with exit 9 like an emulator.

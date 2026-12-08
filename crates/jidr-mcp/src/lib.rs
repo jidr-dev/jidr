@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use jidr_client::Client;
+use jidr_client::placement::{self, Candidate, Want};
 use jidr_core::provider::CommandSpec;
 use jidr_core::{
     ConnectInfo, Device, ErrorCode, JidrError, JidrResult, PhoneConnectInfo, SimConnectInfo,
@@ -48,6 +49,15 @@ const NOT_CALLABLE: &[&str] = &[
 const DEFAULT_RUN_TIMEOUT_S: u64 = 900;
 /// How long `jobs_list` waits for each host's answer (D58).
 const JOBS_LIST_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long `hosts_list` and `host: "any"` placement wait for each host,
+/// its connect included (D58).
+const HOST_TIMEOUT: Duration = Duration::from_secs(10);
+/// The `pool.get` wait of a placed lease's first call when another host also
+/// fits: a host that filled up since it was probed answers
+/// `resource_exhausted` quickly, and the next one is tried (D58).
+const FIRST_TRY_TIMEOUT_S: u64 = 5;
+/// `skipped` for a host that can't be reached in time.
+const UNREACHABLE: &str = "unreachable";
 const UI_DUMP_LIMIT: usize = 400_000;
 /// The machine the emulator runs on, as the emulator sees it: where Burp or
 /// mitmproxy listens.
@@ -83,8 +93,9 @@ enum Ran {
 }
 
 pub struct JidrMcp {
-    /// The clients, by host (D58).
-    targets: Targets,
+    /// The clients, by host (D58); shared with the tasks that ask every
+    /// host at once.
+    targets: Arc<Targets>,
     opts: McpOptions,
     /// The leases this session took, each with its host (D58); the
     /// connection leases on a remote host are renewed after its client
@@ -282,8 +293,9 @@ struct CommandRunArgs {
 struct PoolGetArgs {
     /// Base name or id (`command_run base.list`).
     base: String,
-    /// The host to lease on: a saved host's name or `"local"` for this
-    /// machine (default: this machine, or the one `jidr mcp --host` serves).
+    /// The host to lease on: a saved host's name, `"local"` for this
+    /// machine, or `"any"` for the host with the base and the most free RAM
+    /// (default: this machine, or the one `jidr mcp --host` serves).
     #[serde(default)]
     host: Option<String>,
     /// Lease lifetime in seconds. Without it the device is yours until this
@@ -317,8 +329,9 @@ struct SimLeaseArgs {
     /// iOS version or runtime name, e.g. `26.1` (default: the newest).
     #[serde(default)]
     runtime: Option<String>,
-    /// The Mac to lease on: a saved host's name or `"local"` for this
-    /// machine (default: this machine, or the one `jidr mcp --host` serves).
+    /// The Mac to lease on: a saved host's name, `"local"` for this
+    /// machine, or `"any"` for the Mac with Xcode and the most free RAM
+    /// (default: this machine, or the one `jidr mcp --host` serves).
     #[serde(default)]
     host: Option<String>,
     /// Lease lifetime in seconds. Without it the simulator is yours until
@@ -557,7 +570,8 @@ fn from_host(host: Option<&str>, e: JidrError) -> JidrError {
     }
 }
 
-/// A host that took longer than [`JOBS_LIST_TIMEOUT`].
+/// A host that took longer than its limit ([`JOBS_LIST_TIMEOUT`],
+/// [`HOST_TIMEOUT`]).
 fn not_in_time() -> JidrError {
     JidrError::unexpected("the host did not answer in time")
 }
@@ -636,6 +650,29 @@ fn lease_host(leases: &Mutex<Vec<HeldLease>>, id: &str, simulator: bool) -> Opti
         .map(|l| l.host.clone())
 }
 
+/// The hosts `host: "any"` calls (D58): the best ranked candidate
+/// ([`placement::rank`]), and, when another one's known need also fits, that
+/// one, tried once if the first answers `resource_exhausted`. `None` when no
+/// candidate is eligible.
+fn attempts(cands: &[Candidate]) -> Option<(&Candidate, Option<&Candidate>)> {
+    let fits = |c: &&Candidate| matches!((c.need_mb, c.free_mb), (Some(n), Some(f)) if n <= f);
+    let mut ranked = placement::rank(cands)
+        .into_iter()
+        .filter_map(|i| cands.get(i));
+    let first = ranked.next()?;
+    let next = if fits(&first) {
+        ranked.find(fits)
+    } else {
+        None
+    };
+    Some((first, next))
+}
+
+/// A host's error as `{code, message, data}`.
+fn error_json(e: &JidrError) -> Value {
+    json!({ "code": e.code, "message": e.message, "data": e.data })
+}
+
 fn ok_json(v: Value) -> CallToolResult {
     let text = serde_json::to_string_pretty(&v).unwrap_or_default();
     let mut r = CallToolResult::success(vec![ContentBlock::text(text)]);
@@ -667,7 +704,7 @@ impl JidrMcp {
             watch_reconnects(client, Some(host.to_owned()), held.clone());
         }));
         Self {
-            targets,
+            targets: Arc::new(targets),
             opts,
             leases,
             checked: Mutex::default(),
@@ -851,6 +888,201 @@ impl JidrMcp {
         .map_err(|e| from_host(host.as_deref(), e))
     }
 
+    /// This machine (`None`, when served) and every host this server serves.
+    fn every_host(&self) -> JidrResult<Vec<Option<String>>> {
+        let mut hosts = Vec::new();
+        if self.targets.serves_this_machine() {
+            hosts.push(None);
+        }
+        hosts.extend(self.targets.served()?.into_iter().map(Some));
+        Ok(hosts)
+    }
+
+    /// Runs `ask` with each host's client at once, connecting the ones not
+    /// connected yet, [`HOST_TIMEOUT`] each with the connect included. The
+    /// answers come in the order of `hosts`; a host that fails to connect or
+    /// is late is its error, with `data.host`.
+    async fn on_each<T, F, Fut>(&self, hosts: &[Option<String>], ask: F) -> Vec<JidrResult<T>>
+    where
+        T: Send + 'static,
+        F: Fn(Arc<Client>, Option<String>) -> Fut + Clone + Send + 'static,
+        Fut: Future<Output = T> + Send + 'static,
+    {
+        let mut asking = tokio::task::JoinSet::new();
+        for (i, host) in hosts.iter().cloned().enumerate() {
+            let targets = self.targets.clone();
+            let ask = ask.clone();
+            asking.spawn(async move {
+                let name = host.clone();
+                let answer = tokio::time::timeout(HOST_TIMEOUT, async move {
+                    let client = targets.client(name.as_deref()).await?;
+                    Ok(ask(client, name).await)
+                })
+                .await
+                .unwrap_or_else(|_| Err(not_in_time()))
+                .map_err(|e| from_host(host.as_deref(), e));
+                (i, answer)
+            });
+        }
+        let mut answers: Vec<Option<JidrResult<T>>> = hosts.iter().map(|_| None).collect();
+        while let Some(joined) = asking.join_next().await {
+            if let Ok((i, answer)) = joined
+                && let Some(slot) = answers.get_mut(i)
+            {
+                *slot = Some(answer);
+            }
+        }
+        answers
+            .into_iter()
+            .map(|a| a.unwrap_or_else(|| Err(JidrError::unexpected("asking the host failed"))))
+            .collect()
+    }
+
+    /// `hosts_list`: this machine (when served) and every host this server
+    /// serves, asked at once ([`on_each`](Self::on_each)): connection state,
+    /// OS, arch, version and RAM budget. A host's failure is its `error`,
+    /// never the tool's.
+    async fn hosts_list(&self) -> JidrResult<Value> {
+        let hosts = self.every_host()?;
+        let answers = self
+            .on_each(&hosts, |client, _| async move {
+                let budget = client.call("host.budget", json!({})).await;
+                (client, budget)
+            })
+            .await;
+        let list: Vec<Value> = hosts
+            .iter()
+            .zip(answers)
+            .map(|(host, asked)| self.host_entry(host.as_deref(), asked))
+            .collect();
+        Ok(json!({ "hosts": list }))
+    }
+
+    /// One `hosts_list` entry. `local` is this machine's own daemon: the one
+    /// client of [`Targets::single`] may be remote.
+    fn host_entry(
+        &self,
+        host: Option<&str>,
+        asked: JidrResult<(Arc<Client>, JidrResult<Value>)>,
+    ) -> Value {
+        let local = host.is_none() && self.targets.home().is_some_and(|c| !c.is_remote());
+        let mut entry = serde_json::Map::new();
+        entry.insert("host".into(), json!(host));
+        entry.insert("local".into(), json!(local));
+        entry.insert("connected".into(), json!(self.targets.connected(host)));
+        let budget = match asked {
+            Ok((client, budget)) => {
+                let hello = client.daemon();
+                if let Some(h) = &hello.host {
+                    entry.insert("os".into(), json!(h.os));
+                    entry.insert("arch".into(), json!(h.arch));
+                }
+                entry.insert("version".into(), json!(hello.version));
+                budget.map_err(|e| from_host(host, e))
+            }
+            Err(e) => Err(e),
+        };
+        match budget {
+            Ok(b) => {
+                let (total, used) = (
+                    b["budget_mb"].as_u64().unwrap_or(0),
+                    b["used_mb"].as_u64().unwrap_or(0),
+                );
+                entry.insert(
+                    "budget".into(),
+                    json!({ "budget_mb": total, "used_mb": used, "free_mb": total.saturating_sub(used) }),
+                );
+            }
+            Err(e) => {
+                entry.insert("error".into(), error_json(&e));
+            }
+        }
+        Value::Object(entry)
+    }
+
+    /// Every host that could take `want`, probed at once
+    /// ([`placement::probe`] through [`on_each`](Self::on_each)). A host that
+    /// can't be connected in time, or whose link broke, is
+    /// `skipped: "unreachable"`.
+    async fn candidates(&self, want: &Want) -> JidrResult<Vec<Candidate>> {
+        let hosts = self.every_host()?;
+        let want = want.clone();
+        let answers = self
+            .on_each(&hosts, move |client, host| {
+                let want = want.clone();
+                async move {
+                    let mut c = placement::probe(&client, host.as_deref(), &want).await;
+                    if c.skipped.is_some() && !client.is_connected() {
+                        c.skipped = Some(UNREACHABLE.into());
+                    }
+                    c
+                }
+            })
+            .await;
+        Ok(hosts
+            .into_iter()
+            .zip(answers)
+            .map(|(host, probed)| {
+                probed.unwrap_or_else(|_| Candidate {
+                    host,
+                    free_mb: None,
+                    need_mb: None,
+                    skipped: Some(UNREACHABLE.into()),
+                })
+            })
+            .collect())
+    }
+
+    /// `pool_get` / `simulator_lease` with `host: "any"` (D58): leases on the
+    /// best candidate ([`attempts`]) and says where and why in `placed`
+    /// (`{host, free_mb, need_mb, candidates}`). `run` builds the call for a
+    /// `pool.get` wait: the first call waits [`FIRST_TRY_TIMEOUT_S`] when
+    /// another candidate also fits, and that one gets the call with the
+    /// agent's `timeout_s` if the first answers `resource_exhausted`; else
+    /// the first gets `timeout_s`. Nothing eligible: `not_found` for a base,
+    /// `sdk` for a simulator, with `data.candidates`.
+    async fn place(
+        &self,
+        want: Want,
+        timeout_s: Option<u64>,
+        run: impl Fn(Option<u64>) -> CommandRunArgs,
+        name: &str,
+    ) -> JidrResult<Value> {
+        let cands = self.candidates(&want).await?;
+        let Some((first, next)) = attempts(&cands) else {
+            let e = match &want {
+                Want::Pool { base } => JidrError::not_found(format!("no host has base {base}")),
+                Want::Simulator { .. } => JidrError::sdk("no host can lease an iOS simulator"),
+            };
+            return Err(e.with_data(json!({ "candidates": cands })));
+        };
+        let quick =
+            next.map(|_| timeout_s.map_or(FIRST_TRY_TIMEOUT_S, |t| t.min(FIRST_TRY_TIMEOUT_S)));
+        let mut chosen = first;
+        let mut got = self
+            .lease_on(first.host.clone(), run(quick.or(timeout_s)), name)
+            .await;
+        if let (Err(e), Some(next)) = (&got, next)
+            && e.code == ErrorCode::ResourceExhausted
+        {
+            chosen = next;
+            got = self.lease_on(next.host.clone(), run(timeout_s), name).await;
+        }
+        let mut v = got?;
+        if let Some(o) = v.as_object_mut() {
+            o.insert(
+                "placed".into(),
+                json!({
+                    "host": chosen.host,
+                    "free_mb": chosen.free_mb,
+                    "need_mb": chosen.need_mb,
+                    "candidates": cands,
+                }),
+            );
+        }
+        Ok(v)
+    }
+
     pub fn tools() -> Vec<Tool> {
         vec![
             tool::<CommandListArgs>(
@@ -867,9 +1099,14 @@ impl JidrMcp {
                     .idempotent(false)
                     .open_world(false),
             ),
+            tool::<jidr_core::provider::NoParams>(
+                "hosts_list",
+                "This machine and every saved host this server serves: whether each is connected, its OS, arch, Jidr version and RAM budget (budget_mb, used_mb, free_mb). A host that doesn't answer in 10 s has `error` instead. Device names on a saved host are `host/device`.",
+                read_only(),
+            ),
             tool::<PoolGetArgs>(
                 "pool_get",
-                "Get your own throwaway Android device: a fresh clone of a base, booted in seconds, on this machine or on the saved host `host`. Returns its serial, its `host` and its `device_ref`: pass device_ref as `device` to the other tools. Use that device, never the user's (e.g. not emulator-5554). Call pool_release when done.",
+                "Get your own throwaway Android device: a fresh clone of a base, booted in seconds, on this machine, on the saved host `host`, or with host \"any\" on the host that has the base and the most free RAM (`placed` says where and why). Returns its serial, its `host` and its `device_ref`: pass device_ref as `device` to the other tools. Use that device, never the user's (e.g. not emulator-5554). Call pool_release when done.",
                 ToolAnnotations::new()
                     .read_only(false)
                     .destructive(false)
@@ -887,7 +1124,7 @@ impl JidrMcp {
             ),
             tool::<SimLeaseArgs>(
                 "simulator_lease",
-                "Get your own fresh iOS simulator (needs Xcode on this Mac, or on the saved Mac `host`): created, booted and slimmed for you (about 1 GB of RAM; `slim: false` for a stock one), with input ready (a few minutes; longer the first time or on a busy Mac). Returns its UDID, its `host` and its `device_ref`; pass device_ref as `device` to screenshot/tap/swipe/type_text/press_key/ui_dump, never another simulator's. It's deleted when this session ends; call simulator_release when done. Other simulator.* commands (install, launch, open_url, location, appearance, privacy…) go through command_run.",
+                "Get your own fresh iOS simulator (needs Xcode on this Mac, on the saved Mac `host`, or with host \"any\" on the Mac with the most free RAM): created, booted and slimmed for you (about 1 GB of RAM; `slim: false` for a stock one), with input ready (a few minutes; longer the first time or on a busy Mac). Returns its UDID, its `host` and its `device_ref`; pass device_ref as `device` to screenshot/tap/swipe/type_text/press_key/ui_dump, never another simulator's. It's deleted when this session ends; call simulator_release when done. Other simulator.* commands (install, launch, open_url, location, appearance, privacy…) go through command_run.",
                 ToolAnnotations::new()
                     .read_only(false)
                     .destructive(false)
@@ -1231,23 +1468,39 @@ impl JidrMcp {
                     .map_err(|e| from_host(host.as_deref(), e))?;
                 Ok(ok_json(v))
             }
+            "hosts_list" => {
+                let _: jidr_core::provider::NoParams = parse(args)?;
+                Ok(ok_json(self.hosts_list().await?))
+            }
             "pool_get" => {
                 let a: PoolGetArgs = parse(args)?;
-                let host = self.targets.host_param(a.host.as_deref())?;
-                let mut params = json!({ "base": a.base });
-                if let Some(t) = a.ttl_s {
-                    params["ttl_s"] = json!(t);
-                }
-                if let Some(t) = a.timeout_s {
-                    params["timeout_s"] = json!(t);
-                }
-                let run = CommandRunArgs {
-                    command: "pool.get".into(),
-                    params: Some(params),
-                    host: None,
-                    timeout_s: a.timeout_s.map(|t| t + 300),
+                // `timeout_s`: how long pool.get waits for room.
+                let run = |timeout_s: Option<u64>| {
+                    let mut params = json!({ "base": a.base });
+                    if let Some(t) = a.ttl_s {
+                        params["ttl_s"] = json!(t);
+                    }
+                    if let Some(t) = timeout_s {
+                        params["timeout_s"] = json!(t);
+                    }
+                    CommandRunArgs {
+                        command: "pool.get".into(),
+                        params: Some(params),
+                        host: None,
+                        timeout_s: timeout_s.map(|t| t + 300),
+                    }
                 };
-                Ok(ok_json(self.lease_on(host, run, "/device/name").await?))
+                let v = if hosts::is_any(a.host.as_deref()) {
+                    let want = Want::Pool {
+                        base: a.base.clone(),
+                    };
+                    self.place(want, a.timeout_s, run, "/device/name").await?
+                } else {
+                    let host = self.targets.host_param(a.host.as_deref())?;
+                    self.lease_on(host, run(a.timeout_s), "/device/name")
+                        .await?
+                };
+                Ok(ok_json(v))
             }
             "pool_release" => {
                 let a: PoolReleaseArgs = parse(args)?;
@@ -1257,19 +1510,27 @@ impl JidrMcp {
             }
             "simulator_lease" => {
                 let a: SimLeaseArgs = parse(args)?;
-                let host = self.targets.host_param(a.host.as_deref())?;
-                let run = CommandRunArgs {
+                let slim = a.slim.unwrap_or(true);
+                // simulator.lease has no wait for room: placement's wait is unused.
+                let run = |_: Option<u64>| CommandRunArgs {
                     command: "simulator.lease".into(),
                     params: Some(json!({
                         "device_type": a.device_type,
                         "runtime": a.runtime,
                         "ttl_s": a.ttl_s,
-                        "slim": a.slim.unwrap_or(true),
+                        "slim": slim,
                     })),
                     host: None,
                     timeout_s: Some(900),
                 };
-                Ok(ok_json(self.lease_on(host, run, "/udid").await?))
+                let v = if hosts::is_any(a.host.as_deref()) {
+                    self.place(Want::Simulator { slim }, None, run, "/udid")
+                        .await?
+                } else {
+                    let host = self.targets.host_param(a.host.as_deref())?;
+                    self.lease_on(host, run(None), "/udid").await?
+                };
+                Ok(ok_json(v))
             }
             "simulator_release" => {
                 let a: SimReleaseArgs = parse(args)?;
@@ -1457,7 +1718,10 @@ impl ServerHandler for JidrMcp {
                  simulator_lease: it returns a fresh, booted simulator's UDID that is yours alone; pass that UDID as \
                  device to screenshot/tap/swipe/type_text/press_key/ui_dump, install builds with command_run \
                  simulator.install {device, app}, simulator.launch, simulator.open_url, and call simulator_release \
-                 when done. Never drive simulators you didn't lease. command_list shows every command. Devices you create are yours to delete.",
+                 when done. Never drive simulators you didn't lease. hosts_list shows the saved hosts this server also \
+                 reaches: name a device there as host/device, give pool_get or simulator_lease host \"any\" to lease on \
+                 the host with the most free room, and pass the device_ref they return as device to the other tools. \
+                 command_list shows every command. Devices you create are yours to delete.",
             )
     }
 
@@ -1567,6 +1831,55 @@ mod tests {
         assert_eq!(v["device_ref"], "mini/U");
         let pending = json!({ "job": {}, "pending": true, "host": "mini" });
         assert_eq!(placed(pending.clone(), Some("mini"), "/udid"), pending);
+    }
+
+    fn cand(host: &str, free: u64, need: Option<u64>) -> Candidate {
+        Candidate {
+            host: Some(host.to_owned()),
+            free_mb: Some(free),
+            need_mb: need,
+            skipped: None,
+        }
+    }
+
+    /// `host: "any"` tries a second host only when it fits too.
+    #[test]
+    fn placement_tries_a_second_host_only_when_it_fits() {
+        let host = |c: Option<&Candidate>| c.and_then(|c| c.host.clone());
+        let both = [
+            cand("lab", 8000, Some(4096)),
+            cand("mini", 20000, Some(4096)),
+        ];
+        let (first, next) = attempts(&both).unwrap();
+        assert_eq!(
+            (host(Some(first)), host(next)),
+            (Some("mini".into()), Some("lab".into()))
+        );
+
+        let one = [
+            cand("lab", 1000, Some(4096)),
+            cand("mini", 20000, Some(4096)),
+        ];
+        let (first, next) = attempts(&one).unwrap();
+        assert_eq!((host(Some(first)), next), (Some("mini".into()), None));
+
+        let none = [
+            cand("lab", 1000, Some(4096)),
+            cand("mini", 2000, Some(4096)),
+        ];
+        let (first, next) = attempts(&none).unwrap();
+        assert_eq!((host(Some(first)), next), (Some("mini".into()), None));
+
+        let old = [cand("mini", 20000, Some(4096)), cand("old", 90000, None)];
+        assert_eq!(
+            attempts(&old).unwrap().1,
+            None,
+            "an unknown need isn't a fit"
+        );
+
+        let mut down = cand("mini", 20000, Some(4096));
+        down.skipped = Some(UNREACHABLE.into());
+        assert!(attempts(&[down]).is_none());
     }
 
     #[test]

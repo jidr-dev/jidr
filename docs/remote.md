@@ -147,6 +147,8 @@ Files you name move for you: an input file is uploaded and removed after the com
 
 `jidr mcp` serves this machine and every saved host: an agent passes `mini/<device>` (a device name, a phone's serial or a simulator's UDID) to `screenshot`, `tap`, `ui_dump` and the other device tools, and MCP connects to `mini` the first time a call names it. So an agent that runs `jidr mcp` can reach every host in your `hosts.json`. A host you add while it runs works without a restart. `jidr mcp --host mini` serves the server's devices alone: add it to Claude Code with `claude mcp add jidr-mini -- jidr mcp --host mini`. `pool_get {base, host: "mini"}` and `simulator_lease {host: "mini"}` lease a device on `mini` and return its `device_ref` (`mini/<name>`) for the other tools; leases on a host survive a dropped connection either way. Screenshots come back inline either way. The routing, file handling and lease rules are in [mcp.md](mcp.md#remote-hosts).
 
+An agent doesn't have to pick the host. `hosts_list` shows this machine and every saved host with its connection, OS, Jidr version and free RAM budget (a host that doesn't answer in 10 s has an `error`). `pool_get {base, host: "any"}` asks every host at once for its budget and its bases and leases on the one that has the base and the most free room (`simulator_lease {host: "any"}`: the Mac with the most free room); a host that can't be reached is skipped. Its result's `placed` says where it went and what every host said, and if that host filled up meanwhile, the next one that fits is tried once. The ranking is in [mcp.md](mcp.md#placement-host-any).
+
 ## What doesn't work yet
 
 Phase 1 is the CLI and MCP only:
@@ -155,7 +157,7 @@ Phase 1 is the CLI and MCP only:
 - **No interactive shells.** `jidr phone shell` without a command and `jidr sync …` are not available on a host (exit 2); give `phone shell` a command to run.
 - **No synced folders.** `jidr sync` doesn't run on a remote host.
 - **No adb forwarding.** There is no `jidr remote adb`, so a tool on your laptop can't reach the server's adb or emulator ports through Jidr yet.
-- **No MCP placement yet.** `pool_get` and `simulator_lease` lease on the host their `host` names (this machine by default, X with `--host X`); MCP doesn't pick a host for the agent yet.
+- **Placement is MCP's only.** `host: "any"` places `pool_get` and `simulator_lease` leases; the CLI has no `--host any` and the app doesn't place yet. Persistent devices (`device.create`, `device.start`) go where you name them, and there is no budget shared across hosts: two agents placing at once can pick the same host, where `pool.get` waits for room.
 - **Folders.** Pulling a folder from a device is not supported on a host, and `push` of a folder is refused.
 - **Windows clients are untested** and have no connection sharing; Windows can't be a server.
 - **`ssh` only.** There is no native TLS listener or pairing; use a VPN such as Tailscale (above).
