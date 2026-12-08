@@ -145,7 +145,7 @@ Files you name move for you: an input file is uploaded and removed after the com
 
 ## Using a server from an AI agent
 
-`jidr mcp --host mini` serves the MCP tools for the server's devices, and screenshots come back inline. Add it to Claude Code with `claude mcp add jidr-mini -- jidr mcp --host mini`. Leases survive a dropped connection. The setup, file handling and lease rules are in [mcp.md](mcp.md#remote-hosts).
+`jidr mcp` serves this machine and every saved host: an agent passes `mini/<device>` (a device name, a phone's serial or a simulator's UDID) to `screenshot`, `tap`, `ui_dump` and the other device tools, and MCP connects to `mini` the first time a call names it. So an agent that runs `jidr mcp` can reach every host in your `hosts.json`. A host you add while it runs works without a restart. `jidr mcp --host mini` serves the server's devices alone: add it to Claude Code with `claude mcp add jidr-mini -- jidr mcp --host mini`; there, leases survive a dropped connection. Screenshots come back inline either way. The routing, file handling and lease rules are in [mcp.md](mcp.md#remote-hosts).
 
 ## What doesn't work yet
 
@@ -155,7 +155,7 @@ Phase 1 is the CLI and MCP only:
 - **No interactive shells.** `jidr phone shell` without a command and `jidr sync …` are not available on a host (exit 2); give `phone shell` a command to run.
 - **No synced folders.** `jidr sync` doesn't run on a remote host.
 - **No adb forwarding.** There is no `jidr remote adb`, so a tool on your laptop can't reach the server's adb or emulator ports through Jidr yet.
-- **One host per MCP server.** `jidr mcp --host` serves one host; there is no multi-host MCP and no placement across hosts.
+- **Machine-wide MCP tools stay on this machine.** `jidr mcp` routes the device tools to any saved host, but `command_run`, `command_list`, jobs, `pool_get` and `simulator_lease` run on this machine (or on X with `--host X`); there is no placement across hosts yet.
 - **Folders.** Pulling a folder from a device is not supported on a host, and `push` of a folder is refused.
 - **Windows clients are untested** and have no connection sharing; Windows can't be a server.
 - **`ssh` only.** There is no native TLS listener or pairing; use a VPN such as Tailscale (above).

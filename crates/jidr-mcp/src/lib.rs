@@ -7,9 +7,14 @@
 //! `proxy_clear`, `ca_cert_install`). `simulator_lease` gives each agent
 //! session its own iOS simulator (D50), and the device tools take its UDID.
 //! Destructive commands follow D5.
+//!
+//! One server serves this machine and every saved host (D58, [`Targets`]):
+//! the device tools route by the `host/` prefix of `device`.
 
 pub mod device;
+pub mod hosts;
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -31,6 +36,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::device::{DeviceIo, Kind};
+pub use crate::hosts::Targets;
 
 /// Methods that only make sense on a raw protocol connection.
 const NOT_CALLABLE: &[&str] = &[
@@ -41,8 +47,22 @@ const NOT_CALLABLE: &[&str] = &[
 ];
 const DEFAULT_RUN_TIMEOUT_S: u64 = 900;
 const UI_DUMP_LIMIT: usize = 400_000;
-/// The Mac as the emulator sees it: where Burp or mitmproxy listens.
+/// The machine the emulator runs on, as the emulator sees it: where Burp or
+/// mitmproxy listens.
 const PROXY_HOST: &str = "10.0.2.2";
+/// The tools that take a `device`, which routes them to its host (D58).
+const DEVICE_TOOLS: &[&str] = &[
+    "screenshot",
+    "tap",
+    "swipe",
+    "type_text",
+    "press_key",
+    "ui_dump",
+    "logcat_tail",
+    "proxy_set",
+    "proxy_clear",
+    "ca_cert_install",
+];
 
 #[derive(Debug, Clone, Default)]
 pub struct McpOptions {
@@ -60,11 +80,20 @@ enum Ran {
 }
 
 pub struct JidrMcp {
-    client: Arc<Client>,
+    /// The clients, by host (D58).
+    targets: Targets,
     opts: McpOptions,
-    /// Connection leases this session holds, renewed after a reconnect (D53).
+    /// Connection leases this session holds on this machine (or on X under
+    /// `--host X`), renewed after a reconnect (D53).
     leases: Arc<Mutex<Vec<HeldLease>>>,
-    /// Commands a remote server is known to have, for every device tool.
+    /// Commands each remote server is known to have, for every device tool;
+    /// `None` is this machine (or X).
+    checked: Mutex<HashMap<Option<String>, device::Checked>>,
+}
+
+/// The host a call goes to: its client and the commands it is known to have.
+struct On {
+    client: Arc<Client>,
     checked: device::Checked,
 }
 
@@ -153,9 +182,15 @@ impl std::fmt::Debug for JidrMcp {
     }
 }
 
-/// Serves MCP on stdin/stdout until the client disconnects.
+/// Serves MCP on stdin/stdout for `client` alone until the client
+/// disconnects.
 pub async fn serve_stdio(client: Client, opts: McpOptions) -> JidrResult<()> {
-    let service = JidrMcp::new(client, opts)
+    serve_stdio_with(Targets::single(client), opts).await
+}
+
+/// Serves MCP on stdin/stdout for `targets` until the client disconnects.
+pub async fn serve_stdio_with(targets: Targets, opts: McpOptions) -> JidrResult<()> {
+    let service = JidrMcp::with_targets(targets, opts)
         .serve(rmcp::transport::stdio())
         .await
         .map_err(|e| JidrError::unexpected(format!("MCP initialize failed: {e}")))?;
@@ -267,7 +302,7 @@ struct JobArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct DeviceArgs {
-    /// Device name or id, a USB phone's adb serial (`physical.list`), or an iOS simulator's UDID (`simulator_lease`).
+    /// Device name or id, a USB phone's adb serial (`physical.list`), or an iOS simulator's UDID (`simulator_lease`); `host/device` for one on a saved host.
     device: String,
 }
 
@@ -284,7 +319,7 @@ enum Coords {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct TapArgs {
-    /// Device name or id, a USB phone's adb serial (`physical.list`), or an iOS simulator's UDID (`simulator_lease`).
+    /// Device name or id, a USB phone's adb serial (`physical.list`), or an iOS simulator's UDID (`simulator_lease`); `host/device` for one on a saved host.
     device: String,
     x: f64,
     y: f64,
@@ -296,7 +331,7 @@ struct TapArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SwipeArgs {
-    /// Device name or id, a USB phone's adb serial (`physical.list`), or an iOS simulator's UDID (`simulator_lease`).
+    /// Device name or id, a USB phone's adb serial (`physical.list`), or an iOS simulator's UDID (`simulator_lease`); `host/device` for one on a saved host.
     device: String,
     x1: f64,
     y1: f64,
@@ -312,7 +347,7 @@ struct SwipeArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct TypeArgs {
-    /// Device name or id, a USB phone's adb serial (`physical.list`), or an iOS simulator's UDID (`simulator_lease`).
+    /// Device name or id, a USB phone's adb serial (`physical.list`), or an iOS simulator's UDID (`simulator_lease`); `host/device` for one on a saved host.
     device: String,
     /// Text to type into the focused field (ASCII is reliable).
     text: String,
@@ -324,7 +359,7 @@ struct TypeArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct KeyArgs {
-    /// Device name or id, a USB phone's adb serial (`physical.list`), or an iOS simulator's UDID (`simulator_lease`).
+    /// Device name or id, a USB phone's adb serial (`physical.list`), or an iOS simulator's UDID (`simulator_lease`); `host/device` for one on a saved host.
     device: String,
     /// `GoHome`, `GoBack`, `AppSwitch`, `Enter`, `Power`, `AudioVolumeUp`,
     /// `AudioVolumeDown`, `Tab`, `Backspace`, `ArrowUp`/`Down`/`Left`/`Right`.
@@ -334,7 +369,7 @@ struct KeyArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct LogcatArgs {
-    /// Device name or id, a USB phone's adb serial (`physical.list`), or an iOS simulator's UDID (`simulator_lease`).
+    /// Device name or id, a USB phone's adb serial (`physical.list`), or an iOS simulator's UDID (`simulator_lease`); `host/device` for one on a saved host.
     device: String,
     /// Number of recent lines (default 200).
     #[serde(default)]
@@ -347,8 +382,10 @@ struct LogcatArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ProxyArgs {
+    /// Device name or id; `host/device` for one on a saved host.
     device: String,
-    /// Proxy host as the device sees it (default `10.0.2.2`, this Mac).
+    /// Proxy host as the device sees it (default `10.0.2.2`, the machine the
+    /// device runs on).
     #[serde(default)]
     host: Option<String>,
     /// Proxy port, e.g. 8080 for Burp.
@@ -358,9 +395,10 @@ struct ProxyArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct CaCertArgs {
-    /// A running Full-root (Magisk) device.
+    /// A running Full-root (Magisk) device; `host/device` for one on a
+    /// saved host.
     device: String,
-    /// Path on this Mac to the CA certificate, PEM or DER (Burp's
+    /// Path on this machine to the CA certificate, PEM or DER (Burp's
     /// `cacert.der`, `~/.mitmproxy/mitmproxy-ca-cert.pem`).
     path: String,
 }
@@ -453,11 +491,16 @@ fn ok_json(v: Value) -> CallToolResult {
 }
 
 impl JidrMcp {
+    /// Serves `client` alone ([`Targets::single`]).
     pub fn new(client: Client, opts: McpOptions) -> Self {
-        let client = Arc::new(client);
+        Self::with_targets(Targets::single(client), opts)
+    }
+
+    /// Serves `targets`: this machine and the saved hosts, or only X.
+    pub fn with_targets(targets: Targets, opts: McpOptions) -> Self {
         let leases = Arc::new(Mutex::new(Vec::new()));
         // A local connection never reconnects: nothing to watch.
-        if client.is_remote() {
+        if let Some(client) = targets.home().filter(|c| c.is_remote()) {
             match tokio::runtime::Handle::try_current() {
                 Ok(rt) => {
                     rt.spawn(renew_after_reconnects(
@@ -472,11 +515,25 @@ impl JidrMcp {
             }
         }
         Self {
-            client,
+            targets,
             opts,
             leases,
-            checked: device::Checked::default(),
+            checked: Mutex::default(),
         }
+    }
+
+    /// The client of `host` (`None`: this machine, or X) and what it is
+    /// known to have.
+    async fn on(&self, host: Option<&str>) -> JidrResult<On> {
+        let client = self.targets.client(host).await?;
+        let checked = self
+            .checked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(host.map(str::to_owned))
+            .or_default()
+            .clone();
+        Ok(On { client, checked })
     }
 
     /// Remembers the lease `command` returned, or forgets the one it ended.
@@ -604,7 +661,7 @@ impl JidrMcp {
             ),
             tool::<ProxyArgs>(
                 "proxy_set",
-                "Send a running device's HTTP(S) traffic through a proxy on this Mac (Burp, mitmproxy): host defaults to 10.0.2.2.",
+                "Send a running device's HTTP(S) traffic through a proxy (Burp, mitmproxy): host defaults to 10.0.2.2, the machine the device runs on.",
                 idempotent(),
             ),
             tool::<DeviceArgs>(
@@ -620,13 +677,12 @@ impl JidrMcp {
         ]
     }
 
-    async fn specs(&self) -> JidrResult<Vec<CommandSpec>> {
-        self.client.call_as("commands.list", json!({})).await
+    async fn specs(client: &Client) -> JidrResult<Vec<CommandSpec>> {
+        client.call_as("commands.list", json!({})).await
     }
 
-    async fn device(&self, selector: &str) -> JidrResult<Device> {
-        let d: Value = self
-            .client
+    async fn device(client: &Client, selector: &str) -> JidrResult<Device> {
+        let d: Value = client
             .call("device.details", json!({ "device": selector }))
             .await?;
         serde_json::from_value(d["device"].clone())
@@ -634,16 +690,16 @@ impl JidrMcp {
     }
 
     /// A booted iOS simulator by UDID or name (D50).
-    async fn simulator(&self, selector: &str) -> JidrResult<DeviceIo> {
-        let info: SimConnectInfo = self
+    async fn simulator(on: &On, selector: &str) -> JidrResult<DeviceIo> {
+        let info: SimConnectInfo = on
             .client
             .call_as("simulator.connect_info", json!({ "device": selector }))
             .await?;
         Ok(DeviceIo::new(
-            self.client.clone(),
+            on.client.clone(),
             Kind::Simulator,
             info.udid,
-            self.checked.clone(),
+            on.checked.clone(),
         ))
     }
 
@@ -651,43 +707,43 @@ impl JidrMcp {
     /// booted iOS simulator (D50). The `connect_info` calls only tell which
     /// kind of device the name is; the tools then go through the daemon's
     /// commands (D53).
-    async fn io(&self, selector: &str) -> JidrResult<DeviceIo> {
+    async fn io(on: &On, selector: &str) -> JidrResult<DeviceIo> {
         if looks_like_udid(selector)
-            && let Ok(io) = self.simulator(selector).await
+            && let Ok(io) = Self::simulator(on, selector).await
         {
             return Ok(io);
         }
-        let e = match self
+        let e = match on
             .client
             .call_as::<_, ConnectInfo>("device.connect_info", json!({ "device": selector }))
             .await
         {
             Ok(info) => {
                 return Ok(DeviceIo::new(
-                    self.client.clone(),
+                    on.client.clone(),
                     Kind::Emulator,
                     info.device.to_string(),
-                    self.checked.clone(),
+                    on.checked.clone(),
                 ));
             }
             Err(e) if e.code == ErrorCode::NotFound => e,
             Err(e) => return Err(e),
         };
-        match self
+        match on
             .client
             .call_as::<_, PhoneConnectInfo>("physical.connect_info", json!({ "device": selector }))
             .await
         {
             Ok(phone) => Ok(DeviceIo::new(
-                self.client.clone(),
+                on.client.clone(),
                 Kind::Phone,
                 phone.serial,
-                self.checked.clone(),
+                on.checked.clone(),
             )),
             // A phone that isn't ready says what to do; otherwise the
             // device's own error.
             Err(pe) if phone_not_ready(&pe) => Err(pe),
-            Err(_) => match self.simulator(selector).await {
+            Err(_) => match Self::simulator(on, selector).await {
                 Ok(io) => Ok(io),
                 // A simulator that isn't booted says so.
                 Err(se) if sim_not_booted(&se) => Err(se),
@@ -696,8 +752,14 @@ impl JidrMcp {
         }
     }
 
-    /// D5: destructive commands need `--allow-destructive` or an agent-owned device.
-    async fn check_policy(&self, spec: &CommandSpec, params: &Value) -> JidrResult<()> {
+    /// D5: destructive commands need `--allow-destructive` or an agent-owned
+    /// device, asked of the host the call goes to.
+    async fn check_policy(
+        &self,
+        client: &Client,
+        spec: &CommandSpec,
+        params: &Value,
+    ) -> JidrResult<()> {
         if !spec.destructive || self.opts.allow_destructive {
             return Ok(());
         }
@@ -706,12 +768,12 @@ impl JidrMcp {
         // an agent created or leased it (D50).
         if let Some(sel) = selector {
             let owned = if spec.id.starts_with("simulator.") {
-                self.client
+                client
                     .call("simulator.details", json!({ "device": sel }))
                     .await
                     .is_ok_and(|s| s["agent_owned"] == true)
             } else {
-                self.device(sel).await.is_ok_and(|d| d.agent_owned)
+                Self::device(client, sel).await.is_ok_and(|d| d.agent_owned)
             };
             if owned {
                 return Ok(());
@@ -725,14 +787,15 @@ impl JidrMcp {
         .with_data(json!({ "policy": "D5", "command": spec.id })))
     }
 
-    async fn command_run(&self, args: CommandRunArgs) -> JidrResult<Value> {
+    /// Runs `args.command` on `client`'s host.
+    async fn command_run(&self, client: &Client, args: CommandRunArgs) -> JidrResult<Value> {
         if NOT_CALLABLE.contains(&args.command.as_str()) {
             return Err(JidrError::usage(format!(
                 "{} can't be called through MCP",
                 args.command
             )));
         }
-        let specs = self.specs().await?;
+        let specs = Self::specs(client).await?;
         let spec = specs.iter().find(|s| s.id == args.command).ok_or_else(|| {
             JidrError::usage(format!(
                 "unknown command {}; see command_list",
@@ -746,17 +809,14 @@ impl JidrMcp {
         {
             o.entry("agent_owned").or_insert(json!(true));
         }
-        self.check_policy(spec, &params).await?;
+        self.check_policy(client, spec, &params).await?;
         // On a remote host `in` files go up first and `out` files come down
         // after (D53); on a local connection `prepared` is `params` as given.
-        let prepared = self.client.prepare_files(&spec.id, params).await?;
-        match self
-            .run_command(&spec.id, prepared.params().clone(), args.timeout_s)
-            .await
-        {
+        let prepared = client.prepare_files(&spec.id, params).await?;
+        match Self::run_command(client, &spec.id, prepared.params().clone(), args.timeout_s).await {
             Ok(Ran::Done(v)) => {
                 self.track_lease(&spec.id, &v);
-                prepared.finish(&self.client, v).await
+                prepared.finish(client, v).await
             }
             // The job still uses its files, so they stay. Nothing removes
             // them now: the server's 24 h expiry does, and an `out` file is
@@ -770,7 +830,7 @@ impl JidrMcp {
             }
             Ok(Ran::Lost(e)) => Err(e),
             Err(e) => {
-                prepared.discard(&self.client).await;
+                prepared.discard(client).await;
                 Err(e)
             }
         }
@@ -778,12 +838,12 @@ impl JidrMcp {
 
     /// Sends `command`; a job it starts is followed for at most `timeout_s`.
     async fn run_command(
-        &self,
+        client: &Client,
         command: &str,
         params: Value,
         timeout_s: Option<u64>,
     ) -> JidrResult<Ran> {
-        let v = self.client.call(command, params).await?;
+        let v = client.call(command, params).await?;
         let Some(job) = jidr_client::pending_job(&v) else {
             return Ok(Ran::Done(v));
         };
@@ -795,17 +855,13 @@ impl JidrMcp {
             )
         };
         loop {
-            let j = match self
-                .client
-                .wait_job(job, Some(Duration::from_secs(5)))
-                .await
-            {
+            let j = match client.wait_job(job, Some(Duration::from_secs(5))).await {
                 Ok(j) => j,
                 // A remote link broke: the job runs on. Follow it again with
                 // `jobs.wait` once the link is back, like `Client::run`.
                 Err(e) if jidr_client::is_lost(&e) => {
                     let left = deadline.saturating_duration_since(Instant::now());
-                    match tokio::time::timeout(left, self.client.wait_connected()).await {
+                    match tokio::time::timeout(left, client.wait_connected()).await {
                         Ok(Ok(())) => continue,
                         Ok(Err(e)) => return Ok(Ran::Lost(e)),
                         Err(_) => return Ok(pending(json!(job))),
@@ -829,7 +885,7 @@ impl JidrMcp {
         }
     }
 
-    async fn point(&self, io: &DeviceIo, x: f64, y: f64, coords: Coords) -> JidrResult<(u32, u32)> {
+    async fn point(io: &DeviceIo, x: f64, y: f64, coords: Coords) -> JidrResult<(u32, u32)> {
         match coords {
             Coords::Device => Ok((x.max(0.0).round() as u32, y.max(0.0).round() as u32)),
             Coords::Screenshot => Ok(device::to_device((x, y), io.screen_size().await?)),
@@ -837,18 +893,38 @@ impl JidrMcp {
     }
 
     async fn dispatch(&self, name: &str, args: Option<JsonObject>) -> JidrResult<CallToolResult> {
+        if DEVICE_TOOLS.contains(&name) {
+            let mut args = args.unwrap_or_default();
+            // Without a string `device`, `parse` says what's wrong.
+            let host = match args.get("device").and_then(Value::as_str) {
+                Some(device) => {
+                    let (host, device) = self.targets.route(device)?;
+                    args.insert("device".into(), json!(device));
+                    host
+                }
+                None => None,
+            };
+            let tag = |e: JidrError| match &host {
+                Some(h) => hosts::on_host(e, h),
+                None => e,
+            };
+            let on = self.on(host.as_deref()).await.map_err(tag)?;
+            return self.device_tool(&on, name, args).await.map_err(tag);
+        }
+        // Everything else goes to this machine (or X under `--host X`).
+        let on = self.on(None).await?;
+        let client = &on.client;
         match name {
             "command_list" => {
                 let a: CommandListArgs = parse(args)?;
-                let specs: Vec<CommandSpec> = self
-                    .specs()
+                let specs: Vec<CommandSpec> = Self::specs(client)
                     .await?
                     .into_iter()
                     .filter(|s| a.prefix.as_deref().is_none_or(|p| s.id.starts_with(p)))
                     .collect();
                 Ok(ok_json(json!({ "commands": specs })))
             }
-            "command_run" => Ok(ok_json(self.command_run(parse(args)?).await?)),
+            "command_run" => Ok(ok_json(self.command_run(client, parse(args)?).await?)),
             "pool_get" => {
                 let a: PoolGetArgs = parse(args)?;
                 let mut params = json!({ "base": a.base });
@@ -863,7 +939,7 @@ impl JidrMcp {
                     params: Some(params),
                     timeout_s: a.timeout_s.map(|t| t + 300),
                 };
-                Ok(ok_json(self.command_run(run).await?))
+                Ok(ok_json(self.command_run(client, run).await?))
             }
             "pool_release" => {
                 let a: PoolReleaseArgs = parse(args)?;
@@ -877,7 +953,7 @@ impl JidrMcp {
                     params: Some(params),
                     timeout_s: None,
                 };
-                Ok(ok_json(self.command_run(run).await?))
+                Ok(ok_json(self.command_run(client, run).await?))
             }
             "simulator_lease" => {
                 let a: SimLeaseArgs = parse(args)?;
@@ -891,7 +967,7 @@ impl JidrMcp {
                     })),
                     timeout_s: Some(900),
                 };
-                Ok(ok_json(self.command_run(run).await?))
+                Ok(ok_json(self.command_run(client, run).await?))
             }
             "simulator_release" => {
                 let a: SimReleaseArgs = parse(args)?;
@@ -905,25 +981,38 @@ impl JidrMcp {
                     params: Some(params),
                     timeout_s: None,
                 };
-                Ok(ok_json(self.command_run(run).await?))
+                Ok(ok_json(self.command_run(client, run).await?))
             }
             "jobs_list" => {
                 let a: JobsListArgs = parse(args)?;
                 Ok(ok_json(
-                    json!({ "jobs": self.client.call("jobs.list", json!({ "all": a.all })).await? }),
+                    json!({ "jobs": client.call("jobs.list", json!({ "all": a.all })).await? }),
                 ))
             }
             "jobs_cancel" => {
                 let a: JobArgs = parse(args)?;
                 Ok(ok_json(
-                    self.client
-                        .call("jobs.cancel", json!({ "job": a.job }))
-                        .await?,
+                    client.call("jobs.cancel", json!({ "job": a.job })).await?,
                 ))
             }
+            other => Err(JidrError::usage(format!("unknown tool {other}"))),
+        }
+    }
+
+    /// A tool of [`DEVICE_TOOLS`] on the host its `device` named; `args`
+    /// carries the name without its `host/` prefix.
+    async fn device_tool(
+        &self,
+        on: &On,
+        name: &str,
+        args: JsonObject,
+    ) -> JidrResult<CallToolResult> {
+        let args = Some(args);
+        let client = &on.client;
+        match name {
             "screenshot" => {
                 let a: DeviceArgs = parse(args)?;
-                let io = self.io(&a.device).await?;
+                let io = Self::io(on, &a.device).await?;
                 let shot = io.screenshot().await?;
                 let (w, h, screen) = (shot.width, shot.height, shot.screen);
                 let b64 = base64::engine::general_purpose::STANDARD.encode(&shot.png);
@@ -944,16 +1033,16 @@ impl JidrMcp {
             }
             "tap" => {
                 let a: TapArgs = parse(args)?;
-                let io = self.io(&a.device).await?;
-                let (x, y) = self.point(&io, a.x, a.y, a.coords).await?;
+                let io = Self::io(on, &a.device).await?;
+                let (x, y) = Self::point(&io, a.x, a.y, a.coords).await?;
                 io.tap(x, y).await?;
                 Ok(ok_json(json!({ "tapped": { "x": x, "y": y } })))
             }
             "swipe" => {
                 let a: SwipeArgs = parse(args)?;
-                let io = self.io(&a.device).await?;
-                let from = self.point(&io, a.x1, a.y1, a.coords).await?;
-                let to = self.point(&io, a.x2, a.y2, a.coords).await?;
+                let io = Self::io(on, &a.device).await?;
+                let from = Self::point(&io, a.x1, a.y1, a.coords).await?;
+                let to = Self::point(&io, a.x2, a.y2, a.coords).await?;
                 io.swipe(from, to, a.duration_ms.unwrap_or(300).clamp(10, 10_000))
                     .await?;
                 Ok(ok_json(
@@ -962,7 +1051,7 @@ impl JidrMcp {
             }
             "type_text" => {
                 let a: TypeArgs = parse(args)?;
-                let io = self.io(&a.device).await?;
+                let io = Self::io(on, &a.device).await?;
                 io.type_text(&a.text).await?;
                 if a.enter {
                     io.press_key("Enter").await?;
@@ -971,12 +1060,12 @@ impl JidrMcp {
             }
             "press_key" => {
                 let a: KeyArgs = parse(args)?;
-                self.io(&a.device).await?.press_key(&a.key).await?;
+                Self::io(on, &a.device).await?.press_key(&a.key).await?;
                 Ok(ok_json(json!({ "pressed": a.key })))
             }
             "ui_dump" => {
                 let a: DeviceArgs = parse(args)?;
-                let mut xml = self.io(&a.device).await?.ui_dump().await?;
+                let mut xml = Self::io(on, &a.device).await?.ui_dump().await?;
                 if xml.len() > UI_DUMP_LIMIT {
                     let cut = (0..=UI_DUMP_LIMIT)
                         .rev()
@@ -990,14 +1079,13 @@ impl JidrMcp {
             "logcat_tail" => {
                 let a: LogcatArgs = parse(args)?;
                 let params = json!({ "device": a.device, "lines": a.lines.unwrap_or(200), "filter": a.filter });
-                let v = match self.client.call("logcat.dump", params.clone()).await {
+                let v = match client.call("logcat.dump", params.clone()).await {
                     Err(e) if e.code == ErrorCode::NotFound => {
-                        match self.client.call("physical.logcat", params).await {
+                        match client.call("physical.logcat", params).await {
                             Ok(v) => v,
                             Err(pe) if phone_not_ready(&pe) => return Err(pe),
                             // An iOS simulator: its unified log, last 5 minutes.
-                            Err(_) => self
-                                .client
+                            Err(_) => client
                                 .call(
                                     "simulator.log",
                                     json!({ "device": a.device, "lines": a.lines.unwrap_or(200), "seconds": 300 }),
@@ -1016,7 +1104,7 @@ impl JidrMcp {
                 let a: ProxyArgs = parse(args)?;
                 let host = a.host.as_deref().unwrap_or(PROXY_HOST);
                 Ok(ok_json(
-                    self.client
+                    client
                         .call(
                             "network.proxy.set",
                             json!({ "device": a.device, "host": host, "port": a.port }),
@@ -1027,7 +1115,7 @@ impl JidrMcp {
             "proxy_clear" => {
                 let a: DeviceArgs = parse(args)?;
                 Ok(ok_json(
-                    self.client
+                    client
                         .call("network.proxy.clear", json!({ "device": a.device }))
                         .await?,
                 ))
@@ -1035,11 +1123,14 @@ impl JidrMcp {
             "ca_cert_install" => {
                 let a: CaCertArgs = parse(args)?;
                 Ok(ok_json(
-                    self.command_run(CommandRunArgs {
-                        command: "root.cacert.install".into(),
-                        params: Some(json!({ "device": a.device, "path": a.path })),
-                        timeout_s: None,
-                    })
+                    self.command_run(
+                        client,
+                        CommandRunArgs {
+                            command: "root.cacert.install".into(),
+                            params: Some(json!({ "device": a.device, "path": a.path })),
+                            timeout_s: None,
+                        },
+                    )
                     .await?,
                 ))
             }

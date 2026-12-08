@@ -4,7 +4,7 @@
 
 use std::time::Instant;
 
-use jidr_mcp::{JidrMcp, McpOptions};
+use jidr_mcp::{JidrMcp, McpOptions, Targets};
 use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, Tool};
 use rmcp::service::RunningService;
 use rmcp::{RoleClient, ServiceExt};
@@ -19,9 +19,18 @@ pub struct Mcp {
 
 impl Mcp {
     pub async fn connect(jidr: jidr_client::Client, opts: McpOptions) -> Self {
+        Self::serve(JidrMcp::new(jidr, opts)).await
+    }
+
+    /// An MCP server over several hosts (D58).
+    pub async fn connect_targets(targets: Targets, opts: McpOptions) -> Self {
+        Self::serve(JidrMcp::with_targets(targets, opts)).await
+    }
+
+    async fn serve(mcp: JidrMcp) -> Self {
         let (server_io, client_io) = tokio::io::duplex(8 << 20);
         let server = tokio::spawn(async move {
-            if let Ok(running) = JidrMcp::new(jidr, opts).serve(server_io).await {
+            if let Ok(running) = mcp.serve(server_io).await {
                 let _ = running.waiting().await;
             }
         });
@@ -116,6 +125,7 @@ pub mod hosts {
     use jidr_client::ssh::SshOptions;
     use jidr_core::{Endpoint, JidrPaths, JidrResult};
     use jidr_daemon::testing::TestDaemon;
+    use jidr_mcp::{McpOptions, Targets};
     use jidr_sdk::host::HostMemory;
     use jidr_testkit::{FakeSsh, install_fake_ssh_hosts};
 
@@ -264,6 +274,25 @@ pub mod hosts {
         /// A client of host `name` through the fake `ssh`.
         pub async fn connect(&self, name: &str, client: &str) -> JidrResult<Client> {
             Client::connect_host_with(&self.paths, name, client, &self.opts).await
+        }
+
+        /// What `jidr mcp` serves: this machine and every saved host.
+        pub async fn targets(&self) -> Targets {
+            let local = Client::connect(&self.local.paths.endpoint(), "mcp")
+                .await
+                .unwrap();
+            Targets::all(local, self.paths.clone(), self.opts.clone())
+        }
+
+        /// What `jidr mcp --host <name>` serves.
+        pub async fn only(&self, name: &str) -> Targets {
+            let client = self.connect(name, "mcp").await.unwrap();
+            Targets::only(name, client, self.paths.clone())
+        }
+
+        /// An MCP server over [`targets`](Self::targets).
+        pub async fn mcp(&self) -> super::Mcp {
+            super::Mcp::connect_targets(self.targets().await, McpOptions::default()).await
         }
 
         /// Kills the running `ssh` of `name` only (its stop file).

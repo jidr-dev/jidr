@@ -476,6 +476,11 @@ impl Client {
         self.host.is_some()
     }
 
+    /// Whether the connection is up now (always true for a local one).
+    pub fn is_connected(&self) -> bool {
+        *self.connected.borrow()
+    }
+
     /// The error of a call that met a lost connection.
     fn lost(&self, local: String) -> JidrError {
         match &self.host {
