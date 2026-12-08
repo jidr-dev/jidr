@@ -374,3 +374,46 @@ async fn pool_lease_is_rebound_by_another_connection_after_a_drop() {
     );
     h.stop().await;
 }
+
+/// `base.list` reports what a clone is expected to cost (D58): the RAM plus
+/// 2048 MB, as `host.budget` counts it.
+#[tokio::test]
+async fn base_list_expected_mb_is_ram_plus_overhead() {
+    let h = Harness::start().await;
+    let mut c = h.client().await;
+    base(&mut c).await;
+    let list = c.ok("base.list", json!({})).await;
+    // agent-lean: 2048 MB of RAM, plus 2048 MB for the emulator itself.
+    assert_eq!(list[0]["expected_mb"], 4096, "{list}");
+    h.stop().await;
+}
+
+/// A base made after its source's footprint was measured lists that
+/// footprint instead.
+#[tokio::test]
+async fn base_list_expected_mb_is_the_sources_measured_footprint() {
+    let h = Harness::start().await;
+    let mut c = h.client().await;
+    let src = c
+        .ok(
+            "device.create",
+            json!({ "name": "Src", "image": "35", "profile": "agent-lean", "root_mode": "adb" }),
+        )
+        .await;
+    h.backend.set_footprint(src["avd"].as_str().unwrap(), 3000);
+    c.run("device.start", json!({ "device": "Src" })).await;
+    h.daemon.state().sample_footprints().await;
+    // Stopping records the run's peak as the source's footprint.
+    c.ok("device.stop", json!({ "device": "Src" })).await;
+    // `base.create` needs a running source, and copies the footprint the
+    // source's last finished run recorded.
+    c.run("device.start", json!({ "device": "Src" })).await;
+    c.run(
+        "base.create",
+        json!({ "from_device": "Src", "name": "Base" }),
+    )
+    .await;
+    let list = c.ok("base.list", json!({})).await;
+    assert_eq!(list[0]["expected_mb"], 3000, "{list}");
+    h.stop().await;
+}

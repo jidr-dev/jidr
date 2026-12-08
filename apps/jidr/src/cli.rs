@@ -257,8 +257,9 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: JobsCmd,
     },
-    /// Serve MCP on stdio for AI agents (add to Claude: `claude mcp add jidr -- jidr mcp`;
-    /// for a saved remote host, `jidr mcp --host <name>`).
+    /// Serve MCP on stdio for AI agents: this machine and every saved host, by
+    /// `host/device` (add to Claude: `claude mcp add jidr -- jidr mcp`; only
+    /// one saved host, `jidr mcp --host <name>`).
     Mcp {
         /// Allow destructive commands (reset, delete…) on devices the agent didn't create (D5).
         #[arg(long)]

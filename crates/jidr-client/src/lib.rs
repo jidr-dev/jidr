@@ -29,6 +29,7 @@ use uuid::Uuid;
 
 pub mod files;
 pub mod hosts;
+pub mod placement;
 pub mod resolve;
 pub mod ssh;
 pub mod stream;
@@ -577,6 +578,11 @@ impl Client {
     /// paths are on another machine: see [`run_with_files`](Self::run_with_files).
     pub fn is_remote(&self) -> bool {
         self.host.is_some()
+    }
+
+    /// Whether the connection is up now (always true for a local one).
+    pub fn is_connected(&self) -> bool {
+        *self.connected.borrow()
     }
 
     /// The error of a call that met a lost connection.

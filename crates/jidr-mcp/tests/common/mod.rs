@@ -1,9 +1,10 @@
-//! An rmcp client talking to an in-process `JidrMcp` over a duplex pipe.
+//! An rmcp client talking to an in-process `JidrMcp` over a duplex pipe, and
+//! [`hosts::MultiHost`]: daemons on several fake hosts.
 #![allow(dead_code)]
 
 use std::time::Instant;
 
-use jidr_mcp::{JidrMcp, McpOptions};
+use jidr_mcp::{JidrMcp, McpOptions, Targets};
 use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, Tool};
 use rmcp::service::RunningService;
 use rmcp::{RoleClient, ServiceExt};
@@ -18,9 +19,18 @@ pub struct Mcp {
 
 impl Mcp {
     pub async fn connect(jidr: jidr_client::Client, opts: McpOptions) -> Self {
+        Self::serve(JidrMcp::new(jidr, opts)).await
+    }
+
+    /// An MCP server over several hosts (D58).
+    pub async fn connect_targets(targets: Targets, opts: McpOptions) -> Self {
+        Self::serve(JidrMcp::with_targets(targets, opts)).await
+    }
+
+    async fn serve(mcp: JidrMcp) -> Self {
         let (server_io, client_io) = tokio::io::duplex(8 << 20);
         let server = tokio::spawn(async move {
-            if let Ok(running) = JidrMcp::new(jidr, opts).serve(server_io).await {
+            if let Ok(running) = mcp.serve(server_io).await {
                 let _ = running.waiting().await;
             }
         });
@@ -97,4 +107,281 @@ pub fn text(r: &CallToolResult) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// This machine's daemon and named remote ones (D58), each a `TestDaemon`
+/// with its own fake SDK (so its own fake `adb`) and RAM, behind one fake
+/// `ssh` that picks the daemon by destination. Unix only: the fake `ssh`
+/// bridges to a Unix socket.
+#[cfg(unix)]
+pub mod hosts {
+    use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use jidr_client::Client;
+    use jidr_client::hosts::Hosts;
+    use jidr_client::ssh::SshOptions;
+    use jidr_core::{Endpoint, JidrPaths, JidrResult};
+    use jidr_daemon::testing::TestDaemon;
+    use jidr_mcp::{McpOptions, Targets};
+    use jidr_sdk::host::HostMemory;
+    use jidr_testkit::{FakeSsh, install_fake_ssh_hosts};
+
+    /// What `jidr daemon dial` sends first: marks the connection remote.
+    pub const DIAL: &str = r#"{"jsonrpc":"2.0","method":"dial","params":{"ssh_client":"10.0.0.2 5000 22","ssh_connection":"10.0.0.2 5000 10.0.0.1 22"}}"#;
+
+    /// How long a call waits for a broken connection to come back: short, so
+    /// a call to a broken host fails quickly, long enough for a reconnect.
+    pub const RECONNECT_WAIT: Duration = Duration::from_secs(3);
+
+    /// One remote host to start.
+    #[derive(Debug, Clone)]
+    pub struct HostSpec {
+        /// Its name in `hosts.json`; its URL is `ssh://me@<name>.test`.
+        pub name: String,
+        /// Its RAM (`TestDaemon::start_with_memory`, half of it available);
+        /// `None`: `TestDaemon::start`'s 1 TB.
+        pub total_mb: Option<u64>,
+        /// Whether `hosts.json` lists it from the start ([`MultiHost::list`]
+        /// adds it later).
+        pub listed: bool,
+        /// Whether its `ssh` fails from the start ([`MultiHost::break_host`]).
+        pub broken: bool,
+    }
+
+    impl HostSpec {
+        /// A listed, working host with 1 TB of RAM.
+        pub fn new(name: &str) -> Self {
+            Self {
+                name: name.to_owned(),
+                total_mb: None,
+                listed: true,
+                broken: false,
+            }
+        }
+
+        pub fn memory(mut self, total_mb: u64) -> Self {
+            self.total_mb = Some(total_mb);
+            self
+        }
+
+        pub fn unlisted(mut self) -> Self {
+            self.listed = false;
+            self
+        }
+
+        pub fn broken(mut self) -> Self {
+            self.broken = true;
+            self
+        }
+    }
+
+    /// A started remote host.
+    #[derive(Debug)]
+    pub struct RemoteHost {
+        pub name: String,
+        /// `me@<name>.test`, the `ssh` destination the fake matches on.
+        pub destination: String,
+        pub daemon: TestDaemon,
+        /// The daemon's socket, which the fake `ssh` bridges to.
+        pub socket: PathBuf,
+        /// Creating it kills this host's running `ssh` (only that one); the
+        /// fake removes it, so the reconnect works again.
+        pub stop_file: PathBuf,
+    }
+
+    /// The daemons, the client's folder and the fake `ssh` to reach them.
+    #[derive(Debug)]
+    pub struct MultiHost {
+        /// This machine's daemon.
+        pub local: TestDaemon,
+        pub remotes: Vec<RemoteHost>,
+        /// The client's own folder: its `hosts.json` lists the remotes.
+        pub paths: JidrPaths,
+        /// The fake `ssh`, already in `opts.program`.
+        pub ssh: PathBuf,
+        /// Short reconnect backoff and [`RECONNECT_WAIT`].
+        pub opts: SshOptions,
+        broken: Mutex<BTreeSet<String>>,
+    }
+
+    impl MultiHost {
+        /// Starts this machine's daemon (`local_mb` of RAM, else 1 TB) and
+        /// one per spec, all under `root`, and installs the fake `ssh`.
+        pub async fn start(root: &Path, local_mb: Option<u64>, remotes: Vec<HostSpec>) -> Self {
+            let local = start_daemon(&root.join("local"), local_mb).await;
+            let paths = JidrPaths::under(root.join("client"));
+            let mut hosts = Hosts::default();
+            let mut started = Vec::new();
+            let mut broken = BTreeSet::new();
+            for spec in remotes {
+                let daemon = start_daemon(&root.join(&spec.name), spec.total_mb).await;
+                let Endpoint::Unix(socket) = daemon.paths.endpoint() else {
+                    panic!("a Unix socket");
+                };
+                let destination = format!("me@{}.test", spec.name);
+                if spec.listed {
+                    hosts
+                        .add(&spec.name, &format!("ssh://{destination}"))
+                        .unwrap();
+                }
+                if spec.broken {
+                    broken.insert(spec.name.clone());
+                }
+                started.push(RemoteHost {
+                    stop_file: root.join(format!("stop-{}", spec.name)),
+                    name: spec.name,
+                    destination,
+                    daemon,
+                    socket,
+                });
+            }
+            hosts.save(&paths).unwrap();
+            let ssh = root.join("bin").join("ssh");
+            let opts = SshOptions {
+                program: Some(ssh.clone()),
+                reconnect_start: Some(Duration::from_millis(50)),
+                reconnect_max: Some(Duration::from_millis(200)),
+                reconnect_wait: Some(RECONNECT_WAIT),
+            };
+            let multi = Self {
+                local,
+                remotes: started,
+                paths,
+                ssh,
+                opts,
+                broken: Mutex::new(broken),
+            };
+            multi.install_ssh();
+            multi
+        }
+
+        /// The remote host `name`.
+        pub fn remote(&self, name: &str) -> &RemoteHost {
+            self.remotes
+                .iter()
+                .find(|r| r.name == name)
+                .unwrap_or_else(|| panic!("no remote host {name}"))
+        }
+
+        /// The daemon of `host`; `None` is this machine.
+        pub fn daemon(&self, host: Option<&str>) -> &TestDaemon {
+            host.map_or(&self.local, |h| &self.remote(h).daemon)
+        }
+
+        /// A client of host `name` through the fake `ssh`.
+        pub async fn connect(&self, name: &str, client: &str) -> JidrResult<Client> {
+            Client::connect_host_with(&self.paths, name, client, &self.opts).await
+        }
+
+        /// What `jidr mcp` serves: this machine and every saved host.
+        pub async fn targets(&self) -> Targets {
+            let local = Client::connect(&self.local.paths.endpoint(), "mcp")
+                .await
+                .unwrap();
+            Targets::all(local, self.paths.clone(), self.opts.clone())
+        }
+
+        /// What `jidr mcp --host <name>` serves.
+        pub async fn only(&self, name: &str) -> Targets {
+            let client = self.connect(name, "mcp").await.unwrap();
+            Targets::only(name, client, self.paths.clone())
+        }
+
+        /// An MCP server over [`targets`](Self::targets).
+        pub async fn mcp(&self) -> super::Mcp {
+            super::Mcp::connect_targets(self.targets().await, McpOptions::default()).await
+        }
+
+        /// Kills the running `ssh` of `name` only (its stop file).
+        pub fn kill_ssh(&self, name: &str) {
+            std::fs::write(&self.remote(name).stop_file, b"").unwrap();
+        }
+
+        /// Makes every later `ssh` to `name` fail like an unreachable host
+        /// (exit 255). A running one keeps going: [`kill_ssh`](Self::kill_ssh)
+        /// it too to break a connected client.
+        pub fn break_host(&self, name: &str) {
+            self.remote(name);
+            self.broken.lock().unwrap().insert(name.to_owned());
+            self.install_ssh();
+        }
+
+        /// Undoes [`break_host`](Self::break_host).
+        pub fn mend_host(&self, name: &str) {
+            self.broken.lock().unwrap().remove(name);
+            self.install_ssh();
+        }
+
+        /// Adds an unlisted host to `hosts.json` (a host saved while a
+        /// client runs).
+        pub fn list(&self, name: &str) {
+            let r = self.remote(name);
+            let mut hosts = Hosts::load(&self.paths).unwrap();
+            hosts
+                .add(name, &format!("ssh://{}", r.destination))
+                .unwrap();
+            hosts.save(&self.paths).unwrap();
+        }
+
+        /// Stops every daemon.
+        pub async fn stop(self) {
+            self.local.stop().await;
+            for r in self.remotes {
+                r.daemon.stop().await;
+            }
+        }
+
+        /// (Re)writes the fake `ssh`'s rules: a bridge per working host, an
+        /// exit 255 per broken one.
+        fn install_ssh(&self) {
+            let broken = self.broken.lock().unwrap().clone();
+            let refused: Vec<String> = self
+                .remotes
+                .iter()
+                .map(|r| {
+                    format!(
+                        "ssh: connect to host {}.test port 22: Connection refused\n",
+                        r.name
+                    )
+                })
+                .collect();
+            let shapes: Vec<(&str, FakeSsh<'_>)> = self
+                .remotes
+                .iter()
+                .zip(&refused)
+                .map(|(r, stderr)| {
+                    let shape = if broken.contains(&r.name) {
+                        FakeSsh::Fail { stderr }
+                    } else {
+                        FakeSsh::Bridge {
+                            socket: &r.socket,
+                            first_line: Some(DIAL),
+                            stop_file: Some(&r.stop_file),
+                        }
+                    };
+                    (r.destination.as_str(), shape)
+                })
+                .collect();
+            let dir = self.ssh.parent().unwrap();
+            assert_eq!(install_fake_ssh_hosts(dir, &shapes).unwrap(), self.ssh);
+        }
+    }
+
+    async fn start_daemon(root: &Path, total_mb: Option<u64>) -> TestDaemon {
+        match total_mb {
+            Some(total_mb) => TestDaemon::start_with_memory(
+                root,
+                HostMemory {
+                    total_mb,
+                    available_mb: total_mb / 2,
+                },
+            )
+            .await
+            .unwrap(),
+            None => TestDaemon::start(root).await.unwrap(),
+        }
+    }
 }

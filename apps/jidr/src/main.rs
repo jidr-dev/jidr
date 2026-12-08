@@ -506,7 +506,12 @@ async fn run(mut cli: Cli, out: Out) -> JidrResult<()> {
     if let Cmd::Mcp { allow_destructive } = cli.cmd {
         // MCP owns stdout from here on.
         let opts = jidr_mcp::McpOptions { allow_destructive };
-        return jidr_mcp::serve_stdio(client, opts).await;
+        // This machine and every saved host (D58), or only `--host X`.
+        let targets = match host {
+            Some(x) => jidr_mcp::Targets::only(&x, client, paths),
+            None => jidr_mcp::Targets::all(client, paths, Default::default()),
+        };
+        return jidr_mcp::serve_stdio_with(targets, opts).await;
     }
     // Needs the connection itself (it opens a stream per adb connection).
     if let Cmd::Remote {

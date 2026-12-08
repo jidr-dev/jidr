@@ -68,7 +68,7 @@ What to do, in order:
 
 ## With MCP or `jidr call`
 
-With the MCP server (`jidr mcp`), `pool_get {base}` and `pool_release {lease | device}` do the same as the CLI. Without `ttl_s`, the lease lasts as long as your MCP session; if the session ends without a release, the daemon deletes the clone 2 minutes later. Other commands go through `command_run`: `base.list`, `pool.renew`, `device.hibernate`, `host.budget`. If your connection to the daemon dropped, `command_run pool.renew {lease}` (for an iOS lease, `simulator.renew {lease}`) without `ttl_s` within those 2 minutes moves the lease to your new connection; with `ttl_s` it only extends the time. `busy` means the old connection is still open, so the lease isn't yours to take. When the MCP server runs against a remote host (`jidr mcp --host`) and its `ssh` connection drops, it renews the leases you took through MCP by itself once the link is back, so you don't need to; a call made while the link is down waits for it or fails with `data.lost: true`, and you can retry it.
+With the MCP server (`jidr mcp`), `pool_get {base}` and `pool_release {lease | device}` do the same as the CLI. Without `ttl_s`, the lease lasts as long as your MCP session; if the session ends without a release, the daemon deletes the clone 2 minutes later. Other commands go through `command_run`: `base.list`, `pool.renew`, `device.hibernate`, `host.budget`. If your connection to the daemon dropped, `command_run pool.renew {lease}` (for an iOS lease, `simulator.renew {lease}`) without `ttl_s` within those 2 minutes moves the lease to your new connection; with `ttl_s` it only extends the time. `busy` means the old connection is still open, so the lease isn't yours to take. `pool_get` and `simulator_lease` take a `host` (a saved host's name, or `"local"`) to lease on that machine; their result says `host` (`null` for this machine) and `device_ref` (`mini/<name>` or `mini/<udid>` on a saved host): pass `device_ref` as `device` to every other tool, and release with the `lease` id or that `device_ref`, which go to the right host. When a remote host's `ssh` connection drops, the MCP server renews the leases you took there through MCP by itself once the link is back, so you don't need to; a call made while the link is down waits for it or fails with `data.lost: true`, and you can retry it.
 
 Every command above is also a protocol command for scripts:
 
@@ -77,6 +77,15 @@ jidr call host.budget
 jidr call pool.list
 jidr call device.hibernate '{"device":"agent-phone"}'
 ```
+
+## Across hosts (MCP)
+
+When `jidr mcp` also serves saved hosts (`hosts_list` shows them, each with its free RAM budget), it can pick the machine for you:
+
+- Use `pool_get {base, host: "any"}` (or `simulator_lease {host: "any"}`) when any machine will do, for example when this one is full or several agents test at once. It leases on the host that can take the device with the most free room; `placed` in the result says which host and what every host answered. `not_found` (no host has the base) or `sdk` (no host can lease a simulator) lists them in `data.candidates`. Name a host (`host: "mini"`) only when the task needs that machine.
+- Pass the returned `device_ref` (`mini/<name>`, or the plain name on this machine) as `device` to every other tool and to `command_run`'s `params.device`. The `serial` belongs to that host: your local `adb` can't reach a device on another machine.
+- Release by `lease` (`pool_release {lease}`, `simulator_release {lease}`) or by the `device_ref`: MCP sends it to the host the lease came from.
+- The rule above holds on every host: never touch a device on any host that you didn't lease or create there, even when `device.list` on that host shows it.
 
 ## iOS: a simulator of your own
 
