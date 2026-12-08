@@ -13,6 +13,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::audit::AuditLog;
 use crate::pairing::host_alias;
 use crate::tls_listener::TlsListener;
 
@@ -51,8 +52,21 @@ pub struct PairParams {
     pub address: Option<String>,
 }
 
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ClientsParams {}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RevokeParams {
+    /// The paired client's name, as `server.clients` lists it.
+    pub name: String,
+}
+
 pub struct ServerProvider {
     tls: Arc<TlsListener>,
+    /// For the `revoked` line of `server.revoke`.
+    audit: Arc<AuditLog>,
     /// Runs as a server (`jidr daemon --server`, D53).
     server: bool,
     /// What `server.pair`'s `command` names this server on the client.
@@ -61,9 +75,10 @@ pub struct ServerProvider {
 
 impl ServerProvider {
     /// `host_name` is this machine's name (`hello`'s `host.name`).
-    pub fn new(tls: Arc<TlsListener>, server: bool, host_name: &str) -> Self {
+    pub fn new(tls: Arc<TlsListener>, audit: Arc<AuditLog>, server: bool, host_name: &str) -> Self {
         Self {
             tls,
+            audit,
             server,
             alias: host_alias(host_name),
         }
@@ -160,6 +175,14 @@ impl ServerProvider {
             "pin": pin.to_string(),
         }))
     }
+
+    /// `server.revoke`: unpairs the client and closes its open connections.
+    fn revoke(&self, p: RevokeParams) -> JidrResult<Value> {
+        let (pin, closed) = self.tls.paired.revoke(&p.name)?;
+        self.audit.revoked(&p.name, &pin, closed);
+        tracing::info!(name = %p.name, closed, "TLS client revoked");
+        Ok(json!({ "name": p.name, "closed": closed }))
+    }
 }
 
 /// Where clients dial the listener bound at `bound`: `address` (a port-less
@@ -227,6 +250,15 @@ impl CommandProvider for ServerProvider {
                 "Mint a one-time token that pairs a TLS client with this server (D57); not on remote connections",
             )
             .destructive(),
+            CommandSpec::new::<ClientsParams>(
+                "server.clients",
+                "The TLS clients paired with this server and whether each is connected (D57); not on remote connections",
+            ),
+            CommandSpec::new::<RevokeParams>(
+                "server.revoke",
+                "Unpair a TLS client and close its open connections (D57); not on remote connections",
+            )
+            .destructive(),
         ]
     }
 
@@ -239,6 +271,16 @@ impl CommandProvider for ServerProvider {
             "server.pair" => {
                 self.check(ctx, method)?;
                 self.pair(parse_params(params)?)
+            }
+            "server.clients" => {
+                self.check(ctx, method)?;
+                parse_params::<ClientsParams>(params)?;
+                serde_json::to_value(self.tls.paired.list())
+                    .map_err(|e| JidrError::unexpected(e.to_string()))
+            }
+            "server.revoke" => {
+                self.check(ctx, method)?;
+                self.revoke(parse_params(params)?)
             }
             other => Err(JidrError::usage(format!(
                 "server provider has no command {other}"

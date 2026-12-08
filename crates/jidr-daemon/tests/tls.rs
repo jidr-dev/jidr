@@ -734,3 +734,116 @@ async fn server_pair_is_usage_when_off_or_on_a_wildcard_and_busy_past_eight() {
     assert_eq!(e["data"]["code"], "busy", "{e}");
     d.stop().await;
 }
+
+#[tokio::test]
+async fn revoke_closes_a_connection_with_a_request_in_flight() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (d, mut c, addr, pin) = pairing_server(tmp.path()).await;
+    let r = c.ok("server.pair", json!({})).await;
+    let (r, mut t, key) = pair_as(addr, pin, Some("laptop"), secret(&r)).await;
+    assert_eq!(r["result"]["name"], "laptop", "{r}");
+    t.ok("hello", hello()).await;
+
+    let clients = c.ok("server.clients", json!({})).await;
+    assert_eq!(clients.as_array().unwrap().len(), 1, "{clients}");
+    let row = &clients[0];
+    assert_eq!(row["name"], "laptop", "{row}");
+    assert_eq!(row["pin"], key.pin().to_string(), "{row}");
+    assert_eq!(row["connected"], true, "{row}");
+    assert!(row["paired_at"].is_string(), "{row}");
+    assert!(row["last_seen"].is_string(), "{row}");
+    // The first `hello` saved `last_seen`.
+    let file = paths(tmp.path()).paired_clients_file();
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert!(saved["clients"][0]["last_seen"].is_string(), "{saved}");
+
+    // A slow request in flight: `jobs.wait` on a start the fake backend
+    // holds.
+    c.ok("device.create", json!({ "name": "P", "image": "35" }))
+        .await;
+    let _gate = d.backend.gate_starts();
+    let job = c.ok("device.start", json!({ "device": "P" })).await["job"].clone();
+    let wait = json!({ "jsonrpc": "2.0", "id": 99, "method": "jobs.wait",
+        "params": { "job": job, "timeout_s": 60 } });
+    t.send_raw(&wait.to_string()).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let started = Instant::now();
+    let r = c.ok("server.revoke", json!({ "name": "laptop" })).await;
+    assert_eq!(r, json!({ "name": "laptop", "closed": 1 }));
+    t.read_timeout = Duration::from_secs(1);
+    assert!(t.try_read().await.is_none(), "an answer came instead");
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    assert_eq!(c.ok("server.clients", json!({})).await, json!([]));
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(saved["clients"], json!([]), "{saved}");
+    let line = &audit_lines(&d, "revoked")[0];
+    assert_eq!(line["name"], "laptop", "{line}");
+    assert_eq!(line["pin"], key.pin().to_string(), "{line}");
+    assert_eq!(line["closed"], 1, "{line}");
+
+    // The key is unpaired: a new connection's `hello` is `not_paired`.
+    let mut again = tls_conn(addr, &key, pin).await;
+    let r = again.call("hello", hello()).await;
+    assert!(not_paired(&r), "{r}");
+    assert!(closed(&mut again).await);
+
+    let e = c.err("server.revoke", json!({ "name": "laptop" })).await;
+    assert_eq!(e["data"]["code"], "not_found", "{e}");
+
+    c.ok("jobs.cancel", json!({ "job": job })).await;
+    c.ok("jobs.wait", json!({ "job": job, "timeout_s": 10 }))
+        .await;
+    d.stop().await;
+}
+
+#[tokio::test]
+async fn server_clients_and_revoke_are_usage_remotely_and_off_a_server() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = TestDaemon::start(tmp.path()).await.unwrap();
+    let mut c = local(&d).await;
+    for (method, params) in [
+        ("server.clients", json!({})),
+        ("server.revoke", json!({ "name": "laptop" })),
+    ] {
+        let e = c.err(method, params).await;
+        assert_eq!(e["data"]["code"], "usage", "{method}: {e}");
+        assert!(
+            e["message"]
+                .as_str()
+                .unwrap()
+                .contains("jidr server install"),
+            "{method}: {e}"
+        );
+    }
+    d.stop().await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let key = KeyPair::generate().unwrap();
+    TestDaemon::trust(tmp.path(), &key.pin(), "laptop").unwrap();
+    let (d, mut c, addr, pin) = pairing_server(tmp.path()).await;
+    let mut t = tls_conn(addr, &key, pin).await;
+    t.ok("hello", hello()).await;
+    let mut dial = Conn::open(&d.paths.endpoint()).await;
+    dial.send_raw(DIAL).await;
+    dial.ok("hello", hello()).await;
+    for remote in [&mut t, &mut dial] {
+        for (method, params) in [
+            ("server.clients", json!({})),
+            ("server.revoke", json!({ "name": "laptop" })),
+        ] {
+            let e = remote.err(method, params).await;
+            assert_eq!(e["data"]["code"], "usage", "{method}: {e}");
+            assert!(
+                e["message"].as_str().unwrap().contains("remote"),
+                "{method}: {e}"
+            );
+        }
+    }
+    // Still paired and connected.
+    let clients = c.ok("server.clients", json!({})).await;
+    assert_eq!(clients[0]["name"], "laptop", "{clients}");
+    assert_eq!(clients[0]["connected"], true, "{clients}");
+    d.stop().await;
+}

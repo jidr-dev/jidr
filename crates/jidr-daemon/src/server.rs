@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use jidr_adb::Adb;
 use jidr_core::provider::{
@@ -11,13 +12,14 @@ use jidr_core::provider::{
 };
 use jidr_core::rpc::{DIAL_METHOD, DialParams, Notification};
 use jidr_core::{Endpoint, ErrorCode, JidrError, JidrResult, RemotePaths};
+use jidr_tls::Pin;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::broadcast;
-use tokio::sync::{OwnedSemaphorePermit, mpsc};
-use tokio::task::JoinHandle;
+use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::Daemon;
 use crate::audit::{Origin, RemoteConn};
@@ -48,6 +50,33 @@ fn not_paired() -> JidrError {
     .with_data(json!({ "reason": "not_paired" }))
 }
 
+/// How long a revoked connection's writer may take to send what is queued
+/// (its `not_paired` answer) before it is stopped (D57).
+const REVOKED_FLUSH: Duration = Duration::from_millis(500);
+
+/// The key of a paired TLS connection (D57).
+fn paired_key(remote: Option<&RemoteConn>) -> Option<Pin> {
+    match remote.map(|r| &r.origin) {
+        Some(Origin::Tls {
+            pin,
+            client: Some(_),
+            ..
+        }) => Some(*pin),
+        _ => None,
+    }
+}
+
+/// Resolves once `server.revoke` has unpaired the connection's key; never
+/// on a connection without a key.
+async fn revoked(signal: &mut Option<watch::Receiver<bool>>) {
+    if let Some(rx) = signal
+        && rx.wait_for(|r| *r).await.is_ok()
+    {
+        return;
+    }
+    std::future::pending().await
+}
+
 fn line(v: &impl serde::Serialize) -> String {
     serde_json::to_string(v).unwrap_or_else(|_| {
         r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"encoding failed"}}"#.into()
@@ -67,7 +96,7 @@ pub(crate) async fn handle_connection(
     mut slot: Option<OwnedSemaphorePermit>,
 ) {
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-    let writer = tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
         while let Some(mut l) = rx.recv().await {
             l.push('\n');
             // Flushed, so a TLS stream doesn't keep the line buffered.
@@ -94,6 +123,15 @@ pub(crate) async fn handle_connection(
     if remote.is_some() {
         daemon.remote_connected();
     }
+    // A paired TLS connection's key, and the signal `server.revoke` sets to
+    // close it (D57).
+    let mut key = paired_key(remote.as_deref());
+    let mut revoke = key.map(|pin| daemon.tls.paired.connect(conn, pin));
+    // Set once the key is unpaired: the connection closes and none of its
+    // requests outlive it.
+    let mut unpaired_now = false;
+    // Requests in flight, so a revoke can stop them.
+    let mut requests = JoinSet::new();
     // True once any request line has been read: `dial` is too late.
     let mut started = false;
     let mut subscription: Option<JoinHandle<()>> = None;
@@ -116,6 +154,10 @@ pub(crate) async fn handle_connection(
             },
             _ = closing.wait_for(|c| *c) => break,
             _ = tokio::time::sleep_until(deadline), if unpaired => break,
+            () = revoked(&mut revoke) => {
+                unpaired_now = true;
+                break;
+            }
         };
         if n == 0 {
             break;
@@ -191,6 +233,8 @@ pub(crate) async fn handle_connection(
                     Ok((name, paired)) => {
                         // Paired: a remote connection like any other, with
                         // its slot given back and the full line length.
+                        key = paired_key(Some(&paired));
+                        revoke = key.map(|pin| daemon.tls.paired.connect(conn, pin));
                         remote = Some(Arc::new(paired));
                         unpaired = false;
                         max_line = MAX_LINE;
@@ -205,6 +249,16 @@ pub(crate) async fn handle_connection(
                 }
             }
             let _ = tx.send(line(&Response::err(id, RpcError::from_jidr(&not_paired()))));
+            break;
+        }
+        // Every request of a paired key checks it is still paired, so none
+        // runs after `server.revoke` (D57).
+        if let Some(pin) = key
+            && daemon.tls.paired.lookup(&pin).is_none()
+        {
+            let id = req.id.clone().unwrap_or(Value::Null);
+            let _ = tx.send(line(&Response::err(id, RpcError::from_jidr(&not_paired()))));
+            unpaired_now = true;
             break;
         }
         started = true;
@@ -312,7 +366,9 @@ pub(crate) async fn handle_connection(
             continue;
         }
         let (daemon, tx, remote) = (daemon.clone(), tx.clone(), remote.clone());
-        tokio::spawn(async move {
+        // Finished requests are let go.
+        while requests.try_join_next().is_some() {}
+        requests.spawn(async move {
             let resp = daemon
                 .dispatch(conn, remote, id, req.method, req.params)
                 .await;
@@ -324,10 +380,32 @@ pub(crate) async fn handle_connection(
     }
     drop(slot);
     drop(tx);
+    if unpaired_now {
+        requests.abort_all();
+    }
+    // The writer ends once every request in flight has answered. A revoked
+    // key's connection doesn't wait for them: its requests and its writer
+    // are stopped, after a moment to send a `not_paired` answer (D57).
+    let written = tokio::select! {
+        w = &mut writer => w.ok(),
+        () = revoked(&mut revoke), if !unpaired_now => None,
+        () = tokio::time::sleep(REVOKED_FLUSH), if unpaired_now => None,
+    };
+    if written.is_none() {
+        requests.abort_all();
+        writer.abort();
+    }
     // The writer has flushed every line, `stream.open`'s answer included.
-    if let (Ok(mut w), Some(prepared)) = (writer.await, opened) {
-        // Inline, so the connection counts as open until the stream ends.
-        streams::serve(prepared, &mut reader, &mut w, &mut closing).await;
+    if let (Some(mut w), Some(prepared)) = (written, opened) {
+        // Inline, so the connection counts as open until the stream ends
+        // or the key is revoked.
+        tokio::select! {
+            () = streams::serve(prepared, &mut reader, &mut w, &mut closing) => {}
+            () = revoked(&mut revoke) => {}
+        }
+    }
+    if key.is_some() {
+        daemon.tls.paired.disconnect(conn);
     }
     if remote.is_some() {
         daemon.remote_disconnected();
@@ -375,6 +453,9 @@ impl Daemon {
                 })));
             }
             _ => {}
+        }
+        if let Some(pin) = paired_key(remote) {
+            self.tls.paired.seen(&pin, chrono::Utc::now());
         }
         if let Some(r) = remote {
             // Only the first `hello` is a new connection for the audit log.

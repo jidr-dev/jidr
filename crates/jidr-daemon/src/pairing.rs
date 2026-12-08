@@ -182,12 +182,11 @@ pub(crate) fn pair(
         daemon.audit.pair_failed(conn, remote);
         return Err(pair_refused());
     };
-    let key = Pin::parse(pin)?;
-    let wanted = token.name.or(p.name).unwrap_or_else(|| default_name(&key));
-    let name = daemon.tls.paired.add(&key, &wanted, now)?;
+    let wanted = token.name.or(p.name).unwrap_or_else(|| default_name(pin));
+    let name = daemon.tls.paired.add(pin, &wanted, now)?;
     let paired = RemoteConn::new(Origin::Tls {
         peer: *peer,
-        pin: pin.clone(),
+        pin: *pin,
         client: Some(name.clone()),
     });
     daemon.audit.paired(conn, &paired, &name);

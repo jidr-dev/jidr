@@ -65,7 +65,7 @@ pub struct Daemon {
     clients: AtomicUsize,
     /// Open connections that sent `dial` (D53).
     remote_clients: Arc<AtomicUsize>,
-    pub(crate) audit: audit::AuditLog,
+    pub(crate) audit: Arc<audit::AuditLog>,
     pub(crate) host: jidr_core::rpc::HostInfo,
     next_conn: AtomicU64,
     /// The TLS listener of a server daemon (D57).
@@ -141,7 +141,7 @@ impl DaemonBuilder {
             arch: std::env::consts::ARCH.into(),
             version: version.clone(),
         };
-        let audit = audit::AuditLog::new(state.paths.audit_log());
+        let audit = Arc::new(audit::AuditLog::new(state.paths.audit_log()));
         let tls = Arc::new(tls_listener::TlsListener::new(
             &state.paths,
             self.tls_limits,
@@ -163,6 +163,7 @@ impl DaemonBuilder {
         registry.register(Arc::new(transfers::TransfersProvider::new(state.clone())))?;
         registry.register(Arc::new(server_provider::ServerProvider::new(
             tls.clone(),
+            audit.clone(),
             self.server,
             &host.name,
         )))?;

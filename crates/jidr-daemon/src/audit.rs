@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use jidr_core::rpc::DialParams;
+use jidr_tls::Pin;
 use serde_json::{Value, json};
 
 /// Appends audit lines. A failed write is logged, never fatal.
@@ -23,7 +24,7 @@ pub(crate) enum Origin {
     /// and, for a paired key, the client's name.
     Tls {
         peer: SocketAddr,
-        pin: String,
+        pin: Pin,
         client: Option<String>,
     },
 }
@@ -63,7 +64,7 @@ impl RemoteConn {
             Origin::Tls { peer, pin, client } => {
                 obj.insert("transport".into(), json!("tls"));
                 obj.insert("peer".into(), json!(peer.to_string()));
-                obj.insert("pin".into(), json!(pin));
+                obj.insert("pin".into(), json!(pin.to_string()));
                 obj.insert("client_name".into(), json!(client));
             }
         }
@@ -115,6 +116,19 @@ impl AuditLog {
     /// never written.
     pub(crate) fn pair_failed(&self, conn: u64, remote: &RemoteConn) {
         self.append(&remote.entry("pair_failed", conn));
+    }
+
+    /// `server.revoke` removed the paired TLS client `name` (D57) and closed
+    /// `closed` of its connections. Run on the server itself, so the line has
+    /// no connection.
+    pub(crate) fn revoked(&self, name: &str, pin: &str, closed: usize) {
+        self.append(&json!({
+            "time": chrono::Utc::now().to_rfc3339(),
+            "event": "revoked",
+            "name": name,
+            "pin": pin,
+            "closed": closed,
+        }));
     }
 
     fn append(&self, entry: &Value) {

@@ -11,7 +11,9 @@
 //!
 //! `server.listen` (in [`crate::server_provider`]) moves, starts or stops it
 //! while the daemon runs; open connections stay when it stops.
+//! `server.revoke` unpairs a key and closes its open connections.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -362,11 +364,7 @@ async fn accept(
     // An unpaired connection keeps its slot until it pairs or closes, so
     // there are at most `limits.handshakes` of them.
     let slot = client.is_none().then_some(permit);
-    let origin = Origin::Tls {
-        peer,
-        pin: pin.to_string(),
-        client,
-    };
+    let origin = Origin::Tls { peer, pin, client };
     let (r, w) = tokio::io::split(tls);
     crate::server::handle_connection(daemon, Box::new(r), Box::new(w), Some(origin), slot).await;
 }
@@ -430,11 +428,55 @@ impl ClientsFile {
     }
 }
 
-/// The paired clients, loaded from `clients.json` when the daemon starts.
+/// How often a client's `last_seen` is written to `clients.json`, at most
+/// (TL-6): a `hello` in between only updates it in memory.
+const SEEN_WRITE_EVERY_S: i64 = 60;
+
+/// A paired client in memory: its `clients.json` entry, and the `last_seen`
+/// last written there.
+#[derive(Debug)]
+struct Client {
+    pin: Pin,
+    entry: PairedClient,
+    saved_seen: Option<DateTime<Utc>>,
+}
+
+impl Client {
+    fn new(pin: Pin, entry: PairedClient) -> Self {
+        Self {
+            pin,
+            saved_seen: entry.last_seen,
+            entry,
+        }
+    }
+}
+
+/// One row of `server.clients`.
+#[derive(Debug, Serialize)]
+pub(crate) struct ClientRow {
+    #[serde(flatten)]
+    client: PairedClient,
+    /// A TLS connection with the client's key is open.
+    connected: bool,
+}
+
+/// What [`PairedClients`] guards with its one lock.
+#[derive(Debug, Default)]
+struct Paired {
+    clients: Vec<Client>,
+    /// Open paired TLS connections: their key and the signal that closes
+    /// them (`server.revoke`).
+    conns: HashMap<u64, (Pin, watch::Sender<bool>)>,
+}
+
+/// The paired clients, loaded from `clients.json` when the daemon starts,
+/// and their open connections. Pairing, revoking, registering a connection
+/// and the paired check of each request take the same lock, so a revoke
+/// can't race a connection.
 #[derive(Debug)]
 pub(crate) struct PairedClients {
     path: PathBuf,
-    clients: Mutex<Vec<(Pin, String)>>,
+    state: Mutex<Paired>,
 }
 
 impl PairedClients {
@@ -448,7 +490,7 @@ impl PairedClients {
             .clients
             .into_iter()
             .filter_map(|c| match Pin::parse(&c.pin) {
-                Ok(pin) => Some((pin, c.name)),
+                Ok(pin) => Some(Client::new(pin, c)),
                 Err(e) => {
                     tracing::warn!("{}: {}", path.display(), e.message);
                     None
@@ -457,8 +499,15 @@ impl PairedClients {
             .collect();
         Self {
             path: path.to_path_buf(),
-            clients: Mutex::new(clients),
+            state: Mutex::new(Paired {
+                clients,
+                conns: HashMap::new(),
+            }),
         }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Paired> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Pairs the key `pin` as `wanted`, or `wanted-2`, `wanted-3`… when the
@@ -466,37 +515,200 @@ impl PairedClients {
     /// keeps its name. A `clients.json` that can't be read is an error, never
     /// overwritten.
     pub(crate) fn add(&self, pin: &Pin, wanted: &str, now: DateTime<Utc>) -> JidrResult<String> {
-        let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((_, name)) = clients.iter().find(|(p, _)| p == pin) {
-            return Ok(name.clone());
+        let mut s = self.lock();
+        if let Some(c) = s.clients.iter().find(|c| c.pin == *pin) {
+            return Ok(c.entry.name.clone());
         }
         let mut file = ClientsFile::read(&self.path)?;
         let key = pin.to_string();
         if let Some(c) = file.clients.iter().find(|c| c.pin == key) {
-            clients.push((*pin, c.name.clone()));
+            s.clients.push(Client::new(*pin, c.clone()));
             return Ok(c.name.clone());
         }
         let name = free_name(wanted, |n| {
-            clients.iter().any(|(_, c)| c == n) || file.clients.iter().any(|c| c.name == n)
+            s.clients.iter().any(|c| c.entry.name == n) || file.clients.iter().any(|c| c.name == n)
         });
-        file.clients.push(PairedClient {
+        let entry = PairedClient {
             name: name.clone(),
             pin: key,
             paired_at: now,
             last_seen: None,
-        });
+        };
+        file.clients.push(entry.clone());
         file.write(&self.path)?;
-        clients.push((*pin, name.clone()));
+        s.clients.push(Client::new(*pin, entry));
         Ok(name)
     }
 
     /// The name of the client paired with the key `pin`.
     pub(crate) fn lookup(&self, pin: &Pin) -> Option<String> {
-        self.clients
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.lock()
+            .clients
             .iter()
-            .find(|(p, _)| p == pin)
-            .map(|(_, name)| name.clone())
+            .find(|c| c.pin == *pin)
+            .map(|c| c.entry.name.clone())
+    }
+
+    /// Registers the open connection `conn` of the key `pin` and returns the
+    /// signal [`revoke`](Self::revoke) sets to close it. Checked under the
+    /// lock `revoke` takes: for a key that isn't paired (any more) the signal
+    /// is already set.
+    pub(crate) fn connect(&self, conn: u64, pin: Pin) -> watch::Receiver<bool> {
+        let mut s = self.lock();
+        let paired = s.clients.iter().any(|c| c.pin == pin);
+        let (tx, rx) = watch::channel(!paired);
+        if paired {
+            s.conns.insert(conn, (pin, tx));
+        }
+        rx
+    }
+
+    /// The connection `conn` has closed.
+    pub(crate) fn disconnect(&self, conn: u64) {
+        self.lock().conns.remove(&conn);
+    }
+
+    /// The key `pin` said `hello`: its `last_seen` is `now`, written to
+    /// `clients.json` at most once a minute (TL-6). A failed write is
+    /// logged.
+    pub(crate) fn seen(&self, pin: &Pin, now: DateTime<Utc>) {
+        let mut s = self.lock();
+        let Some(c) = s.clients.iter_mut().find(|c| c.pin == *pin) else {
+            return;
+        };
+        c.entry.last_seen = Some(now);
+        if c.saved_seen
+            .is_some_and(|t| now - t < chrono::Duration::seconds(SEEN_WRITE_EVERY_S))
+        {
+            return;
+        }
+        let written = ClientsFile::read(&self.path).and_then(|mut file| {
+            match file.clients.iter_mut().find(|e| e.pin == c.entry.pin) {
+                Some(e) => {
+                    e.last_seen = Some(now);
+                    file.write(&self.path)
+                }
+                None => Ok(()),
+            }
+        });
+        match written {
+            Ok(()) => c.saved_seen = Some(now),
+            Err(e) => tracing::warn!("{}; last_seen not saved", e.message),
+        }
+    }
+
+    /// `server.clients`: every paired client and whether it is connected.
+    pub(crate) fn list(&self) -> Vec<ClientRow> {
+        let s = self.lock();
+        s.clients
+            .iter()
+            .map(|c| ClientRow {
+                client: c.entry.clone(),
+                connected: s.conns.values().any(|(p, _)| *p == c.pin),
+            })
+            .collect()
+    }
+
+    /// `server.revoke`: unpairs the client `name`, saves `clients.json` and
+    /// closes the open connections of its key. Returns its pin and how many
+    /// connections were closed. `not_found` for a name that isn't paired; a
+    /// `clients.json` that can't be read or written is an error and changes
+    /// nothing.
+    pub(crate) fn revoke(&self, name: &str) -> JidrResult<(String, usize)> {
+        let mut s = self.lock();
+        let mut file = ClientsFile::read(&self.path)?;
+        let in_memory = s.clients.iter().position(|c| c.entry.name == name);
+        let pin = in_memory
+            .map(|i| s.clients[i].entry.pin.clone())
+            .or_else(|| {
+                file.clients
+                    .iter()
+                    .find(|c| c.name == name)
+                    .map(|c| c.pin.clone())
+            })
+            .ok_or_else(|| {
+                JidrError::not_found(format!(
+                    "no paired client is named {name}; server.clients lists them"
+                ))
+            })?;
+        let before = file.clients.len();
+        file.clients.retain(|c| c.name != name);
+        if file.clients.len() != before {
+            file.write(&self.path)?;
+        }
+        let mut closed = 0;
+        if let Some(i) = in_memory {
+            let gone = s.clients.remove(i).pin;
+            s.conns.retain(|_, (p, close)| {
+                if *p != gone {
+                    return true;
+                }
+                // The connection may already be closing on its own.
+                let _ = close.send(true);
+                closed += 1;
+                false
+            });
+        }
+        Ok((pin, closed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(s: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(1_800_000_000 + s, 0).unwrap_or_default()
+    }
+
+    fn saved_seen(path: &Path) -> Option<DateTime<Utc>> {
+        ClientsFile::read(path).unwrap().clients[0].last_seen
+    }
+
+    #[test]
+    fn last_seen_is_written_at_most_once_a_minute() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("clients.json");
+        let paired = PairedClients::load(&path);
+        let pin = Pin::of(b"key");
+        paired.add(&pin, "laptop", at(0)).unwrap();
+        assert_eq!(saved_seen(&path), None);
+
+        paired.seen(&pin, at(10));
+        assert_eq!(saved_seen(&path), Some(at(10)));
+        paired.seen(&pin, at(40));
+        assert_eq!(saved_seen(&path), Some(at(10)), "written again too soon");
+        assert_eq!(paired.list()[0].client.last_seen, Some(at(40)));
+        paired.seen(&pin, at(70));
+        assert_eq!(saved_seen(&path), Some(at(70)));
+    }
+
+    #[test]
+    fn revoke_closes_the_keys_connections_and_refuses_new_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("clients.json");
+        let paired = PairedClients::load(&path);
+        let (a, b) = (Pin::of(b"a"), Pin::of(b"b"));
+        paired.add(&a, "a", at(0)).unwrap();
+        paired.add(&b, "b", at(0)).unwrap();
+        let a1 = paired.connect(1, a);
+        let a2 = paired.connect(2, a);
+        let b1 = paired.connect(3, b);
+        assert!(!*a1.borrow());
+        let connected: Vec<bool> = paired.list().iter().map(|r| r.connected).collect();
+        assert_eq!(connected, [true, true]);
+
+        assert_eq!(paired.revoke("a").unwrap(), (a.to_string(), 2));
+        assert!(*a1.borrow() && *a2.borrow() && !*b1.borrow());
+        assert_eq!(paired.lookup(&a), None);
+        assert!(*paired.connect(4, a).borrow(), "a revoked key connected");
+        let file = ClientsFile::read(&path).unwrap();
+        assert_eq!(file.clients.len(), 1);
+        assert_eq!(file.clients[0].name, "b");
+
+        let e = paired.revoke("a").unwrap_err();
+        assert_eq!(e.code, ErrorCode::NotFound);
+        paired.disconnect(3);
+        assert!(!paired.list()[0].connected);
     }
 }
