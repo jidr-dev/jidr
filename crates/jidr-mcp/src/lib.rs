@@ -46,6 +46,8 @@ const NOT_CALLABLE: &[&str] = &[
     "daemon.shutdown",
 ];
 const DEFAULT_RUN_TIMEOUT_S: u64 = 900;
+/// How long `jobs_list` waits for each host's answer (D58).
+const JOBS_LIST_TIMEOUT: Duration = Duration::from_secs(10);
 const UI_DUMP_LIMIT: usize = 400_000;
 /// The machine the emulator runs on, as the emulator sees it: where Burp or
 /// mitmproxy listens.
@@ -73,7 +75,8 @@ pub struct McpOptions {
 /// How `command_run` left a command.
 enum Ran {
     Done(Value),
-    Pending(Value),
+    /// Still running at `timeout_s`: the job's id and what to return.
+    Pending(uuid::Uuid, Value),
     /// The link broke and did not come back: the job may still be running and
     /// using its files, so they are left to the server.
     Lost(JidrError),
@@ -89,12 +92,17 @@ pub struct JidrMcp {
     /// Commands each remote server is known to have, for every device tool;
     /// `None` is this machine (or X).
     checked: Mutex<HashMap<Option<String>, device::Checked>>,
+    /// The saved host of each job `command_run` left running there, by job
+    /// id, for `jobs_cancel {job}` (D58).
+    jobs: Mutex<HashMap<String, String>>,
 }
 
 /// The host a call goes to: its client and the commands it is known to have.
 struct On {
     client: Arc<Client>,
     checked: device::Checked,
+    /// The saved host (X under `--host X`); `None` is this machine.
+    host: Option<String>,
 }
 
 /// A lease taken through MCP: a pool clone or an iOS simulator.
@@ -209,6 +217,10 @@ struct CommandListArgs {
     /// Only commands whose id starts with this, e.g. `device.`.
     #[serde(default)]
     prefix: Option<String>,
+    /// The host to run on: a saved host's name or `"local"` for this
+    /// machine (default: this machine, or the one `jidr mcp --host` serves).
+    #[serde(default)]
+    host: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -219,6 +231,11 @@ struct CommandRunArgs {
     /// Params object matching the command's schema.
     #[serde(default)]
     params: Option<Value>,
+    /// The host to run on: a saved host's name or `"local"` for this
+    /// machine. A `host/` prefix on `params.device` picks the host too
+    /// (default: this machine, or the one `jidr mcp --host` serves).
+    #[serde(default)]
+    host: Option<String>,
     /// For long-running commands: wait at most this long (default 900 s),
     /// then return the job so it can be checked with jobs_list.
     #[serde(default)]
@@ -290,6 +307,10 @@ struct JobsListArgs {
     /// Include finished jobs.
     #[serde(default)]
     all: bool,
+    /// Only this host's jobs: a saved host's name or `"local"` for this
+    /// machine (default: this machine and every host already connected).
+    #[serde(default)]
+    host: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -297,6 +318,10 @@ struct JobsListArgs {
 struct JobArgs {
     /// Job id.
     job: String,
+    /// The job's host: a saved host's name or `"local"` for this machine
+    /// (default: the host command_run started it on, else this machine).
+    #[serde(default)]
+    host: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -479,6 +504,35 @@ fn tool_error(e: &JidrError) -> CallToolResult {
     r
 }
 
+/// `e` with `data.host` when `host` is a saved host ([`hosts::on_host`]).
+fn from_host(host: Option<&str>, e: JidrError) -> JidrError {
+    match host {
+        Some(h) => hosts::on_host(e, h),
+        None => e,
+    }
+}
+
+/// A host that took longer than [`JOBS_LIST_TIMEOUT`].
+fn not_in_time() -> JidrError {
+    JidrError::unexpected("the host did not answer in time")
+}
+
+/// The jobs of one `jobs.list` answer, each with the `host` it runs on
+/// (`null`: this machine).
+fn tag_jobs(list: Value, host: Option<&str>) -> Vec<Value> {
+    let Value::Array(jobs) = list else {
+        return Vec::new();
+    };
+    jobs.into_iter()
+        .map(|mut j| {
+            if let Some(o) = j.as_object_mut() {
+                o.insert("host".into(), json!(host));
+            }
+            j
+        })
+        .collect()
+}
+
 fn ok_json(v: Value) -> CallToolResult {
     let text = serde_json::to_string_pretty(&v).unwrap_or_default();
     let mut r = CallToolResult::success(vec![ContentBlock::text(text)]);
@@ -519,6 +573,7 @@ impl JidrMcp {
             opts,
             leases,
             checked: Mutex::default(),
+            jobs: Mutex::default(),
         }
     }
 
@@ -533,7 +588,115 @@ impl JidrMcp {
             .entry(host.map(str::to_owned))
             .or_default()
             .clone();
-        Ok(On { client, checked })
+        let host = host.or(self.targets.home_host()).map(str::to_owned);
+        Ok(On {
+            client,
+            checked,
+            host,
+        })
+    }
+
+    /// The host `command_run` goes to (`None`: this machine): its `host`
+    /// param, or the `host/` prefix of `params.device`, which is taken off.
+    /// Both naming different hosts is `usage`, worded like the CLI's
+    /// `--host` with another host's device.
+    fn run_host(&self, a: &mut CommandRunArgs) -> JidrResult<Option<String>> {
+        let given = self.targets.host_param(a.host.as_deref())?;
+        let Some(Value::String(device)) = a.params.as_mut().and_then(|p| p.get_mut("device"))
+        else {
+            return Ok(given);
+        };
+        let (named, name) = self.targets.route(device)?;
+        // No host prefix: the name goes as given.
+        if name == *device {
+            return Ok(given);
+        }
+        *device = name;
+        match &a.host {
+            Some(flag) if named != given => Err(JidrError::usage(format!(
+                "host {flag} conflicts with {}/…; use one or the other",
+                named.unwrap_or_default()
+            ))),
+            _ => Ok(named),
+        }
+    }
+
+    /// The saved host `command_run` left job `job` running on.
+    fn job_host(&self, job: &str) -> Option<String> {
+        self.jobs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(job)
+            .cloned()
+    }
+
+    /// `host`'s jobs (`None`: this machine), each carrying its `host`,
+    /// within [`JOBS_LIST_TIMEOUT`]; errors carry `data.host`.
+    async fn jobs_on(&self, host: Option<&str>, all: bool) -> JidrResult<Vec<Value>> {
+        let asked = tokio::time::timeout(JOBS_LIST_TIMEOUT, async {
+            self.on(host)
+                .await?
+                .client
+                .call("jobs.list", json!({ "all": all }))
+                .await
+        })
+        .await
+        .unwrap_or_else(|_| Err(not_in_time()));
+        asked
+            .map(|list| tag_jobs(list, host))
+            .map_err(|e| from_host(host, e))
+    }
+
+    /// `jobs_list`: with `host`, that host's jobs. Without, this machine's
+    /// (X's under `--host X`) and those of every saved host already
+    /// connected, asked at once, [`JOBS_LIST_TIMEOUT`] each; it never
+    /// connects a host (GAPS AG-2). A saved host that fails is listed under
+    /// `unreachable` (`{host, error}`), as `jidr device list --all-hosts`
+    /// does. Each job carries its `host` (`null`: this machine).
+    async fn jobs_list(&self, a: JobsListArgs) -> JidrResult<Value> {
+        if a.host.is_some() {
+            let host = self.targets.host_param(a.host.as_deref())?;
+            return Ok(json!({ "jobs": self.jobs_on(host.as_deref(), a.all).await? }));
+        }
+        let home = self.targets.home_host();
+        let mut asking = tokio::task::JoinSet::new();
+        let mut names = Vec::new();
+        for (name, client) in self.targets.opened() {
+            if home == Some(name.as_str()) {
+                continue;
+            }
+            names.push(name.clone());
+            asking.spawn(async move {
+                let asked = tokio::time::timeout(
+                    JOBS_LIST_TIMEOUT,
+                    client.call("jobs.list", json!({ "all": a.all })),
+                )
+                .await
+                .unwrap_or_else(|_| Err(not_in_time()));
+                (name, asked)
+            });
+        }
+        let mut jobs = self.jobs_on(home, a.all).await?;
+        let mut answers = HashMap::new();
+        while let Some(joined) = asking.join_next().await {
+            if let Ok((name, asked)) = joined {
+                answers.insert(name, asked);
+            }
+        }
+        let mut unreachable = Vec::new();
+        for name in names {
+            let asked = answers
+                .remove(&name)
+                .unwrap_or_else(|| Err(JidrError::unexpected("asking the host failed")));
+            match asked {
+                Ok(list) => jobs.extend(tag_jobs(list, Some(&name))),
+                Err(e) => unreachable.push(json!({
+                    "host": name,
+                    "error": { "code": e.code, "message": e.message, "data": e.data },
+                })),
+            }
+        }
+        Ok(json!({ "jobs": jobs, "unreachable": unreachable }))
     }
 
     /// Remembers the lease `command` returned, or forgets the one it ended.
@@ -571,7 +734,7 @@ impl JidrMcp {
             ),
             tool::<CommandRunArgs>(
                 "command_run",
-                "Run any Jidr command by id, e.g. {\"command\":\"device.start\",\"params\":{\"device\":\"Phone\"}}. Long-running commands are waited for. Destructive commands only work on devices you created (agent-owned) unless the server allows them.",
+                "Run any Jidr command by id, e.g. {\"command\":\"device.start\",\"params\":{\"device\":\"Phone\"}}. Long-running commands are waited for. On a saved host: `host`, or `host/device` in params.device. Destructive commands only work on devices you created (agent-owned) unless the server allows them.",
                 ToolAnnotations::new()
                     .read_only(false)
                     .destructive(true)
@@ -616,7 +779,7 @@ impl JidrMcp {
             ),
             tool::<JobsListArgs>(
                 "jobs_list",
-                "Long-running operations (boots, installs) and their progress.",
+                "Long-running operations (boots, installs) and their progress, each with its host: on this machine and every saved host already connected, or only `host`.",
                 read_only(),
             ),
             tool::<JobArgs>(
@@ -787,8 +950,11 @@ impl JidrMcp {
         .with_data(json!({ "policy": "D5", "command": spec.id })))
     }
 
-    /// Runs `args.command` on `client`'s host.
-    async fn command_run(&self, client: &Client, args: CommandRunArgs) -> JidrResult<Value> {
+    /// Runs `args.command` on `on`'s host (`args.host` is already applied).
+    /// A job still running at `timeout_s` comes back with its `host`, which
+    /// is recorded for `jobs_cancel`.
+    async fn command_run(&self, on: &On, args: CommandRunArgs) -> JidrResult<Value> {
+        let client = on.client.as_ref();
         if NOT_CALLABLE.contains(&args.command.as_str()) {
             return Err(JidrError::usage(format!(
                 "{} can't be called through MCP",
@@ -821,10 +987,17 @@ impl JidrMcp {
             // The job still uses its files, so they stay. Nothing removes
             // them now: the server's 24 h expiry does, and an `out` file is
             // not fetched (it is on the server meanwhile).
-            Ok(Ran::Pending(mut v)) => {
+            Ok(Ran::Pending(job, mut v)) => {
                 let outputs = prepared.server_outputs();
                 if !outputs.is_empty() {
                     v["output_on_server"] = json!(outputs);
+                }
+                v["host"] = json!(on.host);
+                if let Some(host) = &on.host {
+                    self.jobs
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(job.to_string(), host.clone());
                 }
                 Ok(v)
             }
@@ -851,6 +1024,7 @@ impl JidrMcp {
             Instant::now() + Duration::from_secs(timeout_s.unwrap_or(DEFAULT_RUN_TIMEOUT_S));
         let pending = |j: Value| {
             Ran::Pending(
+                job,
                 json!({ "job": j, "pending": true, "note": "still running; check jobs_list or cancel with jobs_cancel" }),
             )
         };
@@ -904,27 +1078,33 @@ impl JidrMcp {
                 }
                 None => None,
             };
-            let tag = |e: JidrError| match &host {
-                Some(h) => hosts::on_host(e, h),
-                None => e,
-            };
+            let tag = |e: JidrError| from_host(host.as_deref(), e);
             let on = self.on(host.as_deref()).await.map_err(tag)?;
             return self.device_tool(&on, name, args).await.map_err(tag);
         }
-        // Everything else goes to this machine (or X under `--host X`).
-        let on = self.on(None).await?;
-        let client = &on.client;
+        // The command and job tools go to the host they name (D58); the
+        // pool and simulator tools to this machine (or X under `--host X`).
         match name {
             "command_list" => {
                 let a: CommandListArgs = parse(args)?;
-                let specs: Vec<CommandSpec> = Self::specs(client)
-                    .await?
+                let host = self.targets.host_param(a.host.as_deref())?;
+                let specs = async { Self::specs(&self.on(host.as_deref()).await?.client).await }
+                    .await
+                    .map_err(|e| from_host(host.as_deref(), e))?;
+                let specs: Vec<CommandSpec> = specs
                     .into_iter()
                     .filter(|s| a.prefix.as_deref().is_none_or(|p| s.id.starts_with(p)))
                     .collect();
                 Ok(ok_json(json!({ "commands": specs })))
             }
-            "command_run" => Ok(ok_json(self.command_run(client, parse(args)?).await?)),
+            "command_run" => {
+                let mut a: CommandRunArgs = parse(args)?;
+                let host = self.run_host(&mut a)?;
+                let v = async { self.command_run(&self.on(host.as_deref()).await?, a).await }
+                    .await
+                    .map_err(|e| from_host(host.as_deref(), e))?;
+                Ok(ok_json(v))
+            }
             "pool_get" => {
                 let a: PoolGetArgs = parse(args)?;
                 let mut params = json!({ "base": a.base });
@@ -937,9 +1117,10 @@ impl JidrMcp {
                 let run = CommandRunArgs {
                     command: "pool.get".into(),
                     params: Some(params),
+                    host: None,
                     timeout_s: a.timeout_s.map(|t| t + 300),
                 };
-                Ok(ok_json(self.command_run(client, run).await?))
+                Ok(ok_json(self.command_run(&self.on(None).await?, run).await?))
             }
             "pool_release" => {
                 let a: PoolReleaseArgs = parse(args)?;
@@ -951,9 +1132,10 @@ impl JidrMcp {
                 let run = CommandRunArgs {
                     command: "pool.release".into(),
                     params: Some(params),
+                    host: None,
                     timeout_s: None,
                 };
-                Ok(ok_json(self.command_run(client, run).await?))
+                Ok(ok_json(self.command_run(&self.on(None).await?, run).await?))
             }
             "simulator_lease" => {
                 let a: SimLeaseArgs = parse(args)?;
@@ -965,9 +1147,10 @@ impl JidrMcp {
                         "ttl_s": a.ttl_s,
                         "slim": a.slim.unwrap_or(true),
                     })),
+                    host: None,
                     timeout_s: Some(900),
                 };
-                Ok(ok_json(self.command_run(client, run).await?))
+                Ok(ok_json(self.command_run(&self.on(None).await?, run).await?))
             }
             "simulator_release" => {
                 let a: SimReleaseArgs = parse(args)?;
@@ -979,21 +1162,29 @@ impl JidrMcp {
                 let run = CommandRunArgs {
                     command: "simulator.release".into(),
                     params: Some(params),
+                    host: None,
                     timeout_s: None,
                 };
-                Ok(ok_json(self.command_run(client, run).await?))
+                Ok(ok_json(self.command_run(&self.on(None).await?, run).await?))
             }
-            "jobs_list" => {
-                let a: JobsListArgs = parse(args)?;
-                Ok(ok_json(
-                    json!({ "jobs": client.call("jobs.list", json!({ "all": a.all })).await? }),
-                ))
-            }
+            "jobs_list" => Ok(ok_json(self.jobs_list(parse(args)?).await?)),
             "jobs_cancel" => {
                 let a: JobArgs = parse(args)?;
-                Ok(ok_json(
-                    client.call("jobs.cancel", json!({ "job": a.job })).await?,
-                ))
+                // `host`, else where command_run left the job, else home.
+                let host = match (&a.host, self.job_host(&a.job)) {
+                    (None, Some(recorded)) => Some(recorded),
+                    _ => self.targets.host_param(a.host.as_deref())?,
+                };
+                let v = async {
+                    self.on(host.as_deref())
+                        .await?
+                        .client
+                        .call("jobs.cancel", json!({ "job": a.job }))
+                        .await
+                }
+                .await
+                .map_err(|e| from_host(host.as_deref(), e))?;
+                Ok(ok_json(v))
             }
             other => Err(JidrError::usage(format!("unknown tool {other}"))),
         }
@@ -1124,10 +1315,11 @@ impl JidrMcp {
                 let a: CaCertArgs = parse(args)?;
                 Ok(ok_json(
                     self.command_run(
-                        client,
+                        on,
                         CommandRunArgs {
                             command: "root.cacert.install".into(),
                             params: Some(json!({ "device": a.device, "path": a.path })),
+                            host: None,
                             timeout_s: None,
                         },
                     )

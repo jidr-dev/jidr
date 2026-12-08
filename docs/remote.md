@@ -155,7 +155,7 @@ Phase 1 is the CLI and MCP only:
 - **No interactive shells.** `jidr phone shell` without a command and `jidr sync …` are not available on a host (exit 2); give `phone shell` a command to run.
 - **No synced folders.** `jidr sync` doesn't run on a remote host.
 - **No adb forwarding.** There is no `jidr remote adb`, so a tool on your laptop can't reach the server's adb or emulator ports through Jidr yet.
-- **Machine-wide MCP tools stay on this machine.** `jidr mcp` routes the device tools to any saved host, but `command_run`, `command_list`, jobs, `pool_get` and `simulator_lease` run on this machine (or on X with `--host X`); there is no placement across hosts yet.
+- **MCP leases stay on this machine.** `jidr mcp` routes the device tools, `command_run`, `command_list` and the jobs tools to any saved host ([mcp.md](mcp.md#remote-hosts)), but `pool_get` and `simulator_lease` run on this machine (or on X with `--host X`); there is no placement across hosts yet.
 - **Folders.** Pulling a folder from a device is not supported on a host, and `push` of a folder is refused.
 - **Windows clients are untested** and have no connection sharing; Windows can't be a server.
 - **`ssh` only.** There is no native TLS listener or pairing; use a VPN such as Tailscale (above).

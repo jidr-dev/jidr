@@ -34,13 +34,13 @@ Each release also publishes Jidr to the [MCP Registry](https://registry.modelcon
 
 | Tool | Hints | What it does |
 |---|---|---|
-| `command_list {prefix?}` | read-only | Every Jidr command with its params schema, flags and declared path params |
-| `command_run {command, params, timeout_s?}` | may be destructive | Runs any command; long-running ones (boot, image install) are waited for, up to `timeout_s` (900 s), then returned as a job |
+| `command_list {prefix?, host?}` | read-only | Every Jidr command with its params schema, flags and declared path params, on this machine or on the saved host `host` |
+| `command_run {command, params, host?, timeout_s?}` | may be destructive | Runs any command, on this machine or on a saved host (`host`, or a `host/` prefix on `params.device`); long-running ones (boot, image install) are waited for, up to `timeout_s` (900 s), then returned as a job with its `host` |
 | `pool_get {base, ttl_s?, timeout_s?}` | interacts | A throwaway device of your own: a copy-on-write clone of a base, resumed from its snapshot in seconds. Returns `{lease, device, serial, connect}`. Without `ttl_s` the lease lasts as long as this MCP session, plus 2 minutes |
 | `pool_release {lease \| device}` | destructive (your clone only) | Gives the clone back: it is stopped and deleted |
 | `simulator_lease {device_type?, runtime?, ttl_s?, slim?}` | interacts | A fresh iOS simulator of your own (macOS with Xcode), created and booted, with input ready. Returns `{lease, udid, simulator, input}`. Without `ttl_s` it lasts as long as this MCP session, plus 2 minutes. Slim by default (D51): about 170 background services are off, so it uses about 1 GB of RAM instead of 4; needs iOS 18.5 or later. Pass `slim: false` for remote push from APNs, StoreKit, iCloud or Siri |
 | `simulator_release {lease \| device}` | destructive (your simulator only) | Gives the simulator back: it is shut down and deleted |
-| `jobs_list {all?}`, `jobs_cancel {job}` | read-only / idempotent | Long-running operations |
+| `jobs_list {all?, host?}`, `jobs_cancel {job, host?}` | read-only / idempotent | Long-running operations, each with its `host`: on this machine and every saved host already connected, or only on `host` ([Remote hosts](#remote-hosts)) |
 | `screenshot {device}` | read-only | PNG of the screen fitted in 1024×1024, plus the screen size and scale |
 | `tap {device, x, y, coords?}` | interacts | Tap; coordinates are in the screenshot image unless `coords: "device"` |
 | `swipe {device, x1, y1, x2, y2, duration_ms?, coords?}` | interacts | Swipe or drag (scroll, open the app drawer) |
@@ -75,7 +75,13 @@ Use a device of your own, never the user's (for example not `emulator-5554`):
 
 ## Remote hosts
 
-`jidr mcp` serves this machine **and every [saved host](cli.md#remote-hosts)** (D58): an agent it runs for can reach the devices of every host in `hosts.json`, over `ssh`. A device tool's `device` routes by its host prefix, like the CLI's names: `mini/Pixel` (or `mini/<serial>`, `mini/<udid>`) runs on `mini` as `Pixel`; a name whose prefix isn't a saved host (`Pixel`, `emulator-5554`, `other/x`) stays on this machine; `mini:Pixel` is `usage` (write `mini/Pixel`). This covers `screenshot`, `tap`, `swipe`, `type_text`, `press_key`, `ui_dump`, `logcat_tail`, `proxy_set`, `proxy_clear` and `ca_cert_install`; `command_run`, `command_list`, the jobs, pool and simulator tools still run on this machine.
+`jidr mcp` serves this machine **and every [saved host](cli.md#remote-hosts)** (D58): an agent it runs for can reach the devices of every host in `hosts.json`, over `ssh`. A device tool's `device` routes by its host prefix, like the CLI's names: `mini/Pixel` (or `mini/<serial>`, `mini/<udid>`) runs on `mini` as `Pixel`; a name whose prefix isn't a saved host (`Pixel`, `emulator-5554`, `other/x`) stays on this machine; `mini:Pixel` is `usage` (write `mini/Pixel`). This covers `screenshot`, `tap`, `swipe`, `type_text`, `press_key`, `ui_dump`, `logcat_tail`, `proxy_set`, `proxy_clear` and `ca_cert_install`; the pool and simulator tools still run on this machine.
+
+`command_run`, `command_list`, `jobs_list` and `jobs_cancel` take a `host`: a saved host's name, or `"local"` for this machine (the default). `"any"` is `usage`: only `pool_get` and `simulator_lease` place a device.
+
+- `command_run` also routes by a `host/` prefix on `params.device`, which is taken off: `{command: "device.details", params: {device: "mini/Pixel"}}` runs on `mini` with `device: "Pixel"`. Giving `host` and a prefix that names another host (`{host: "lab", params: {device: "mini/Pixel"}}`, or `host: "local"` with `mini/Pixel`) is `usage`, as `jidr --host lab device details mini/Pixel` is.
+- A job still running at `timeout_s` comes back as `{job, pending, host}` (`host` is `null` for this machine). MCP remembers which host each such job runs on, so `jobs_cancel {job}` cancels it there; without `host` and for a job MCP didn't start, `jobs_cancel` goes to this machine.
+- `jobs_list` without `host` lists this machine's jobs and those of every saved host MCP is **already connected** to (it never connects one just to list jobs), asked at once with 10 s each. Each job carries its `host`; a host that fails or doesn't answer in time is listed under `unreachable` as `{host, error}`, like `jidr device list --all-hosts`. With `host`, it lists that host's jobs only, and a failure is the tool's error.
 
 - Each host is connected the first time a call names it, and stays connected (reconnecting by itself when its link drops). A host that can't be reached fails that call only; the next call tries again.
 - `hosts.json` is read again when a name's prefix isn't a host MCP knows, so a host saved with `jidr remote add` while MCP runs works without a restart. A `hosts.json` that can't be read fails the calls that need it, not the server.
@@ -83,7 +89,7 @@ Use a device of your own, never the user's (for example not `emulator-5554`):
 - D5 is applied on the host the call goes to, with that host's agent-owned flag, and `--allow-destructive` covers every host MCP serves.
 - `proxy_set`'s `host` is the proxy's host as the device sees it; its default `10.0.2.2` is the machine the device runs on.
 
-`jidr mcp --host mini` (or `JIDR_HOST=mini`) narrows MCP to that one host: every tool runs on its devices, a plain name means a device on `mini` (as does `mini/name`), and a prefix naming another saved host is `usage`. Add it to Claude with the flag in the arguments:
+`jidr mcp --host mini` (or `JIDR_HOST=mini`) narrows MCP to that one host: every tool runs on its devices, a plain name means a device on `mini` (as does `mini/name`), and a prefix naming another saved host is `usage`, as is a `host` param other than `mini` (`"local"` included). Add it to Claude with the flag in the arguments:
 
 ```bash
 claude mcp add jidr-mini -- jidr mcp --host mini

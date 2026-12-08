@@ -167,6 +167,46 @@ impl Targets {
         lock(&saved.remote).get(only)?.get().cloned()
     }
 
+    /// The saved host the home client reaches: X under `--host X`, `None`
+    /// when home is this machine.
+    pub fn home_host(&self) -> Option<&str> {
+        self.only.as_deref()
+    }
+
+    /// The host a tool's `host` param names: `None` when it isn't given is
+    /// home ([`home_host`](Self::home_host)); `"local"` is this machine
+    /// (`None`; `usage` under `--host X`); a saved host's name is that host.
+    /// `"any"` is `usage`: only `pool_get` and `simulator_lease` place.
+    /// Both words are matched ignoring ASCII case, as `jidr remote add`
+    /// reserves them.
+    pub fn host_param(&self, host: Option<&str>) -> JidrResult<Option<String>> {
+        match host {
+            None => Ok(self.only.clone()),
+            Some(h) if h.eq_ignore_ascii_case("any") => Err(JidrError::usage(
+                "host \"any\" only places pool_get and simulator_lease; name a saved host, or \"local\" for this machine",
+            )),
+            Some(h) if h.eq_ignore_ascii_case("local") => match &self.only {
+                Some(only) => Err(serves_only(only)),
+                None => Ok(None),
+            },
+            Some(h) => Ok(Some(h.to_owned())),
+        }
+    }
+
+    /// The saved hosts that have a client (connected once), by name, whether
+    /// or not the link is up now; under `--host X`, X. Never connects.
+    pub fn opened(&self) -> Vec<(String, Arc<Client>)> {
+        let Some(saved) = &self.saved else {
+            return Vec::new();
+        };
+        let mut opened: Vec<(String, Arc<Client>)> = lock(&saved.remote)
+            .iter()
+            .filter_map(|(name, cell)| Some((name.clone(), cell.get()?.clone())))
+            .collect();
+        opened.sort_by(|a, b| a.0.cmp(&b.0));
+        opened
+    }
+
     /// Whether `host` (`None`: this machine) has a client whose connection
     /// is up now. A host never connected is not.
     pub fn connected(&self, host: Option<&str>) -> bool {
@@ -299,5 +339,28 @@ mod tests {
         let e = t.route("lab/Pixel").unwrap_err();
         assert_eq!(e.code, jidr_core::ErrorCode::Usage);
         assert!(e.message.contains("serves only mini"), "{e:?}");
+    }
+
+    #[test]
+    fn host_params_name_this_machine_or_a_saved_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = saved(tmp.path(), &["mini", "lab"]);
+        let all = targets(paths.clone(), None);
+        assert_eq!(all.host_param(None).unwrap(), None);
+        assert_eq!(all.host_param(Some("local")).unwrap(), None);
+        assert_eq!(all.host_param(Some("Local")).unwrap(), None);
+        assert_eq!(all.host_param(Some("mini")).unwrap(), Some("mini".into()));
+        for any in ["any", "ANY"] {
+            let e = all.host_param(Some(any)).unwrap_err();
+            assert_eq!(e.code, jidr_core::ErrorCode::Usage);
+            assert!(e.message.contains("pool_get"), "{e:?}");
+        }
+
+        let only = targets(paths, Some("mini"));
+        assert_eq!(only.home_host(), Some("mini"));
+        assert_eq!(only.host_param(None).unwrap(), Some("mini".into()));
+        let e = only.host_param(Some("local")).unwrap_err();
+        assert!(e.message.contains("serves only mini"), "{e:?}");
+        assert!(only.opened().is_empty(), "nothing connected yet");
     }
 }

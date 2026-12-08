@@ -339,3 +339,247 @@ async fn routes_to_a_host_saved_after_start() {
     drop(mcp);
     hosts.stop().await;
 }
+
+/// The names in a `device.list` answer.
+fn device_names(list: &Value) -> Vec<String> {
+    list["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d["name"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// `command_run` and `command_list` go to the host `host` or a `host/`
+/// prefix of `params.device` names (D58); both naming different hosts, or
+/// `host: "any"`, is `usage`.
+#[tokio::test]
+async fn host_params_route_command_run_and_command_list() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hosts = MultiHost::start(
+        tmp.path(),
+        None,
+        vec![HostSpec::new("mini"), HostSpec::new("lab")],
+    )
+    .await;
+    let mcp = hosts.mcp().await;
+
+    mcp.ok(
+        "command_run",
+        json!({ "command": "device.create", "host": "mini", "params": { "name": "OnMini", "image": "35" } }),
+    )
+    .await;
+    let on_mini = mcp
+        .ok(
+            "command_run",
+            json!({ "command": "device.list", "host": "mini" }),
+        )
+        .await;
+    assert!(
+        device_names(&on_mini).contains(&"OnMini".into()),
+        "{on_mini}"
+    );
+    for args in [
+        json!({ "command": "device.list" }),
+        json!({ "command": "device.list", "host": "local" }),
+        json!({ "command": "device.list", "host": "lab" }),
+    ] {
+        let list = mcp.ok("command_run", args.clone()).await;
+        assert!(
+            !device_names(&list).contains(&"OnMini".into()),
+            "{args}: {list}"
+        );
+    }
+
+    // A `host/` prefix picks the host and is taken off the name.
+    for args in [
+        json!({ "command": "device.details", "params": { "device": "mini/OnMini" } }),
+        json!({ "command": "device.details", "host": "mini", "params": { "device": "mini/OnMini" } }),
+        json!({ "command": "device.details", "host": "mini", "params": { "device": "OnMini" } }),
+    ] {
+        let d = mcp.ok("command_run", args.clone()).await;
+        assert_eq!(d["device"]["name"], "OnMini", "{args}: {d}");
+    }
+
+    // A remote host's error says which host answered.
+    let e = mcp
+        .err(
+            "command_run",
+            json!({ "command": "device.details", "params": { "device": "mini/Nope" } }),
+        )
+        .await;
+    assert_eq!(
+        (&e["code"], &e["data"]["host"]),
+        (&json!("not_found"), &json!("mini")),
+        "{e}"
+    );
+
+    for (args, says) in [
+        (
+            json!({ "command": "device.details", "host": "lab", "params": { "device": "mini/OnMini" } }),
+            "host lab conflicts with mini/",
+        ),
+        (
+            json!({ "command": "device.details", "host": "local", "params": { "device": "mini/OnMini" } }),
+            "host local conflicts with mini/",
+        ),
+        (
+            json!({ "command": "device.list", "host": "any" }),
+            "pool_get and simulator_lease",
+        ),
+        (
+            json!({ "command": "device.details", "params": { "device": "mini:OnMini" } }),
+            "mini/OnMini",
+        ),
+    ] {
+        let e = mcp.err("command_run", args.clone()).await;
+        assert_eq!(e["code"], "usage", "{args}: {e}");
+        let msg = e["message"].as_str().unwrap();
+        assert!(msg.contains(says), "{args}: {msg}");
+    }
+
+    let listed = mcp
+        .ok(
+            "command_list",
+            json!({ "host": "mini", "prefix": "device." }),
+        )
+        .await;
+    let ids: Vec<&str> = listed["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["id"].as_str())
+        .collect();
+    assert!(ids.contains(&"device.details"), "{ids:?}");
+    assert!(ids.iter().all(|id| id.starts_with("device.")), "{ids:?}");
+    let e = mcp.err("command_list", json!({ "host": "any" })).await;
+    assert_eq!(e["code"], "usage", "{e}");
+
+    drop(mcp);
+    hosts.stop().await;
+}
+
+/// The ids and hosts of the jobs a `jobs_list` answer lists.
+fn listed_jobs(list: &Value) -> Vec<(String, Value)> {
+    list["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|j| (j["id"].as_str().unwrap().to_owned(), j["host"].clone()))
+        .collect()
+}
+
+/// A job still running at `timeout_s` on a saved host comes back with its
+/// host, `jobs_list` shows it tagged with that host next to this machine's,
+/// and `jobs_cancel {job}` cancels it there. A connected host that breaks
+/// is listed under `unreachable`.
+#[tokio::test]
+async fn host_params_follow_a_job_to_its_host() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hosts = MultiHost::start(
+        tmp.path(),
+        None,
+        vec![HostSpec::new("mini"), HostSpec::new("lab")],
+    )
+    .await;
+    let mcp = hosts.mcp().await;
+    // Each start on mini and here waits for a permit the test never gives.
+    let _mini_gate = hosts.daemon(Some("mini")).backend.gate_starts();
+    let _local_gate = hosts.daemon(None).backend.gate_starts();
+
+    let mut started = Vec::new();
+    for (host, device) in [(json!("mini"), "Slow"), (Value::Null, "Here")] {
+        mcp.ok(
+            "command_run",
+            json!({ "command": "device.create", "host": host, "params": { "name": device, "image": "35" } }),
+        )
+        .await;
+        let pending = mcp
+            .ok(
+                "command_run",
+                json!({ "command": "device.start", "host": host, "params": { "device": device }, "timeout_s": 1 }),
+            )
+            .await;
+        assert_eq!(pending["pending"], true, "{pending}");
+        assert_eq!(pending["host"], host, "{pending}");
+        started.push((pending["job"]["id"].as_str().unwrap().to_owned(), host));
+    }
+    let (mini_job, local_job) = (started[0].clone(), started[1].clone());
+    // lab is connected once, with no jobs.
+    mcp.ok("command_list", json!({ "host": "lab" })).await;
+
+    let all = mcp.ok("jobs_list", json!({})).await;
+    let jobs = listed_jobs(&all);
+    assert!(jobs.contains(&mini_job), "{all}");
+    assert!(jobs.contains(&local_job), "{all}");
+    assert_eq!(all["unreachable"], json!([]), "{all}");
+    assert_eq!(
+        listed_jobs(&mcp.ok("jobs_list", json!({ "host": "mini" })).await),
+        std::slice::from_ref(&mini_job)
+    );
+    assert_eq!(
+        listed_jobs(&mcp.ok("jobs_list", json!({ "host": "local" })).await),
+        std::slice::from_ref(&local_job)
+    );
+
+    // Each job is cancelled where it runs: mini's as recorded, this
+    // machine's by default.
+    for (job, host) in [&mini_job, &local_job] {
+        mcp.ok("jobs_cancel", json!({ "job": job })).await;
+        let on = if host.is_null() {
+            json!("local")
+        } else {
+            host.clone()
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let list = mcp
+                    .ok("jobs_list", json!({ "host": on, "all": true }))
+                    .await;
+                let state = list["jobs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|j| j["id"] == json!(job))
+                    .map(|j| j["state"].clone());
+                if state == Some(json!("cancelled")) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{job} cancelled on {on}"));
+    }
+    let e = mcp
+        .err("jobs_cancel", json!({ "job": mini_job.0, "host": "any" }))
+        .await;
+    assert_eq!(e["code"], "usage", "{e}");
+
+    // A connected host that breaks is unreachable; the others still answer.
+    hosts.break_host("lab");
+    hosts.kill_ssh("lab");
+    let all = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let all = mcp.ok("jobs_list", json!({ "all": true })).await;
+            if all["unreachable"].as_array().is_some_and(|u| !u.is_empty()) {
+                break all;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("lab unreachable within 60 s");
+    let unreachable = all["unreachable"].as_array().unwrap();
+    assert_eq!(unreachable.len(), 1, "{all}");
+    assert_eq!(unreachable[0]["host"], "lab", "{all}");
+    assert!(unreachable[0]["error"]["code"].is_string(), "{all}");
+    let jobs = listed_jobs(&all);
+    assert!(jobs.iter().any(|j| j.0 == mini_job.0), "{all}");
+    assert!(jobs.iter().any(|j| j.0 == local_job.0), "{all}");
+    let e = mcp.err("jobs_list", json!({ "host": "lab" })).await;
+    assert_eq!(e["data"]["host"], "lab", "{e}");
+
+    drop(mcp);
+    hosts.stop().await;
+}
