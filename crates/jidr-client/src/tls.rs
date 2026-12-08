@@ -132,10 +132,12 @@ pub(crate) fn reason(e: &JidrError) -> Option<&str> {
     e.data.as_ref().and_then(|d| d["reason"].as_str())
 }
 
-/// Whether reconnecting can't fix `e`: the server's key changed, or this
-/// client's key isn't paired any more.
+/// Whether reconnecting can't fix `e`: the server's key changed, this
+/// client's key isn't paired any more, or the server is too old or another
+/// release (as over `ssh`).
 pub(crate) fn is_permanent(e: &JidrError) -> bool {
-    e.data.as_ref().and_then(|d| d["tls"].as_str()) == Some("pin_mismatch")
+    e.code == ErrorCode::DaemonStale
+        || e.data.as_ref().and_then(|d| d["tls"].as_str()) == Some("pin_mismatch")
         || (e.code == ErrorCode::Usage && reason(e) == Some("not_paired"))
 }
 
@@ -153,5 +155,13 @@ mod tests {
         let refused = JidrError::usage("refused").with_data(json!({ "reason": "pair_refused" }));
         assert!(!is_permanent(&refused));
         assert!(!is_permanent(&JidrError::unexpected("connection lost")));
+    }
+
+    /// CR-3: a server on another protocol isn't redialled forever.
+    #[test]
+    fn a_stale_server_is_permanent() {
+        let stale = JidrError::new(ErrorCode::DaemonStale, "the server speaks protocol 0.2")
+            .with_data(json!({ "remote": true }));
+        assert!(is_permanent(&stale));
     }
 }

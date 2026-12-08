@@ -938,6 +938,12 @@ const PAIR_CLIENT: &str = "pair";
 /// the host. Nothing is saved on any failure. A wrong, used or expired token
 /// is `usage` with `details.reason: "pair_refused"`; TLS failures are as in
 /// [`Client::connect_host`]. Never puts the token's secret in an error.
+///
+/// When the server already trusts this install's key (`pair` answers
+/// `details.reason: "already_paired"`), that is success: the handshake has
+/// checked the server's key against the token's pin, so it goes on to
+/// `hello` and saves the host, and the token stays unused until it expires.
+/// A pairing whose `hello` or save failed can therefore just be run again.
 pub async fn pair_host(
     paths: &JidrPaths,
     name: &str,
@@ -963,18 +969,18 @@ pub async fn pair_host(
     if let Some(client_name) = client_name {
         params["name"] = json!(client_name);
     }
-    exchange(&mut r, &mut w, 1, PAIR_METHOD, params, &events)
-        .await
-        .map_err(|e| {
-            if tls::reason(&e) == Some("pair_refused") {
-                JidrError::usage(
-                    "the token was wrong, used or expired; get a new one with `jidr server pair` on the server",
-                )
-                .with_data(json!({ "reason": "pair_refused" }))
-            } else {
-                e
-            }
-        })?;
+    match exchange(&mut r, &mut w, 1, PAIR_METHOD, params, &events).await {
+        Ok(_) => {}
+        // Paired before: the server trusts this key and keeps its name.
+        Err(e) if tls::reason(&e) == Some("already_paired") => {}
+        Err(e) if tls::reason(&e) == Some("pair_refused") => {
+            return Err(JidrError::usage(
+                "the token was wrong, used or expired; get a new one with `jidr server pair` on the server",
+            )
+            .with_data(json!({ "reason": "pair_refused" })));
+        }
+        Err(e) => return Err(e),
+    }
     let params = hello_params(PAIR_CLIENT, true);
     let hello = exchange(&mut r, &mut w, 2, "hello", params, &events).await?;
     let hello: HelloResult =
