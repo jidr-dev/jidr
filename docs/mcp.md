@@ -103,6 +103,8 @@ By default an agent can read, interact, start and stop. Commands flagged destruc
 - the device is **agent-owned**: devices an agent creates through `command_run device.create` are agent-owned automatically, and a person can mark one with `jidr device edit <name> --agent-owned true`; or
 - the server runs as `jidr mcp --allow-destructive`.
 
+`server.*` commands (the TLS listener and pairing of a server, D57) are refused without `--allow-destructive`, agent-owned device or not, so an agent can't open the listener or mint pairing tokens.
+
 Refusals carry `data.policy = "D5"`. Connection-level protocol methods (`hello`, `events.subscribe`, `logcat.follow`, `daemon.shutdown`) aren't callable through MCP.
 
 ## Measured latency (not gated)

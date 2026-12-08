@@ -268,3 +268,172 @@ async fn a_daemon_that_is_not_a_server_does_not_listen() {
     assert!(!paths(tmp.path()).server_key_file().exists());
     d.stop().await;
 }
+
+async fn local(d: &TestDaemon) -> Conn {
+    let mut c = Conn::open(&d.paths.endpoint()).await;
+    c.ok(
+        "hello",
+        json!({ "version": jidr_daemon::VERSION, "client": "t" }),
+    )
+    .await;
+    c
+}
+
+fn listen_file(root: &Path) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(paths(root).listen_file()).unwrap()).unwrap()
+}
+
+/// `server.listen {}` once the listener accepts again.
+async fn listening_again(c: &mut Conn) -> Value {
+    for _ in 0..500 {
+        let r = c.ok("server.listen", json!({})).await;
+        if r["listening"] == true {
+            return r;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the listener didn't come back");
+}
+
+#[tokio::test]
+async fn server_listen_binds_shows_in_status_and_turns_off() {
+    let tmp = tempfile::tempdir().unwrap();
+    let key = KeyPair::generate().unwrap();
+    TestDaemon::trust(tmp.path(), &key.pin(), "laptop").unwrap();
+    let d = TestDaemon::start_in_server_mode(tmp.path()).await.unwrap();
+    let mut c = local(&d).await;
+
+    // Off until an address is set.
+    let r = c.ok("server.listen", json!({})).await;
+    assert_eq!(
+        r,
+        json!({ "listening": false, "addr": null, "pin": null }),
+        "{r}"
+    );
+    assert_eq!(
+        c.ok("daemon.status", json!({})).await["listen"],
+        json!(null)
+    );
+
+    // Port 0 answers the real port and the server key's pin.
+    let r = c
+        .ok("server.listen", json!({ "addr": "127.0.0.1:0" }))
+        .await;
+    assert_eq!(r["listening"], true, "{r}");
+    let addr: SocketAddr = r["addr"].as_str().unwrap().parse().unwrap();
+    assert_ne!(addr.port(), 0, "{r}");
+    let pin = KeyPair::load_or_create(&paths(tmp.path()).server_key_file())
+        .unwrap()
+        .pin();
+    assert_eq!(r["pin"], pin.to_string(), "{r}");
+    assert_eq!(
+        c.ok("daemon.status", json!({})).await["listen"],
+        json!({ "addr": addr.to_string(), "pin": pin.to_string() })
+    );
+    // `listen.json` keeps the address asked for.
+    assert_eq!(listen_file(tmp.path()), json!({ "addr": "127.0.0.1:0" }));
+
+    // A paired client connects; it can't change the listener.
+    let mut tls = tls_conn(addr, &key, pin).await;
+    tls.ok("hello", hello()).await;
+    let e = tls.err("server.listen", json!({ "off": true })).await;
+    assert_eq!(e["data"]["code"], "usage", "{e}");
+    assert!(e["message"].as_str().unwrap().contains("remote"), "{e}");
+
+    // Bad params are `usage`.
+    for params in [
+        json!({ "addr": "127.0.0.1:0", "off": true }),
+        json!({ "addr": "localhost:7444" }),
+    ] {
+        let e = c.err("server.listen", params.clone()).await;
+        assert_eq!(e["data"]["code"], "usage", "{params}: {e}");
+    }
+    // A bind error is `usage` with the OS message; `listen.json` is
+    // unchanged and its listener comes back.
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken_addr = taken.local_addr().unwrap();
+    let e = c
+        .err("server.listen", json!({ "addr": taken_addr.to_string() }))
+        .await;
+    assert_eq!(e["data"]["code"], "usage", "{e}");
+    assert!(
+        e["message"].as_str().unwrap().contains("cannot listen"),
+        "{e}"
+    );
+    drop(taken);
+    assert_eq!(listen_file(tmp.path()), json!({ "addr": "127.0.0.1:0" }));
+    let r = listening_again(&mut c).await;
+    let addr: SocketAddr = r["addr"].as_str().unwrap().parse().unwrap();
+
+    // Off: no new connections, the open one stays.
+    let r = c.ok("server.listen", json!({ "off": true })).await;
+    assert_eq!(
+        r,
+        json!({ "listening": false, "addr": null, "pin": null }),
+        "{r}"
+    );
+    assert_eq!(
+        c.ok("daemon.status", json!({})).await["listen"],
+        json!(null)
+    );
+    assert_eq!(listen_file(tmp.path()), json!({ "addr": null }));
+    assert!(TcpStream::connect(addr).await.is_err());
+    tls.ok("daemon.status", json!({})).await;
+    d.stop().await;
+}
+
+#[tokio::test]
+async fn server_listen_comes_back_after_a_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let addr = reserve_addr();
+    let d = TestDaemon::start_in_server_mode(tmp.path()).await.unwrap();
+    let r = local(&d)
+        .await
+        .ok("server.listen", json!({ "addr": addr.to_string() }))
+        .await;
+    assert_eq!(r["addr"], addr.to_string(), "{r}");
+    d.stop().await;
+    assert!(TcpStream::connect(addr).await.is_err());
+
+    let d = TestDaemon::start_in_server_mode(tmp.path()).await.unwrap();
+    let pin = server_pin(tmp.path(), addr).await;
+    let r = listening_again(&mut local(&d).await).await;
+    assert_eq!(
+        r,
+        json!({ "listening": true, "addr": addr.to_string(), "pin": pin.to_string() }),
+        "{r}"
+    );
+    d.stop().await;
+}
+
+#[tokio::test]
+async fn server_listen_is_usage_on_a_plain_daemon_and_over_dial() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = TestDaemon::start(tmp.path()).await.unwrap();
+    let e = local(&d)
+        .await
+        .err("server.listen", json!({ "addr": "127.0.0.1:0" }))
+        .await;
+    assert_eq!(e["data"]["code"], "usage", "{e}");
+    assert!(
+        e["message"]
+            .as_str()
+            .unwrap()
+            .contains("jidr server install"),
+        "{e}"
+    );
+    d.stop().await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let d = TestDaemon::start_in_server_mode(tmp.path()).await.unwrap();
+    let mut c = Conn::open(&d.paths.endpoint()).await;
+    c.send_raw(DIAL).await;
+    c.ok("hello", hello()).await;
+    let e = c
+        .err("server.listen", json!({ "addr": "127.0.0.1:0" }))
+        .await;
+    assert_eq!(e["data"]["code"], "usage", "{e}");
+    assert!(e["message"].as_str().unwrap().contains("remote"), "{e}");
+    assert!(!paths(tmp.path()).listen_file().exists());
+    d.stop().await;
+}

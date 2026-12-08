@@ -20,6 +20,7 @@ pub(crate) mod pty;
 pub mod registry;
 pub use jidr_core::rpc;
 pub mod server;
+pub mod server_provider;
 pub mod sim_runner;
 pub mod simulator;
 pub mod state;
@@ -150,6 +151,7 @@ impl DaemonBuilder {
             state.clone(),
             self.server,
             remote_clients.clone(),
+            tls.clone(),
         ));
         registry.register(core)?;
         registry.register(Arc::new(jobs::JobsProvider::new(jobs.clone())))?;
@@ -158,6 +160,10 @@ impl DaemonBuilder {
         registry.register(Arc::new(simulator::SimulatorProvider::new(state.clone())))?;
         registry.register(Arc::new(sync::SyncProvider::new(state.clone())))?;
         registry.register(Arc::new(transfers::TransfersProvider::new(state.clone())))?;
+        registry.register(Arc::new(server_provider::ServerProvider::new(
+            tls.clone(),
+            self.server,
+        )))?;
         for p in self.providers {
             registry.register(p)?;
         }

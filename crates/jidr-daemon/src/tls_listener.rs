@@ -7,6 +7,9 @@
 //! `dial` one. A key that isn't in `<data>/tls/clients.json` is unpaired: it
 //! keeps its handshake slot, has a short time to pair and small lines, and its
 //! first request is answered with `not_paired` and closes the connection.
+//!
+//! `server.listen` (in [`crate::server_provider`]) moves, starts or stops it
+//! while the daemon runs; open connections stay when it stops.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -55,15 +58,25 @@ impl Default for TlsLimits {
     }
 }
 
+/// The bound address and the server key's pin, while the listener accepts.
+type Bound = Arc<Mutex<Option<(SocketAddr, Pin)>>>;
+
 /// The daemon's TLS listener: started by [`Daemon::serve`] on a server
-/// daemon whose `listen.json` holds an address, stopped when serving ends.
+/// daemon whose `listen.json` holds an address, moved or stopped by
+/// `server.listen`, stopped when serving ends.
 #[derive(Debug)]
-pub(crate) struct TlsListener {
+pub struct TlsListener {
     listen_file: PathBuf,
     key_file: PathBuf,
     pub(crate) limits: TlsLimits,
     pub(crate) paired: PairedClients,
     task: Mutex<Option<JoinHandle<()>>>,
+    bound: Bound,
+    /// The serving daemon, set by [`start`](Self::start): accepted
+    /// connections are handed to it.
+    daemon: Mutex<Weak<Daemon>>,
+    /// One `server.listen` change at a time.
+    changes: tokio::sync::Mutex<()>,
 }
 
 impl TlsListener {
@@ -74,13 +87,21 @@ impl TlsListener {
             limits,
             paired: PairedClients::load(&paths.paired_clients_file()),
             task: Mutex::new(None),
+            bound: Arc::new(Mutex::new(None)),
+            daemon: Mutex::new(Weak::new()),
+            changes: tokio::sync::Mutex::new(()),
         }
     }
 
-    /// Starts listening at the address in `listen.json`, if it holds one.
-    /// Errors are logged and retried, never returned: the daemon serves its
-    /// socket either way.
+    /// Remembers the serving daemon, then starts listening at the address in
+    /// `listen.json`, if it holds one. Errors are logged and retried, never
+    /// returned: the daemon serves its socket either way.
     pub(crate) fn start(&self, daemon: &Arc<Daemon>) {
+        *self.daemon.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(daemon);
+        self.start_from_file(daemon);
+    }
+
+    fn start_from_file(&self, daemon: &Arc<Daemon>) {
         let Some(addr) = read_listen_file(&self.listen_file) else {
             return;
         };
@@ -91,13 +112,17 @@ impl TlsListener {
             );
             return;
         }
-        let task = tokio::spawn(run(
+        self.set_task(tokio::spawn(run(
             Arc::downgrade(daemon),
             addr,
             self.key_file.clone(),
             self.limits.clone(),
             daemon.closing.subscribe(),
-        ));
+            self.bound.clone(),
+        )));
+    }
+
+    fn set_task(&self, task: JoinHandle<()>) {
         if let Some(old) = self
             .task
             .lock()
@@ -108,8 +133,8 @@ impl TlsListener {
         }
     }
 
-    /// Stops accepting and frees the address. Accepted connections end with
-    /// the daemon's `closing`.
+    /// Stops accepting and frees the address. Accepted connections stay;
+    /// they end with the daemon's `closing`.
     pub(crate) async fn stop(&self) {
         let task = self
             .task
@@ -120,13 +145,88 @@ impl TlsListener {
             task.abort();
             let _ = task.await;
         }
+        *self.bound.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// The bound address and the server key's pin, while accepting.
+    pub(crate) fn listening(&self) -> Option<(SocketAddr, Pin)> {
+        *self.bound.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The address in `listen.json`: the one the daemon keeps trying while
+    /// it can't bind it.
+    pub(crate) fn requested(&self) -> Option<SocketAddr> {
+        read_listen_file(&self.listen_file)
+    }
+
+    /// `server.listen {addr}`: stops the current listener, binds `addr` now
+    /// and saves it in `listen.json`. On an error (`usage` with the OS
+    /// message for a bind error) `listen.json` is unchanged and the listener
+    /// it names starts again.
+    pub(crate) async fn listen(&self, addr: SocketAddr) -> JidrResult<(SocketAddr, Pin)> {
+        let _change = self.changes.lock().await;
+        let daemon = self
+            .daemon
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade()
+            .ok_or_else(|| JidrError::unexpected("the daemon isn't serving"))?;
+        self.stop().await;
+        let bound = async {
+            let (listener, acceptor, pin) = bind(&self.key_file, addr).await?;
+            let local = listener
+                .local_addr()
+                .map_err(|e| JidrError::unexpected(format!("TLS listener on {addr}: {e}")))?;
+            write_listen_file(&self.listen_file, Some(addr))?;
+            Ok::<_, JidrError>((listener, acceptor, local, pin))
+        }
+        .await;
+        let (listener, acceptor, local, pin) = match bound {
+            Ok(b) => b,
+            Err(e) => {
+                self.start_from_file(&daemon);
+                return Err(e);
+            }
+        };
+        tracing::info!(addr = %local, "TLS listener on");
+        *self.bound.lock().unwrap_or_else(PoisonError::into_inner) = Some((local, pin));
+        self.set_task(tokio::spawn(accept_loop(
+            Arc::downgrade(&daemon),
+            listener,
+            acceptor,
+            self.limits.clone(),
+            daemon.closing.subscribe(),
+        )));
+        Ok((local, pin))
+    }
+
+    /// `server.listen {off: true}`: stops accepting (open connections stay)
+    /// and clears `listen.json`, so the listener stays off after a restart.
+    pub(crate) async fn off(&self) -> JidrResult<()> {
+        let _change = self.changes.lock().await;
+        self.stop().await;
+        write_listen_file(&self.listen_file, None)?;
+        tracing::info!("TLS listener off");
+        Ok(())
     }
 }
 
 /// `listen.json`: `{"addr": "ip:port"}`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct ListenFile {
     addr: Option<SocketAddr>,
+}
+
+/// Saves `addr` (`null` for none) in `listen.json`, through a temp file.
+fn write_listen_file(path: &Path, addr: Option<SocketAddr>) -> JidrResult<()> {
+    let text = serde_json::to_string(&ListenFile { addr })
+        .ctx(ErrorCode::Unexpected, "writing listen.json")?;
+    let tmp = path.with_extension("json.tmp");
+    path.parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(&tmp, text))
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .map_err(|e| JidrError::unexpected(format!("writing {}: {e}", path.display())))
 }
 
 /// The address in `listen.json`: `None` when the file is missing, says
@@ -157,8 +257,9 @@ async fn run(
     key_file: PathBuf,
     limits: TlsLimits,
     mut closing: watch::Receiver<bool>,
+    bound: Bound,
 ) {
-    let (listener, acceptor) = loop {
+    let (listener, acceptor, pin) = loop {
         match bind(&key_file, addr).await {
             Ok(bound) => break bound,
             Err(e) => {
@@ -174,7 +275,20 @@ async fn run(
             }
         }
     };
-    tracing::info!(%addr, "TLS listener on");
+    let local = listener.local_addr().unwrap_or(addr);
+    tracing::info!(addr = %local, "TLS listener on");
+    *bound.lock().unwrap_or_else(PoisonError::into_inner) = Some((local, pin));
+    accept_loop(daemon, listener, acceptor, limits, closing).await;
+}
+
+/// Accepts connections until the daemon closes or the task is aborted.
+async fn accept_loop(
+    daemon: Weak<Daemon>,
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    limits: TlsLimits,
+    mut closing: watch::Receiver<bool>,
+) {
     let permits = Arc::new(Semaphore::new(limits.handshakes));
     loop {
         // A slot first: past the limit, new connections wait in the kernel's
@@ -204,7 +318,7 @@ async fn run(
 }
 
 /// Loads or creates the server key and binds `addr`.
-async fn bind(key_file: &Path, addr: SocketAddr) -> JidrResult<(TcpListener, TlsAcceptor)> {
+async fn bind(key_file: &Path, addr: SocketAddr) -> JidrResult<(TcpListener, TlsAcceptor, Pin)> {
     let path = key_file.to_path_buf();
     let key = tokio::task::spawn_blocking(move || KeyPair::load_or_create(&path))
         .await
@@ -213,7 +327,7 @@ async fn bind(key_file: &Path, addr: SocketAddr) -> JidrResult<(TcpListener, Tls
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|e| JidrError::usage(format!("cannot listen on {addr}: {e}")))?;
-    Ok((listener, TlsAcceptor::from(config)))
+    Ok((listener, TlsAcceptor::from(config), key.pin()))
 }
 
 /// One connection: the handshake under its timeout, then the protocol.
