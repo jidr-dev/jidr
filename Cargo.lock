@@ -3060,6 +3060,7 @@ dependencies = [
  "jidr-core",
  "jidr-daemon",
  "jidr-testkit",
+ "jidr-tls",
  "serde",
  "serde_json",
  "sha2",

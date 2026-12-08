@@ -1,7 +1,8 @@
-//! `hosts.json`, host/device names and `Client::require_command` (D53).
+//! `hosts.json`, host targets (D53, D57), host/device names and
+//! `Client::require_command` (D53).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use jidr_client::hosts::{Hosts, SshTarget};
+use jidr_client::hosts::{Hosts, SshTarget, Target};
 use jidr_client::resolve::Resolved;
 use jidr_client::{Client, first_release};
 use jidr_core::{ErrorCode, JidrPaths};
@@ -94,6 +95,138 @@ fn ssh_targets_parse() {
     assert_eq!(t.destination(), "ubuntu@10.0.0.7");
     let t = SshTarget::parse("ssh://mini").unwrap();
     assert_eq!((t.user, t.port), (None, None));
+}
+
+#[test]
+fn host_targets_parse() {
+    let tls = |host: &str, port| Target::Tls {
+        host: host.to_owned(),
+        port,
+    };
+    assert_eq!(
+        Target::parse("ssh://ubuntu@10.0.0.7:2222").unwrap(),
+        Target::Ssh(SshTarget::parse("ssh://ubuntu@10.0.0.7:2222").unwrap())
+    );
+    for (url, want) in [
+        ("jidr://mini.local:7445", tls("mini.local", 7445)),
+        ("jidr://10.0.0.7:1", tls("10.0.0.7", 1)),
+        ("jidr://mini", tls("mini", 7444)),
+        ("jidr://[::1]:7444", tls("::1", 7444)),
+        ("jidr://[fe80::1]", tls("fe80::1", 7444)),
+    ] {
+        assert_eq!(Target::parse(url).unwrap(), want, "{url}");
+    }
+    for bad in [
+        "jidr://",
+        "jidr://:7444",
+        "jidr://mini:",
+        "jidr://mini:0",
+        "jidr://mini:99999",
+        "jidr://mini:abc",
+        "jidr://::1:7444",
+        "jidr://[::1",
+        "jidr://[mini]:7444",
+        "jidr://[::1]7444",
+        "jidr://[::1]:",
+        "jidr://me@mini",
+        "jidr://mini/path",
+        "jidr://mini:7444/",
+        "jidr://-x",
+        "http://mini",
+        "mini:7444",
+    ] {
+        let e = Target::parse(bad).unwrap_err();
+        assert_eq!(e.code, ErrorCode::Usage, "{bad}");
+    }
+}
+
+#[test]
+fn a_phase_1_file_loads_and_saves_unchanged() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = paths(&tmp);
+    std::fs::create_dir_all(&p.data).unwrap();
+    let text = r#"{"hosts":[
+        {"name":"mini","url":"ssh://me@mini.local","added_at":"2026-01-01T00:00:00Z"},
+        {"name":"aws","url":"ssh://ubuntu@10.0.0.7:2222","added_at":"2026-01-02T00:00:00Z"}]}"#;
+    std::fs::write(p.hosts_file(), text).unwrap();
+    let hosts = Hosts::load(&p).unwrap();
+    assert!(hosts.list().iter().all(|h| h.pin.is_none()));
+    assert!(matches!(
+        hosts.get("aws").unwrap().target().unwrap(),
+        Target::Ssh(_)
+    ));
+    hosts.save(&p).unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(p.hosts_file()).unwrap()).unwrap();
+    let before: serde_json::Value = serde_json::from_str(text).unwrap();
+    assert_eq!(saved, before, "no `pin` key is written for ssh:// hosts");
+}
+
+#[test]
+fn a_jidr_host_needs_a_valid_pin() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = paths(&tmp);
+    std::fs::create_dir_all(&p.data).unwrap();
+    let pin = format!("sha256:{}", "ab".repeat(32));
+    let entry = |pin: Option<&str>| {
+        let mut h = serde_json::json!({
+            "name": "lab", "url": "jidr://10.0.0.7:7444", "added_at": "2026-01-01T00:00:00Z"
+        });
+        if let Some(pin) = pin {
+            h["pin"] = pin.into();
+        }
+        serde_json::json!({ "hosts": [h] }).to_string()
+    };
+    for bad in [
+        None,
+        Some(""),
+        Some("ab"),
+        Some("sha256:abc"),
+        Some(&*format!("sha1:{}", "ab".repeat(32))),
+    ] {
+        let text = entry(bad);
+        std::fs::write(p.hosts_file(), &text).unwrap();
+        let e = Hosts::load(&p).unwrap_err();
+        assert_eq!(e.code, ErrorCode::Usage, "{text}");
+        assert_eq!(std::fs::read_to_string(p.hosts_file()).unwrap(), text);
+    }
+
+    std::fs::write(p.hosts_file(), entry(Some(&pin))).unwrap();
+    let hosts = Hosts::load(&p).unwrap();
+    let lab = hosts.get("lab").unwrap();
+    assert_eq!(lab.pin.as_deref(), Some(pin.as_str()));
+    assert_eq!(
+        lab.target().unwrap(),
+        Target::Tls {
+            host: "10.0.0.7".into(),
+            port: 7444
+        }
+    );
+
+    // `add` takes no pin, so it can't save a jidr:// host.
+    let mut h = Hosts::default();
+    assert_eq!(
+        h.add("lab", "jidr://10.0.0.7:7444").unwrap_err().code,
+        ErrorCode::Usage
+    );
+    assert!(h.list().is_empty());
+}
+
+#[tokio::test]
+async fn connect_host_refuses_jidr_hosts_for_now() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = paths(&tmp);
+    std::fs::create_dir_all(&p.data).unwrap();
+    let text = serde_json::json!({ "hosts": [{
+        "name": "lab",
+        "url": "jidr://127.0.0.1:7444",
+        "added_at": "2026-01-01T00:00:00Z",
+        "pin": format!("sha256:{}", "ab".repeat(32)),
+    }]});
+    std::fs::write(p.hosts_file(), text.to_string()).unwrap();
+    let e = Client::connect_host(&p, "lab", "test").await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::Usage);
+    assert!(e.message.contains("jidr://"), "{}", e.message);
 }
 
 #[test]
