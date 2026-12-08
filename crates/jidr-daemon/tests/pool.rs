@@ -405,6 +405,9 @@ async fn base_list_expected_mb_is_the_sources_measured_footprint() {
     h.daemon.state().sample_footprints().await;
     // Stopping records the run's peak as the source's footprint.
     c.ok("device.stop", json!({ "device": "Src" })).await;
+    // `base.create` needs a running source, and copies the footprint the
+    // source's last finished run recorded.
+    c.run("device.start", json!({ "device": "Src" })).await;
     c.run(
         "base.create",
         json!({ "from_device": "Src", "name": "Base" }),
