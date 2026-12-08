@@ -4,6 +4,7 @@
 //! uploads the file into `<data>/transfers/` and names the result. Layout:
 //!
 //! - `<hash>.part`: an unfinished upload, grown by `transfer.write`;
+//! - `<id>.part`: an unfinished `transfer.put`, named after its upload id;
 //! - `<hash>/<name>`: a finished upload, the `path` the commands take;
 //! - `sync/<id>/`: a remote sync's staging folder (D53), which the sync
 //!   provider owns: not expired, not listed, deleted in only by the
@@ -12,6 +13,12 @@
 //! The hash names the content, so a second upload of a known hash is
 //! answered with `offset == size`, and an upload that was cut resumes from
 //! the length of its `.part` file, even after a daemon restart.
+//!
+//! `transfer.put` uploads into a remote sync's staging folder at a relative
+//! path. Its `.part` stays in the folder's root, so the sync's watcher never
+//! sees a half-written file, and `finish` places the file in one rename (a
+//! hard link, or a copy, to a temporary name in the root first). The content
+//! is also kept in `<hash>/<name>`, so a later put of it is placed at once.
 //!
 //! `transfer.*` is safe on local connections too: nothing here touches a
 //! path outside the folder, and `read`/`delete` refuse one after resolving
@@ -62,8 +69,21 @@ pub struct UploadParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct PutParams {
+    /// The remote sync whose staging folder gets the file (its full id).
+    pub sync: Uuid,
+    /// Where in the staging folder: a relative path with `/` separators.
+    pub path: String,
+    /// The file's size in bytes.
+    pub size: u64,
+    /// The file's SHA-256, 64 hex characters.
+    pub sha256: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct WriteParams {
-    /// The upload id from `transfer.upload`.
+    /// The upload id from `transfer.upload` or `transfer.put`.
     pub id: Uuid,
     /// Where this chunk starts; it must equal the bytes stored so far.
     pub offset: u64,
@@ -74,7 +94,7 @@ pub struct WriteParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FinishParams {
-    /// The upload id from `transfer.upload`.
+    /// The upload id from `transfer.upload` or `transfer.put`.
     pub id: Uuid,
 }
 
@@ -109,23 +129,71 @@ struct Upload {
     conn: u64,
     hash: String,
     size: u64,
-    /// Where the finished file goes.
+    /// Where the finished content is kept: `<hash>/<name>`.
     path: PathBuf,
     part: PathBuf,
-    /// The content was already in the folder: nothing to write.
+    /// The content was already in the folder: nothing to write (a put's
+    /// file is already in place).
     done: bool,
+    /// A `transfer.put`: the staging file it ends as.
+    place: Option<Place>,
+}
+
+/// Where a `transfer.put` puts its file: `dest`, in sync `sync`'s staging
+/// folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Place {
+    sync: Uuid,
+    dest: PathBuf,
 }
 
 impl Upload {
+    /// An upload not opened yet (no id or part): of `size` bytes hashing to
+    /// `hash`, kept at `path` and, for a put, placed at `place`. `done`: the
+    /// content is already there, nothing is to be written.
+    fn new(
+        conn: u64,
+        hash: String,
+        size: u64,
+        path: PathBuf,
+        place: Option<Place>,
+        done: bool,
+    ) -> Self {
+        Self {
+            id: Uuid::nil(),
+            conn,
+            hash,
+            size,
+            path,
+            part: PathBuf::new(),
+            done,
+            place,
+        }
+    }
+
+    /// The file the client gets: the staging file of a put.
+    fn target(&self) -> &Path {
+        self.place.as_ref().map_or(&self.path, |p| &p.dest)
+    }
+
     /// The file it stands for is still on disk.
     fn alive(&self) -> bool {
         if self.done {
-            self.path.is_file()
+            self.target().is_file()
         } else {
             self.part.is_file()
         }
     }
+
+    /// Counts against the connection's open uploads: all but a put that
+    /// was placed at once.
+    fn holds(&self) -> bool {
+        !(self.done && self.place.is_some())
+    }
 }
+
+/// The longest `transfer.put` path, in bytes.
+const MAX_PUT_PATH: usize = 4096;
 
 struct Folder {
     dir: PathBuf,
@@ -191,6 +259,93 @@ fn is_one_component(name: &str) -> bool {
         (parts.next(), parts.next()),
         (Some(Component::Normal(n)), None) if n == std::ffi::OsStr::new(name)
     )
+}
+
+/// A name Windows keeps for a device (`CON`, `NUL`, `COM1`, … with any
+/// extension) or would silently change (a trailing dot or space).
+fn windows_reserved(name: &str) -> bool {
+    if name.ends_with(['.', ' ']) {
+        return true;
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end()
+        .to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|n| n.len() == 1 && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// A `transfer.put` path: relative, `/` between parts, each part a name
+/// `transfer.upload` would take that every OS can hold. Returns it as a
+/// relative path.
+fn check_put_path(path: &str) -> JidrResult<PathBuf> {
+    let bad = |why: String| {
+        Err(JidrError::usage(format!(
+            "path must be relative, with / between its parts ({why}), not {path:?}"
+        )))
+    };
+    if path.is_empty() {
+        return bad("it is empty".into());
+    }
+    if path.len() > MAX_PUT_PATH {
+        return bad(format!("at most {MAX_PUT_PATH} bytes"));
+    }
+    if path.starts_with('/') {
+        return bad("not absolute".into());
+    }
+    let mut rel = PathBuf::new();
+    for part in path.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return bad("no empty, . or .. parts".into());
+        }
+        if check_name(part).is_err() || windows_reserved(part) {
+            return bad(format!("{part:?} isn't a file name every OS takes"));
+        }
+        rel.push(part);
+    }
+    Ok(rel)
+}
+
+/// Renames `from` over `to`. Where a rename can't replace a file (Windows,
+/// when another process has it open), `to` is removed first and the rename
+/// tried once more.
+fn replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::rename(from, to).or_else(|_| {
+        let _ = fs::remove_file(to);
+        fs::rename(from, to)
+    })
+}
+
+/// `parent`'s nearest existing ancestor, resolved, is inside `folder` (a
+/// resolved staging folder): a link there can't lead out of it.
+fn stays_in(folder: &Path, parent: &Path) -> bool {
+    parent
+        .ancestors()
+        .find_map(|a| fs::canonicalize(a).ok())
+        .is_some_and(|real| real.starts_with(folder))
+}
+
+fn no_sync(sync: Uuid) -> JidrError {
+    JidrError::not_found(format!(
+        "no remote sync {sync} (it may have ended); start one with file.sync.start"
+    ))
+}
+
+/// Sync `sync`'s staging folder, if connection `conn` started it: an
+/// unknown (or ended) sync is `not_found`, another connection's `usage`.
+fn own_staging(staging: &Staging, conn: u64, sync: Uuid) -> JidrResult<PathBuf> {
+    let staged = staging.get(sync).ok_or_else(|| no_sync(sync))?;
+    if staged.connection != conn {
+        return Err(JidrError::usage(format!(
+            "remote sync {sync} belongs to another connection; only the connection that started it can put files in it"
+        )));
+    }
+    Ok(staged.folder)
 }
 
 fn check_hash(hash: &str) -> JidrResult<String> {
@@ -442,87 +597,130 @@ impl Folder {
         let hash = check_hash(&p.sha256)?;
         create_dir(&self.dir).map_err(|e| io("creating the transfers folder", e))?;
         let path = self.dir.join(&hash).join(&p.name);
-        let part = self.dir.join(format!("{hash}.part"));
         // Hashed before the table is locked: it can take a while.
         let known = self.known(&hash, &path, p.size);
+        if known {
+            touch(&path);
+        }
+        self.open(max, Upload::new(conn, hash, p.size, path, None, known))
+    }
+
+    /// `transfer.put`: an upload into sync `p.sync`'s staging folder, which
+    /// connection `conn` must own. Known content is placed at once.
+    fn put(&self, conn: u64, max: u64, staging: &Staging, p: PutParams) -> JidrResult<Value> {
+        let rel = check_put_path(&p.path)?;
+        let hash = check_hash(&p.sha256)?;
+        let folder = own_staging(staging, conn, p.sync)?;
+        create_dir(&self.dir).map_err(|e| io("creating the transfers folder", e))?;
+        let name = rel.file_name().unwrap_or(rel.as_os_str());
+        let path = self.dir.join(&hash).join(name);
+        let place = Place {
+            sync: p.sync,
+            dest: folder.join(&rel),
+        };
+        // Hashed before the table is locked: it can take a while.
+        let known = match self.find_known(&hash, &path, p.size) {
+            Some(src) => {
+                touch(&src);
+                self.place(staging, conn, &src, &place)?;
+                true
+            }
+            None => false,
+        };
+        self.open(
+            max,
+            Upload::new(conn, hash, p.size, path, Some(place), known),
+        )
+    }
+
+    /// Opens `up` (from [`Upload::new`]), or finds the same upload again:
+    /// gives it its id and part, checks the limits and answers
+    /// `{id, path, chunk_size, offset}`.
+    fn open(&self, max: u64, mut up: Upload) -> JidrResult<Value> {
         let mut ups = lock(&self.uploads);
         ups.retain(|_, u| u.alive());
         let same = ups
             .values()
-            .find(|u| u.hash == hash && u.size == p.size && u.path == path)
+            .find(|u| {
+                u.hash == up.hash && u.size == up.size && u.path == up.path && u.place == up.place
+            })
             .map(|u| u.id);
-        let owned = ups
-            .values()
-            .filter(|u| u.conn == conn && Some(u.id) != same)
-            .count();
-        if owned >= MAX_OPEN_UPLOADS {
-            return Err(reason(
-                "too_many_uploads",
-                format!("at most {MAX_OPEN_UPLOADS} uploads can be open on one connection"),
-                json!({ "max": MAX_OPEN_UPLOADS }),
-            ));
+        // A put that was placed at once holds nothing open.
+        if up.holds() {
+            let owned = ups
+                .values()
+                .filter(|u| u.conn == up.conn && Some(u.id) != same && u.holds())
+                .count();
+            if owned >= MAX_OPEN_UPLOADS {
+                return Err(reason(
+                    "too_many_uploads",
+                    format!("at most {MAX_OPEN_UPLOADS} uploads can be open on one connection"),
+                    json!({ "max": MAX_OPEN_UPLOADS }),
+                ));
+            }
         }
-        let offset = if known {
-            touch(&path);
-            p.size
+        up.id = same.unwrap_or_else(Uuid::new_v4);
+        // A put's part is its own: puts of one content to several paths
+        // don't share it.
+        up.part = match up.place {
+            Some(_) => self.dir.join(format!("{}.part", up.id)),
+            None => self.dir.join(format!("{}.part", up.hash)),
+        };
+        let offset = if up.done {
+            if up.place.is_some() {
+                let _ = fs::remove_file(&up.part);
+            }
+            up.size
         } else {
             // A part longer than the declared size isn't this content: start again.
-            let have = match fs::metadata(&part) {
-                Ok(m) if m.is_file() && m.len() <= p.size => m.len(),
+            let have = match fs::metadata(&up.part) {
+                Ok(m) if m.is_file() && m.len() <= up.size => m.len(),
                 _ => 0,
             };
             let used = dir_size(&self.dir);
-            if used.saturating_add(p.size - have) > max {
+            if used.saturating_add(up.size - have) > max {
                 return Err(full(used, max));
             }
             fs::OpenOptions::new()
                 .create(true)
                 .write(true)
                 .truncate(have == 0)
-                .open(&part)
+                .open(&up.part)
                 .map_err(|e| io("creating the upload", e))?;
             have
         };
-        let id = same.unwrap_or_else(Uuid::new_v4);
-        ups.insert(
-            id,
-            Upload {
-                id,
-                conn,
-                hash,
-                size: p.size,
-                path: path.clone(),
-                part,
-                done: known,
-            },
-        );
+        let (id, target) = (up.id, text(up.target()));
+        ups.insert(id, up);
         Ok(json!({
             "id": id,
-            "path": text(&path),
+            "path": target,
             "chunk_size": CHUNK_SIZE,
             "offset": offset,
         }))
     }
 
-    /// The content is already in the folder: as `path`, or under another
-    /// name (then it is linked, or copied, to `path`). A file counts only
-    /// when its bytes hash to `hash`.
-    fn known(&self, hash: &str, path: &Path, size: u64) -> bool {
+    /// A file in the folder with this content: `path` itself, or another
+    /// file in `<hash>/`. A file counts only when its bytes hash to `hash`.
+    fn find_known(&self, hash: &str, path: &Path, size: u64) -> Option<PathBuf> {
         let verified = |p: &Path| {
             fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() == size)
                 && sha256_of(p).is_ok_and(|h| h == hash)
         };
         if verified(path) {
-            return true;
+            return Some(path.to_path_buf());
         }
-        let Ok(entries) = fs::read_dir(self.dir.join(hash)) else {
-            return false;
-        };
-        let other = entries
+        fs::read_dir(self.dir.join(hash))
+            .ok()?
             .flatten()
             .map(|e| e.path())
-            .find(|p| p != path && verified(p));
-        match other {
+            .find(|p| p != path && verified(p))
+    }
+
+    /// The content is already in the folder: as `path`, or under another
+    /// name (then it is linked, or copied, to `path`).
+    fn known(&self, hash: &str, path: &Path, size: u64) -> bool {
+        match self.find_known(hash, path, size) {
+            Some(src) if src == path => true,
             Some(src) => {
                 let _ = fs::remove_file(path);
                 fs::hard_link(&src, path)
@@ -533,7 +731,67 @@ impl Folder {
         }
     }
 
-    fn write(&self, max: u64, p: WriteParams) -> JidrResult<Value> {
+    /// Puts `src`, complete and checked, at `place.dest` in one rename: it is
+    /// linked (or copied) to a temporary name in the folder's root, outside
+    /// staging but on the same file system, then renamed over whatever is
+    /// there. The sync must still be connection `conn`'s; parents are
+    /// created, never through a link that leaves the staging folder.
+    fn place(&self, staging: &Staging, conn: u64, src: &Path, place: &Place) -> JidrResult<()> {
+        let folder = own_staging(staging, conn, place.sync)?;
+        if !folder.is_dir() {
+            return Err(no_sync(place.sync));
+        }
+        let outside = || {
+            JidrError::usage(format!(
+                "{} leaves the staging folder",
+                place.dest.display()
+            ))
+        };
+        let parent = place.dest.parent().unwrap_or(folder.as_path());
+        if !stays_in(&folder, parent) {
+            return Err(outside());
+        }
+        fs::create_dir_all(parent).map_err(|e| io("creating the file's folder", e))?;
+        if !fs::canonicalize(parent).is_ok_and(|real| real.starts_with(&folder)) {
+            return Err(outside());
+        }
+        if place.dest.is_dir() {
+            return Err(JidrError::usage(format!(
+                "{} is a folder in the staging folder",
+                place.dest.display()
+            )));
+        }
+        let tmp = self.dir.join(format!("{}.link.part", Uuid::new_v4()));
+        let placed = fs::hard_link(src, &tmp)
+            .or_else(|_| fs::copy(src, &tmp).map(|_| ()))
+            .and_then(|()| replace(&tmp, &place.dest));
+        // Gone after a rename, except when `dest` already was this very file
+        // (another link to it): then the rename did nothing.
+        let _ = fs::remove_file(&tmp);
+        placed.map_err(|e| io("placing the file", e))?;
+        // The sync ended meanwhile and its folder may be gone: don't leave
+        // a new one behind.
+        if staging.get(place.sync).is_none() {
+            let _ = fs::remove_dir_all(&folder);
+            return Err(no_sync(place.sync));
+        }
+        Ok(())
+    }
+
+    /// A put whose sync has ended: its part and entry go, and the caller
+    /// gets `not_found`.
+    fn ended(&self, staging: &Staging, up: &Upload) -> JidrResult<()> {
+        match &up.place {
+            Some(place) if staging.get(place.sync).is_none() => {
+                let _ = fs::remove_file(&up.part);
+                lock(&self.uploads).remove(&up.id);
+                Err(no_sync(place.sync))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn write(&self, max: u64, staging: &Staging, p: WriteParams) -> JidrResult<Value> {
         if p.data.len() > CHUNK_SIZE.div_ceil(3) * 4 {
             return Err(JidrError::usage("a chunk is at most 1 MiB"));
         }
@@ -543,8 +801,12 @@ impl Folder {
         if bytes.len() > CHUNK_SIZE {
             return Err(JidrError::usage("a chunk is at most 1 MiB"));
         }
+        let up = lock(&self.uploads)
+            .get(&p.id)
+            .cloned()
+            .ok_or_else(|| gone(p.id))?;
+        self.ended(staging, &up)?;
         let mut ups = lock(&self.uploads);
-        let up = ups.get(&p.id).cloned().ok_or_else(|| gone(p.id))?;
         if up.done {
             return Err(JidrError::usage("this upload is already complete"));
         }
@@ -583,14 +845,15 @@ impl Folder {
         Ok(json!({ "offset": end }))
     }
 
-    fn finish(&self, p: FinishParams) -> JidrResult<Value> {
+    fn finish(&self, staging: &Staging, p: FinishParams) -> JidrResult<Value> {
         let up = lock(&self.uploads)
             .get(&p.id)
             .cloned()
             .ok_or_else(|| gone(p.id))?;
+        self.ended(staging, &up)?;
         if up.done {
             lock(&self.uploads).remove(&p.id);
-            return Ok(json!({ "path": text(&up.path), "size": up.size }));
+            return Ok(json!({ "path": text(up.target()), "size": up.size }));
         }
         let have = fs::metadata(&up.part)
             .map(|m| m.len())
@@ -612,6 +875,9 @@ impl Folder {
                 json!({}),
             ));
         }
+        if let Some(place) = &up.place {
+            return self.finish_put(staging, &up, place);
+        }
         if let Some(parent) = up.path.parent() {
             fs::create_dir_all(parent).map_err(|e| io("creating the file's folder", e))?;
         }
@@ -621,6 +887,33 @@ impl Folder {
         fs::rename(&up.part, &up.path).map_err(|e| io("finishing the upload", e))?;
         lock(&self.uploads).remove(&p.id);
         Ok(json!({ "path": text(&up.path), "size": up.size }))
+    }
+
+    /// The end of a checked put: the file goes into staging, then its
+    /// content is kept as `<hash>/<name>` for later puts of it. A sync that
+    /// ended meanwhile takes the part with it; another failure keeps the
+    /// upload, to finish again.
+    fn finish_put(&self, staging: &Staging, up: &Upload, place: &Place) -> JidrResult<Value> {
+        if let Err(e) = self.place(staging, up.conn, &up.part, place) {
+            if e.code == ErrorCode::NotFound {
+                let _ = fs::remove_file(&up.part);
+                lock(&self.uploads).remove(&up.id);
+            }
+            return Err(e);
+        }
+        let kept = up
+            .path
+            .parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .and_then(|()| replace(&up.part, &up.path));
+        if let Err(e) = kept {
+            // The file is in place; only a later put of it costs more.
+            tracing::warn!("keeping {}: {e}", up.path.display());
+        }
+        // Left by a failed rename, or one between two links to one file.
+        let _ = fs::remove_file(&up.part);
+        lock(&self.uploads).remove(&up.id);
+        Ok(json!({ "path": text(&place.dest), "size": up.size }))
     }
 
     fn read(&self, p: ReadParams) -> JidrResult<Value> {
@@ -691,7 +984,7 @@ impl Folder {
             .filter(|u| !u.done && u.alive())
             .map(|u| {
                 let offset = fs::metadata(&u.part).map(|m| m.len()).unwrap_or(0);
-                json!({ "id": u.id, "path": text(&u.path), "size": u.size, "offset": offset })
+                json!({ "id": u.id, "path": text(u.target()), "size": u.size, "offset": offset })
             })
             .collect();
         json!({ "files": files, "uploads": uploads })
@@ -773,13 +1066,17 @@ impl CommandProvider for TransfersProvider {
                 "transfer.upload",
                 "Start (or resume) uploading a file into the transfers folder; a known sha256 answers offset == size",
             ),
+            CommandSpec::new::<PutParams>(
+                "transfer.put",
+                "Start (or resume) uploading a file into a remote sync's staging folder at a relative path; a known sha256 is placed at once and answers offset == size",
+            ),
             CommandSpec::new::<WriteParams>(
                 "transfer.write",
                 "Append one base64 chunk (at most 1 MiB) to an upload, at the offset it holds",
             ),
             CommandSpec::new::<FinishParams>(
                 "transfer.finish",
-                "Check an upload's sha256 and move it into place; returns its path",
+                "Check an upload's sha256 and move it into place (a put's into its staging folder); returns its path",
             ),
             CommandSpec::new::<ReadParams>(
                 "transfer.read",
@@ -806,13 +1103,20 @@ impl CommandProvider for TransfersProvider {
                 let p = parse_params(params)?;
                 blocking(move || folder.upload(conn, max, p)).await
             }
+            "transfer.put" => {
+                let p = parse_params(params)?;
+                let staging = self.staging.clone();
+                blocking(move || folder.put(conn, max, &staging, p)).await
+            }
             "transfer.write" => {
                 let p = parse_params(params)?;
-                blocking(move || folder.write(max, p)).await
+                let staging = self.staging.clone();
+                blocking(move || folder.write(max, &staging, p)).await
             }
             "transfer.finish" => {
                 let p = parse_params(params)?;
-                blocking(move || folder.finish(p)).await
+                let staging = self.staging.clone();
+                blocking(move || folder.finish(&staging, p)).await
             }
             "transfer.read" => {
                 let p = parse_params(params)?;

@@ -78,7 +78,7 @@ Commands take a device as `"device": "<name or id>"`; names are unique, case-ins
 
 `file.sync.start` keeps a host folder copied to a running device, one way (#27). It refuses a folder with more than `max_files` files (10000) after skips, with `usage` and `details.max_files`, and answers at once with the sync (`{id, device, name, local, staging?, remote, state: mirroring|syncing|watching, files, bytes, ignore, pushed, removed, started_at, last_synced_at?, last_error?}`) while the first copy runs. Then it watches the folder and sends each batch of changes once the folder has been quiet for 300 ms (at most every 2 s while it keeps changing): files written are pushed, paths deleted or renamed away are deleted on the device. Files that are only on the device are left alone. `.git`, `node_modules` and `.DS_Store` are skipped at any depth unless `no_default_ignore`; symlinks aren't followed. One sync per device folder: a second one into the same folder, or a folder inside it, is `usage`. A sync ends with its device: when the device stops, hibernates, crashes or is deleted, `file.sync.stopped` says why, and it doesn't come back at the next start or after a daemon restart; start it again.
 
-On a local connection `local` is required (`usage` without it). A remote connection (one that sent `dial`) can't name a folder on the server, so it leaves `local` out and gives `remote`, the device folder, which is then required (`usage` without it; the client computes the usual default from its own folder's name). The daemon creates a staging folder, `<transfers>/sync/<id>/`, syncs it like any folder, and returns it as `staging` (also in `file.sync.list`; `local` is the same folder). The client mirrors its folder into it. Such a remote sync belongs to its connection: when the connection closes, the sync ends with `file.sync.stopped {reason: "client_gone"}`. Its staging folder is deleted whenever it ends, whatever the reason, before `file.sync.stopped` is sent. A client that reconnects may find its old connection still open for a while, so `file.sync.start` takes `replace: <sync id>`: when that id names a remote sync, it is stopped first (`file.sync.stopped {reason: "requested"}`); when it names a sync of a local folder, the call is `usage`; an id that names no sync is ignored. `replace` with `local` is `usage`.
+On a local connection `local` is required (`usage` without it). A remote connection (one that sent `dial`) can't name a folder on the server, so it leaves `local` out and gives `remote`, the device folder, which is then required (`usage` without it; the client computes the usual default from its own folder's name). The daemon creates a staging folder, `<transfers>/sync/<id>/`, syncs it like any folder, and returns it as `staging` (also in `file.sync.list`; `local` is the same folder). The client mirrors its folder into it with `transfer.put` (see Transfers) and `transfer.delete`. Such a remote sync belongs to its connection: when the connection closes, the sync ends with `file.sync.stopped {reason: "client_gone"}`. Its staging folder is deleted whenever it ends, whatever the reason, before `file.sync.stopped` is sent. A client that reconnects may find its old connection still open for a while, so `file.sync.start` takes `replace: <sync id>`: when that id names a remote sync, it is stopped first (`file.sync.stopped {reason: "requested"}`); when it names a sync of a local folder, the call is `usage`; an id that names no sync is ignored. `replace` with `local` is `usage`.
 
 ## Streams
 
@@ -116,8 +116,9 @@ On a remote connection (after `dial`) every successful `stream.open` writes one 
 `transfer.*` moves files between a client and the daemon's machine without sharing a disk (#136, D53). A file goes into the transfers folder, `<data>/transfers/`, and the commands that take a path are then given the path the upload returned. Every connection can use it, local ones included, and nothing in it touches a path outside the folder.
 
 - `transfer.upload {name, size, sha256}` starts an upload and answers `{id, path, chunk_size, offset}`. `name` is one file name (no separators, `:`, `"<>|?*`, control characters, `.` or `..`), `sha256` is 64 hex characters. `path` is where the file will be (`<transfers>/<sha256>/<name>`), `chunk_size` is 1048576. `offset` is how many bytes the daemon already holds: 0 for a new upload, the bytes stored so far for one that was cut (a dropped connection or a daemon restart), and `size` when the content with this hash is already in the folder (then no byte is sent, and `finish` answers at once; a copy under another name is linked to `name`). The daemon hashes the stored file before it says so. Two uploads of the same content under different names get separate ids.
-- `transfer.write {id, offset, data}` appends one chunk (base64, at most 1 MiB decoded) and answers `{offset}`, the bytes now stored. `offset` must equal the bytes stored; otherwise it is `usage` with `details: {reason: "offset_mismatch", offset}`, so a client that lost an answer resumes from the right place. A chunk past `size` is `usage` with `details.reason: "past_size"`. An unknown or expired `id` is `not_found`: call `transfer.upload` again.
-- `transfer.finish {id}` checks the size and the SHA-256 and moves the file into place: `{path, size}`. A short upload is `usage` with `details: {reason: "incomplete", offset}`; a wrong hash deletes the upload and is `usage` with `details.reason: "hash_mismatch"`.
+- `transfer.put {sync, path, size, sha256}` uploads a file into a remote sync's staging folder (see Synced folders) and answers like `transfer.upload`: `{id, path, chunk_size, offset}`, then the same `transfer.write` and `transfer.finish`. `sync` is the sync's full id; only the connection that started that sync may put into it (`usage` on any other connection, local ones included), and a sync that doesn't exist or has ended is `not_found`. `path` is relative to the staging folder, with `/` between its parts: not empty, not starting with `/`, at most 4096 bytes, no empty, `.` or `..` part, and each part a name `transfer.upload` takes (no `\`, `:`, `"<>|?*` or control characters) that Windows can also hold (not `CON`, `PRN`, `AUX`, `NUL`, `COM0`–`COM9` or `LPT0`–`LPT9`, with or without an extension, and not ending in `.` or a space); anything else is `usage`. The answer's `path` is the file in the staging folder, `<staging>/<path>`. The unfinished upload is `<id>.part` in the transfers folder's root, never in staging, so the sync never sees a half-written file and puts of one content to several paths don't share it. `finish` checks the size and the SHA-256, then places the file in one rename: it is hard-linked (or copied, where links fail) to a temporary name in the transfers folder and renamed over whatever is at `path`, creating the folders above it (never through a link that leads out of the staging folder; `path` naming a folder there is `usage`). The content is also kept as `<sha256>/<name>`, `name` being `path`'s last part, so a later put of the same content, to any path or into a later sync, answers `offset == size` and is already in place when it answers (no `write` is needed; `finish` answers `{path, size}` at once, and the client may skip it). Either way the `path` `finish` answers is the staging file. When the sync ends before `finish`, `write` and `finish` are `not_found` and the `.part` is deleted. A put counts against the 4 open uploads of its connection, except one placed at once. `transfer.list` shows an open put with its staging `path`.
+- `transfer.write {id, offset, data}` (an `id` from `transfer.upload` or `transfer.put`) appends one chunk (base64, at most 1 MiB decoded) and answers `{offset}`, the bytes now stored. `offset` must equal the bytes stored; otherwise it is `usage` with `details: {reason: "offset_mismatch", offset}`, so a client that lost an answer resumes from the right place. A chunk past `size` is `usage` with `details.reason: "past_size"`. An unknown or expired `id` is `not_found`: call `transfer.upload` again.
+- `transfer.finish {id}` checks the size and the SHA-256 and moves the file into place (a put's into its staging folder, above): `{path, size}`. A short upload is `usage` with `details: {reason: "incomplete", offset}`; a wrong hash deletes the upload and is `usage` with `details.reason: "hash_mismatch"`.
 - `transfer.read {path, offset?, len?}` answers `{data, eof}`: base64 of `len` bytes from `offset` (default 0), `len` clamped to `chunk_size`. `eof` is true when the chunk reaches the end of the file.
 - `transfer.list` answers `{files: [{path, name, size, sha256, modified}], uploads: [{id, path, size, offset}]}`: the finished files and the open uploads. A file at the folder's root (a default output of a confined connection) is listed with `sha256: null`. Remote syncs' staging folders (`sync/`) aren't listed.
 - `transfer.delete {path}` deletes a file or a folder of the transfers folder (not the folder itself) and the folder that is left empty. It is marked destructive. In a staging folder, see below.
@@ -1969,17 +1970,28 @@ Delete a file or folder in the transfers folder · **destructive**
 
 #### `transfer.finish`
 
-Check an upload's sha256 and move it into place; returns its path
+Check an upload's sha256 and move it into place (a put's into its staging folder); returns its path
 
 | Param | Type | Required | Description |
 |---|---|---|---|
-| `id` | uuid | yes | The upload id from `transfer.upload`. |
+| `id` | uuid | yes | The upload id from `transfer.upload` or `transfer.put`. |
 
 #### `transfer.list`
 
 Files in the transfers folder and the open uploads
 
 No params.
+
+#### `transfer.put`
+
+Start (or resume) uploading a file into a remote sync's staging folder at a relative path; a known sha256 is placed at once and answers offset == size
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `sync` | uuid | yes | The remote sync whose staging folder gets the file (its full id). |
+| `path` | string | yes | Where in the staging folder: a relative path with `/` separators. |
+| `size` | integer | yes | The file's size in bytes. |
+| `sha256` | string | yes | The file's SHA-256, 64 hex characters. |
 
 #### `transfer.read`
 
@@ -2007,7 +2019,7 @@ Append one base64 chunk (at most 1 MiB) to an upload, at the offset it holds
 
 | Param | Type | Required | Description |
 |---|---|---|---|
-| `id` | uuid | yes | The upload id from `transfer.upload`. |
+| `id` | uuid | yes | The upload id from `transfer.upload` or `transfer.put`. |
 | `offset` | integer | yes | Where this chunk starts; it must equal the bytes stored so far. |
 | `data` | string | yes | The chunk, base64, at most 1 MiB decoded. |
 
@@ -2085,3 +2097,4 @@ The UI hierarchy as uiautomator XML
 | 0.1 (additive) | #136 (D53): `transfer.list` no longer shows `sync/` (before this, a folder there was listed as if it held finished uploads). |
 | 0.1 (additive) | #136 (D53): the 24-hour expiry of the transfers folder skips `sync/`: a staging file lives as long as its sync. At start the daemon removes `sync/` and everything in it. Staging files still count against `transfers_max_mb` (a hard-linked file once per link). |
 | 0.1 (additive) | #136 (D53): `transfer.delete` of a path in a staging folder (`sync/<id>/…`) is allowed only on the connection that started that remote sync, and leaves the folder a deletion empties in place; on any other connection, for a path under `sync/` that belongs to no running sync, and for `sync/` or a staging folder itself, it is `usage`. Other paths are unchanged. |
+| 0.1 (additive) | #136 (D53): new command `transfer.put {sync, path, size, sha256}` → `{id, path, chunk_size, offset}` (provider `transfers`; see Transfers): an upload into remote sync `sync`'s staging folder at the relative `path`, then the usual `transfer.write` / `transfer.finish`. Only the connection that started the sync may put (`usage`); an unknown or ended sync is `not_found`; a `path` that is empty, absolute, longer than 4096 bytes, has an empty, `.` or `..` part, or a part `transfer.upload` wouldn't take as a name or Windows reserves (`CON`, `NUL`, `COM1`…, a trailing dot or space) is `usage`. Its `.part` is `<id>.part` in the transfers folder's root; `finish` places the file with one rename (a hard link or a copy to a temporary name in the root first), replacing a file there, and keeps the content in `<sha256>/<name>`. Known content answers `offset == size` and is placed at once (`finish` optional). When the sync ends first, `write` and `finish` are `not_found` and the part is deleted. A put counts against the connection's 4 open uploads unless placed at once. `transfer.write` and `transfer.finish` take a put's `id` too; `transfer.list`'s `uploads` show a put with its staging `path`. `transfer.upload` is unchanged. |
