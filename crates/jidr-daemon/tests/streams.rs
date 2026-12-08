@@ -75,14 +75,21 @@ fn open_params(target: &str, device: &str) -> Value {
 }
 
 /// A running device named `E` whose adb port is the test's listener.
+///
+/// Returns once the daemon has seen its own setup connection close, so a
+/// test's `client_count()` baseline doesn't count it (the daemon notices the
+/// hang-up later on macOS than on Linux).
 async fn emulator_with_adb(h: &Harness) -> TcpListener {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     h.backend
         .set_adb_port(listener.local_addr().unwrap().port());
+    let base = h.daemon.client_count();
     let mut c = h.client().await;
     c.ok("device.create", json!({ "name": "E", "image": "35" }))
         .await;
     c.run("device.start", json!({ "device": "E" })).await;
+    drop(c);
+    wait_for_clients(h, base).await;
     listener
 }
 
