@@ -250,6 +250,11 @@ impl Daemon {
     pub async fn serve(self: Arc<Self>, shutdown: impl Future<Output = ()>) -> JidrResult<()> {
         let endpoint = self.state.paths.endpoint();
         let mut listener = server::bind(&endpoint)?;
+        // No sync outlives the daemon: staging folders the last one left go
+        // (D53). Only once bound, so a second daemon can't touch a live one's.
+        let transfers_dir = self.state.paths.transfers_dir();
+        let _ =
+            tokio::task::spawn_blocking(move || transfers::remove_staging(&transfers_dir)).await;
         self.state.adopt_running().await;
         tracing::info!(socket = %endpoint, version = %self.version, "daemon listening");
         let idle = {

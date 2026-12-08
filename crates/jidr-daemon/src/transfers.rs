@@ -4,7 +4,10 @@
 //! uploads the file into `<data>/transfers/` and names the result. Layout:
 //!
 //! - `<hash>.part`: an unfinished upload, grown by `transfer.write`;
-//! - `<hash>/<name>`: a finished upload, the `path` the commands take.
+//! - `<hash>/<name>`: a finished upload, the `path` the commands take;
+//! - `sync/<id>/`: a remote sync's staging folder (D53), which the sync
+//!   provider owns: not expired, not listed, deleted in only by the
+//!   connection that owns the sync, and removed at daemon start.
 //!
 //! The hash names the content, so a second upload of a known hash is
 //! answered with `offset == size`, and an upload that was cut resumes from
@@ -33,7 +36,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::state::{State, lock};
-use crate::sync::Staging;
+use crate::sync::{STAGING_DIR, Staging};
 
 /// The size of a `transfer.write` and `transfer.read` chunk (decoded).
 pub const CHUNK_SIZE: usize = 1024 * 1024;
@@ -197,7 +200,8 @@ fn check_hash(hash: &str) -> JidrResult<String> {
     Ok(hash.to_ascii_lowercase())
 }
 
-/// Bytes of every regular file under `dir` (symlinks aren't followed).
+/// Bytes of every regular file under `dir` (symlinks aren't followed). A
+/// file with two hard links in the folder counts twice.
 pub(crate) fn dir_size(dir: &Path) -> u64 {
     let Ok(entries) = fs::read_dir(dir) else {
         return 0;
@@ -295,8 +299,9 @@ pub fn is_inside(dir: &Path, path: &Path) -> bool {
 }
 
 /// True when `path` (already known to be inside `dir`) is a name the folder
-/// keeps for itself: a `<64 hex>` folder of finished uploads or a `*.part`
-/// file of an open one. A remote connection may not write there (D53).
+/// keeps for itself: a `<64 hex>` folder of finished uploads, a `*.part`
+/// file of an open one, or `sync/`, remote syncs' staging folders. A remote
+/// connection may not write there (D53).
 pub fn is_reserved(dir: &Path, path: &Path) -> bool {
     // The path with its nearest existing parent resolved, so a link can't hide it.
     let resolved = path
@@ -317,7 +322,65 @@ pub fn is_reserved(dir: &Path, path: &Path) -> bool {
         return false;
     };
     let first = first.to_string_lossy();
-    first.ends_with(".part") || (first.len() == 64 && first.bytes().all(|b| b.is_ascii_hexdigit()))
+    first == STAGING_DIR
+        || first.ends_with(".part")
+        || (first.len() == 64 && first.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Removes `<dir>/sync/`, remote syncs' staging folders. No sync outlives
+/// the daemon, so at start every one there is a leftover (D53).
+pub fn remove_staging(dir: &Path) {
+    let staging = dir.join(STAGING_DIR);
+    let removed = match fs::symlink_metadata(&staging) {
+        Ok(m) if m.is_dir() => fs::remove_dir_all(&staging),
+        Ok(_) => fs::remove_file(&staging),
+        Err(_) => return,
+    };
+    if let Err(e) = removed {
+        tracing::warn!(
+            "removing leftover staging folders {}: {e}",
+            staging.display()
+        );
+    }
+}
+
+/// For a `path` (resolved) under `root` (the transfers folder, resolved):
+/// `true` when it is inside a staging folder that connection `conn` owns,
+/// `false` when it isn't under `sync/`. `sync/` itself, a staging folder
+/// itself and a path in a staging folder of another connection, or of no
+/// running sync, are `usage`.
+fn in_own_staging(root: &Path, path: &Path, conn: u64, staging: &Staging) -> JidrResult<bool> {
+    let Ok(rest) = path.strip_prefix(root) else {
+        return Ok(false);
+    };
+    let mut parts = rest.components();
+    if parts.next() != Some(Component::Normal(std::ffi::OsStr::new(STAGING_DIR))) {
+        return Ok(false);
+    }
+    let Some(Component::Normal(name)) = parts.next() else {
+        return Err(JidrError::usage(format!(
+            "{} holds remote syncs' staging folders and can't be deleted",
+            path.display()
+        )));
+    };
+    let folder = root.join(STAGING_DIR).join(name);
+    let owned = name
+        .to_str()
+        .and_then(|n| Uuid::parse_str(n).ok())
+        .and_then(|id| staging.get(id))
+        .is_some_and(|s| s.connection == conn && s.folder == folder);
+    if !owned {
+        return Err(JidrError::usage(format!(
+            "{} is in a remote sync's staging folder; only the connection that started that sync can delete in it",
+            path.display()
+        )));
+    }
+    if parts.next().is_none() {
+        return Err(JidrError::usage(
+            "a staging folder itself can't be deleted; stop its sync with file.sync.stop",
+        ));
+    }
+    Ok(true)
 }
 
 /// Creates the transfers folder; on Unix it is readable by its owner only.
@@ -337,7 +400,8 @@ pub fn create_dir(dir: &Path) -> std::io::Result<()> {
 
 /// Removes every file under `dir` last changed before `now - 24 h`, and the
 /// folders that end up empty. Returns how many files went. An unfinished
-/// upload counts as changed at its last write.
+/// upload counts as changed at its last write. `sync/`, remote syncs'
+/// staging folders, is left alone: a staging file lives as long as its sync.
 pub fn expire(dir: &Path, now: SystemTime) -> usize {
     fn walk(dir: &Path, now: SystemTime, root: bool) -> usize {
         let Ok(entries) = fs::read_dir(dir) else {
@@ -347,6 +411,7 @@ pub fn expire(dir: &Path, now: SystemTime) -> usize {
         for e in entries.flatten() {
             let path = e.path();
             match e.file_type() {
+                Ok(t) if t.is_dir() && root && e.file_name() == STAGING_DIR => {}
                 Ok(t) if t.is_dir() => removed += walk(&path, now, false),
                 Ok(t) if t.is_file() => {
                     let old = e
@@ -600,7 +665,8 @@ impl Folder {
                 }
                 continue;
             }
-            if !file_type.is_ok_and(|t| t.is_dir()) {
+            // Remote syncs' staging folders aren't uploads.
+            if !file_type.is_ok_and(|t| t.is_dir()) || dir.file_name() == STAGING_DIR {
                 continue;
             }
             let hash = dir.file_name().to_string_lossy().into_owned();
@@ -631,7 +697,10 @@ impl Folder {
         json!({ "files": files, "uploads": uploads })
     }
 
-    fn delete(&self, p: DeleteParams) -> JidrResult<Value> {
+    /// Deletes `p.path` for connection `conn`. In a staging folder only its
+    /// owner may, and an emptied folder there stays: the sync would delete
+    /// it on the device, with any files that are only there.
+    fn delete(&self, conn: u64, staging: &Staging, p: DeleteParams) -> JidrResult<Value> {
         let path = resolve_inside(&self.dir, &p.path)?;
         let root = fs::canonicalize(&self.dir).map_err(|e| io("reading the folder", e))?;
         if path == root {
@@ -639,13 +708,14 @@ impl Folder {
                 "the transfers folder itself can't be deleted",
             ));
         }
+        let staged = in_own_staging(&root, &path, conn, staging)?;
         if path.is_dir() {
             fs::remove_dir_all(&path)
         } else {
             fs::remove_file(&path)
         }
         .map_err(|e| io("deleting", e))?;
-        if let Some(parent) = path.parent().filter(|p| *p != root) {
+        if let Some(parent) = path.parent().filter(|p| *p != root && !staged) {
             // Only if it is now empty.
             let _ = fs::remove_dir(parent);
         }
@@ -754,7 +824,8 @@ impl CommandProvider for TransfersProvider {
             }
             "transfer.delete" => {
                 let p = parse_params(params)?;
-                blocking(move || folder.delete(p)).await
+                let staging = self.staging.clone();
+                blocking(move || folder.delete(conn, &staging, p)).await
             }
             other => Err(JidrError::usage(format!(
                 "transfers provider has no command {other}"

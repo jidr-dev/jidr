@@ -356,7 +356,7 @@ impl Daemon {
                     && crate::transfers::is_reserved(&dir, Path::new(path))
                 {
                     return Err(JidrError::usage(format!(
-                        "{param} can't be a <sha256> folder or a .part file of the transfers folder; those belong to transfer.upload"
+                        "{param} can't be a <sha256> folder, a .part file or the sync folder of the transfers folder; those belong to transfer.upload and remote syncs"
                     ))
                     .with_data(json!({ "param": param, "reason": "reserved" })));
                 }

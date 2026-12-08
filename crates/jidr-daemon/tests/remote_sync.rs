@@ -1,12 +1,14 @@
 //! Remote syncs (D53, #136): `file.sync.start` without `local` on a `dial`
 //! connection syncs a staging folder in the transfers folder, which belongs
-//! to that connection and goes away with the sync.
+//! to that connection and goes away with the sync. The transfers folder
+//! keeps staging apart: no expiry, no listing, reserved for outputs, deleted
+//! in only by its owner, and removed at daemon start.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use common::{Conn, Harness};
 use jidr_testkit::install_fake;
@@ -257,5 +259,219 @@ async fn local_and_remote_are_each_required_where_they_apply() {
         .unwrap()
         .count();
     assert_eq!(staged, 1);
+    h.stop().await;
+}
+
+/// Sets `path`'s modification time two days back.
+fn age(path: &Path) {
+    let two_days = SystemTime::now() - Duration::from_secs(2 * 24 * 3600);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(two_days)
+        .unwrap();
+}
+
+/// Waits up to 15 s for the fake adb's log to contain `text`.
+async fn logged(log: &Path, text: &str) {
+    for _ in 0..150 {
+        if adb_log(log).contains(text) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("adb never logged {text:?}: {}", adb_log(log));
+}
+
+#[tokio::test]
+async fn staging_files_outlive_the_expiry_pass_and_stay_out_of_transfer_list() {
+    let h = Harness::start().await;
+    logging_adb(&h);
+    let mut local = h.client().await;
+    let mut sub = subscribed(&h).await;
+    running_device(&mut local, "P").await;
+    let mut c = remote(&h).await;
+    let s = c
+        .ok(
+            "file.sync.start",
+            json!({ "device": "P", "remote": "/sdcard/Download/site" }),
+        )
+        .await;
+    let id = s["id"].clone();
+    let staging = staging_of(&h, &s);
+    synced(&mut sub, &id, |_| true).await;
+
+    // A staging file two days old stays while its sync runs; an output at
+    // the folder's root of the same age goes.
+    std::fs::create_dir_all(staging.join("a")).unwrap();
+    let file = staging.join("a").join("old.txt");
+    std::fs::write(&file, "old").unwrap();
+    let dir = h.paths.transfers_dir();
+    let out = dir.join("shot.png");
+    std::fs::write(&out, "png").unwrap();
+    age(&file);
+    age(&out);
+    let removed = jidr_daemon::transfers::expire(&dir, SystemTime::now());
+    assert_eq!(removed, 1);
+    assert!(file.is_file());
+    assert!(!out.exists());
+
+    // `transfer.list` shows the root's files, never staging.
+    std::fs::write(dir.join("kept.png"), "png").unwrap();
+    let list = c.ok("transfer.list", json!({})).await;
+    let files = list["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1, "{list}");
+    assert_eq!(files[0]["name"], "kept.png", "{list}");
+
+    let syncs = local.ok("file.sync.list", json!({})).await;
+    assert_eq!(syncs[0]["id"], id, "{syncs}");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_output_path_in_staging_is_reserved() {
+    let h = Harness::start().await;
+    logging_adb(&h);
+    let mut local = h.client().await;
+    running_device(&mut local, "P").await;
+    let mut c = remote(&h).await;
+    let s = c
+        .ok(
+            "file.sync.start",
+            json!({ "device": "P", "remote": "/sdcard/Download/site" }),
+        )
+        .await;
+    let staging = staging_of(&h, &s);
+    let sync_dir = h.paths.transfers_dir().join("sync");
+    for out in [
+        staging.join("x.png"),
+        staging.clone(),
+        sync_dir.clone(),
+        sync_dir.join("other").join("x.png"),
+    ] {
+        let r = c
+            .call(
+                "file.pull",
+                json!({ "device": "P", "remote": "/sdcard/x", "local": out }),
+            )
+            .await;
+        assert_eq!(r["error"]["data"]["code"], "usage", "{r}");
+        assert_eq!(r["error"]["data"]["details"]["reason"], "reserved", "{r}");
+        assert_eq!(r["error"]["data"]["details"]["param"], "local", "{r}");
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn leftover_staging_folders_are_removed_at_daemon_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = jidr_daemon::testing::TestDaemon::start(tmp.path())
+        .await
+        .unwrap();
+    let dir = d.paths.transfers_dir();
+    d.stop().await;
+
+    // What a daemon that died with a remote sync running leaves behind.
+    let leftover = dir.join("sync").join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(leftover.join("a")).unwrap();
+    std::fs::write(leftover.join("a").join("b.txt"), "b").unwrap();
+    let upload = dir.join("a".repeat(64)).join("app.apk");
+    std::fs::create_dir_all(upload.parent().unwrap()).unwrap();
+    std::fs::write(&upload, "apk").unwrap();
+
+    let d = jidr_daemon::testing::TestDaemon::start(tmp.path())
+        .await
+        .unwrap();
+    // Answered only once the daemon serves, after the cleanup.
+    let mut c = common::Conn::open(&d.paths.endpoint()).await;
+    c.ok(
+        "hello",
+        json!({ "version": jidr_daemon::VERSION, "client": "t" }),
+    )
+    .await;
+    assert!(!dir.join("sync").exists());
+    assert!(upload.is_file());
+    drop(c);
+    d.stop().await;
+}
+
+#[tokio::test]
+async fn only_the_owning_connection_deletes_in_its_staging() {
+    let h = Harness::start().await;
+    let log = logging_adb(&h);
+    let mut local = h.client().await;
+    let mut sub = subscribed(&h).await;
+    running_device(&mut local, "P").await;
+    let mut owner = remote(&h).await;
+    let mut other = remote(&h).await;
+    let s = owner
+        .ok(
+            "file.sync.start",
+            json!({ "device": "P", "remote": "/sdcard/Download/site" }),
+        )
+        .await;
+    let id = s["id"].clone();
+    let staging = staging_of(&h, &s);
+    synced(&mut sub, &id, |_| true).await;
+    std::fs::create_dir_all(staging.join("a")).unwrap();
+    std::fs::write(staging.join("a").join("b.txt"), "b").unwrap();
+    std::fs::write(staging.join("top.txt"), "t").unwrap();
+
+    // Another remote connection, or a local one, can't.
+    for c in [&mut other, &mut local] {
+        let e = c
+            .err(
+                "transfer.delete",
+                json!({ "path": staging.join("top.txt") }),
+            )
+            .await;
+        assert_eq!(e["data"]["code"], "usage", "{e}");
+        assert!(
+            e["message"]
+                .as_str()
+                .unwrap()
+                .contains("only the connection"),
+            "{e}"
+        );
+    }
+    assert!(staging.join("top.txt").is_file());
+
+    // Not `sync/` itself, the staging folder itself, or a folder under
+    // `sync/` that belongs to no running sync, even for the owner.
+    let sync_dir = staging.parent().unwrap().to_path_buf();
+    let stray = sync_dir.join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&stray).unwrap();
+    std::fs::write(stray.join("x.txt"), "x").unwrap();
+    for path in [sync_dir.clone(), staging.clone(), stray.join("x.txt")] {
+        let e = owner.err("transfer.delete", json!({ "path": path })).await;
+        assert_eq!(e["data"]["code"], "usage", "{e}");
+    }
+    assert!(stray.join("x.txt").is_file());
+
+    // The owner deletes its files; an emptied folder and the staging folder
+    // stay, and the sync keeps running.
+    owner
+        .ok(
+            "transfer.delete",
+            json!({ "path": staging.join("a").join("b.txt") }),
+        )
+        .await;
+    assert!(staging.join("a").is_dir());
+    owner
+        .ok(
+            "transfer.delete",
+            json!({ "path": staging.join("top.txt") }),
+        )
+        .await;
+    owner
+        .ok("transfer.delete", json!({ "path": staging.join("a") }))
+        .await;
+    assert!(staging.is_dir());
+    assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
+    std::fs::write(staging.join("new.txt"), "n").unwrap();
+    logged(&log, &staging.join("new.txt").display().to_string()).await;
+    let syncs = local.ok("file.sync.list", json!({})).await;
+    assert_eq!(syncs[0]["id"], id, "{syncs}");
     h.stop().await;
 }
