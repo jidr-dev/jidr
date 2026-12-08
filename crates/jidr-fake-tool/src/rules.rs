@@ -16,6 +16,9 @@ pub struct Rule {
     pub args: Vec<String>,
     /// Drop leading `-s <serial>` pairs before matching `args`.
     pub skip_serial: bool,
+    /// Matches only when some argument, anywhere, equals this (an `ssh`
+    /// destination, whose position depends on the options before it).
+    pub arg_equals: Option<String>,
     /// Matches only while this path exists.
     pub if_exists: Option<PathBuf>,
     /// Matches only while this path doesn't exist.
@@ -78,6 +81,7 @@ impl Rule {
                         .ok_or("`args` must be a list of strings")?;
                 }
                 "skip_serial" => r.skip_serial = flag(val, k)?,
+                "arg_equals" => r.arg_equals = Some(text(val, k)?),
                 "if_exists" => r.if_exists = Some(path(val, k, dir)?),
                 "unless_exists" => r.unless_exists = Some(path(val, k, dir)?),
                 "log_args_to" => r.log_args_to = Some(path(val, k, dir)?),
@@ -123,6 +127,11 @@ impl Rule {
 
     /// Whether the rule takes a call with these arguments.
     pub fn matches(&self, args: &[String]) -> bool {
+        if let Some(want) = &self.arg_equals
+            && !args.iter().any(|a| a == want)
+        {
+            return false;
+        }
         let args = if self.skip_serial {
             skip_serial(args)
         } else {
@@ -256,6 +265,36 @@ mod tests {
     }
 
     #[test]
+    fn arg_equals_matches_an_argument_anywhere() {
+        let r = rule(json!({ "arg_equals": "me@mini.test" }));
+        let ssh = |dest: &str| {
+            args(&[
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=10",
+                "-p",
+                "2222",
+                dest,
+                "jidr daemon dial",
+            ])
+        };
+        assert!(r.matches(&ssh("me@mini.test")));
+        assert!(!r.matches(&ssh("me@lab.test")));
+        assert!(
+            !r.matches(&ssh("me@mini.test.example")),
+            "the whole argument"
+        );
+        assert!(!r.matches(&[]));
+        let both = rule(json!({ "args": ["-o"], "arg_equals": "me@lab.test" }));
+        assert!(both.matches(&ssh("me@lab.test")));
+        assert!(
+            !both.matches(&args(&["me@lab.test"])),
+            "`args` still applies"
+        );
+    }
+
+    #[test]
     fn file_conditions() {
         let dir = std::env::temp_dir().join(format!("jidr-fake-tool-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -272,7 +311,7 @@ mod tests {
     #[test]
     fn parses_every_field_and_rejects_typos() {
         let r = rule(json!({
-            "args": ["shell"], "skip_serial": true, "if_exists": "a",
+            "args": ["shell"], "skip_serial": true, "arg_equals": "d", "if_exists": "a",
             "unless_exists": "/abs/b", "log_args_to": "calls.log", "wait_for": "go",
             "wait_ms": 5, "touch": "t", "stdout": "o", "stderr": "e",
             "sleep_ms": 7, "exit": 3, "serve": "127.0.0.1:1",
@@ -280,6 +319,7 @@ mod tests {
             "exec": "/abs/prog", "exec_args": ["daemon", "{env:X}"], "exec_env": { "A": "1" }
         }));
         assert_eq!(r.exec_args, ["daemon", "{env:X}"]);
+        assert_eq!(r.arg_equals.as_deref(), Some("d"));
         assert_eq!(r.bridge, Some(PathBuf::from("/fake/sock")));
         assert_eq!(r.stop_file, Some(PathBuf::from("/fake/stop")));
         assert_eq!(r.exec, Some(PathBuf::from("/abs/prog")));

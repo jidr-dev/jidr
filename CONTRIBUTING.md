@@ -61,6 +61,7 @@ let adb = jidr_testkit::install_fake(dir.path(), "adb", &json!([
 |---|---|
 | `args` | Patterns for the leading arguments. `*` matches any run of characters (`"*"` is any argument, `"id*"` any argument starting with `id`). Extra arguments still match. No `args`: any call. |
 | `skip_serial` | Drops leading `-s <serial>` pairs before matching `args`. |
+| `arg_equals` | Matches only when some argument, anywhere, equals it (a fake `ssh`'s destination). |
 | `if_exists`, `unless_exists` | Matches only while a file exists, or doesn't. Use a file for state that changes between calls. |
 | `log_args_to` | Appends every argument, `-s` pairs included, as one line. |
 | `wait_for`, `wait_ms` | Waits until a file exists, for at most `wait_ms` (10 s by default). |
@@ -71,7 +72,7 @@ let adb = jidr_testkit::install_fake(dir.path(), "adb", &json!([
 | `bridge`, `bridge_first_line`, `stop_file` | A fake `ssh` (Unix): connects to the socket, writes the first line, pumps stdin and stdout through it until a side closes (exit 0). When `stop_file` appears it is removed and the fake exits with `exit`, else 255. |
 | `exec`, `exec_args`, `exec_env` | A fake `ssh` that runs a program with `exec_args` as its arguments (each `{env:X}` expanded) and the extra env, without the caller's own arguments, and exits with its status. |
 
-Relative paths are relative to the fake's folder. `jidr_testkit::set_rules` swaps the rules of an installed fake.
+Relative paths are relative to the fake's folder. `jidr_testkit::set_rules` swaps the rules of an installed fake. `jidr_testkit::install_fake_ssh_hosts` installs one fake `ssh` that reaches a different daemon (or fails) per destination.
 
 A fake that keeps real state (the root tests' adbd and Magisk, the helper's forwards, a simulator's launchd overrides) is a Rust closure instead: `install_fake_fn(dir, name, |call, reply| { … })`. Each call runs it on its own thread in the test process. `call.arg(i)` skips the `-s` pairs, `reply.out` and `reply.err` print, and the return value is the exit code. `reply.wait(d)` sleeps like a running tool and returns false once the code under test kills the fake.
 

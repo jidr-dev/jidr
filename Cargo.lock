@@ -3176,6 +3176,7 @@ dependencies = [
  "jidr-client",
  "jidr-core",
  "jidr-daemon",
+ "jidr-sdk",
  "jidr-testkit",
  "jidr-widgets",
  "png",
