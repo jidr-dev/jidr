@@ -1,14 +1,16 @@
 //! `jidr sync start` on a remote host (D53, #136): the folder on this
 //! machine is mirrored into the host's staging folder while the command
 //! runs, `sync list` and `sync stop` reach the host, and Ctrl-C (SIGINT)
-//! stops the sync. Two `TestDaemon` homes joined by a fake `ssh` that runs
-//! the real `jidr daemon dial`.
+//! stops the sync, also when it reaches `ssh` too, as a terminal's does. Two
+//! `TestDaemon` homes joined by a fake `ssh` that runs the real `jidr daemon
+//! dial`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![cfg(unix)]
 
 mod common;
 
 use std::io::{BufRead, BufReader};
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -106,7 +108,8 @@ fn wait_for(what: &str, check: impl Fn() -> bool) {
 }
 
 impl Rig {
-    /// `jidr --json --host mini sync start Pixel <local>`, left running.
+    /// `jidr --json --host mini sync start Pixel <local>`, left running in
+    /// its own process group (which its `ssh` shares, as at a terminal).
     /// Returns once it printed its first line.
     fn spawn_sync(&self, local: &Path) -> Running {
         let mut child = Command::new(JIDR)
@@ -120,6 +123,7 @@ impl Rig {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
+            .process_group(0)
             .spawn()
             .unwrap();
         let stdout = child.stdout.take().unwrap();
@@ -188,10 +192,11 @@ impl Running {
         (code, rest)
     }
 
-    /// Sends Ctrl-C, then waits.
+    /// Sends Ctrl-C to the whole process group, as a terminal does (so the
+    /// fake `ssh` and the `jidr daemon dial` it runs get it too), then waits.
     fn interrupt(self) -> (Option<i32>, Vec<Value>) {
         let st = Command::new("kill")
-            .args(["-INT", &self.child.id().to_string()])
+            .args(["-INT", &format!("-{}", self.child.id())])
             .status()
             .unwrap();
         assert!(st.success());
@@ -244,11 +249,13 @@ fn mirrors_the_folder_into_staging_until_ctrl_c_stops_the_sync() {
         !staging.join("index.html").exists()
     });
 
-    // Ctrl-C stops the sync and exits 0; nothing more is printed.
+    // Ctrl-C, which also ends `ssh` (P2-1), stops the sync and exits 0;
+    // nothing more is printed. The host ends the sync even when the stop
+    // couldn't reach it (`client_gone`).
     let (code, rest) = running.interrupt();
     assert_eq!(code, Some(0));
     assert!(rest.is_empty(), "{rest:?}");
-    assert!(rig.list().is_empty());
+    wait_for("the sync gone from the host", || rig.list().is_empty());
     wait_for("the staging folder deleted", || !staging.exists());
 }
 

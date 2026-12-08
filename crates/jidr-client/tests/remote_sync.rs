@@ -1,7 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! `RemoteSync` (D53, #136): a local folder mirrored into a remote sync's
 //! staging folder through the fake `ssh`, its changes followed, and the sync
-//! started again in place of the old one after the connection broke.
+//! started again in place of the old one after the connection broke, with
+//! what was deleted meanwhile deleted there too.
 #![cfg(unix)]
 
 use std::collections::BTreeMap;
@@ -80,12 +81,20 @@ fn write(root: &Path, rel: &str, bytes: &[u8]) {
     std::fs::write(path, bytes).unwrap();
 }
 
+/// Files [`site`] has that a sync copies.
+const SITE_FILES: u64 = 9;
+
 /// A folder with files a sync copies and files it skips (`build` is the
-/// test's own skip). One file is bigger than a chunk.
+/// test's own skip). One file is bigger than a chunk, and six are empty:
+/// more than the 4 uploads a connection may hold open (CR-1).
 fn site(tmp: &Path) -> PathBuf {
     let root = tmp.join("site");
     write(&root, "index.html", b"<h1>hi</h1>");
     write(&root, "css/a.css", b"body {}");
+    write(&root, ".gitkeep", b"");
+    for i in 1..=5 {
+        write(&root, &format!("empty/{i}.txt"), b"");
+    }
     let big: Vec<u8> = (0..2_500_000u32).map(|i| (i % 251) as u8).collect();
     write(&root, "media/big.bin", &big);
     write(&root, ".git/HEAD", b"ref: main");
@@ -217,9 +226,12 @@ async fn a_folder_is_mirrored_its_changes_follow_and_stop_removes_staging() {
 
     let checks = async {
         let (files, sent) = mirrored(&mut events).await;
-        assert_eq!(files, 3);
+        assert_eq!(files, SITE_FILES);
         assert!(sent >= 2_500_000, "every byte was new: {sent}");
         same(&root, &staging).await;
+        // Empty files are there too (CR-1).
+        assert_eq!(std::fs::read(staging.join("empty/5.txt")).unwrap(), b"");
+        assert!(staging.join(".gitkeep").is_file());
 
         // A new file, an edit and a delete.
         write(&root, "new/page.html", b"new");
@@ -261,8 +273,26 @@ async fn a_killed_ssh_leads_to_a_sync_that_replaces_the_old_one() {
     let checks = async {
         mirrored(&mut events).await;
         same(&root, &old_staging).await;
+    };
+    tokio::select! {
+        r = sync.run() => panic!("the sync ended: {r:?}"),
+        () = checks => {}
+    }
 
-        std::fs::write(&stop, b"").unwrap();
+    // The connection breaks while `run` isn't running, and a file and a
+    // folder are deleted here meanwhile: only the restart can delete them
+    // there (CR-5; a replacing sync keeps the old staging folder's files).
+    let mut reconnects = remote.subscribe_reconnects();
+    reconnects.borrow_and_update();
+    std::fs::write(&stop, b"").unwrap();
+    std::fs::remove_file(root.join("index.html")).unwrap();
+    std::fs::remove_dir_all(root.join("css")).unwrap();
+    tokio::time::timeout(WITHIN, reconnects.changed())
+        .await
+        .expect("the connection came back")
+        .unwrap();
+
+    let checks = async {
         let (id, replaced, staging) = next(&mut events, |ev| match ev {
             SyncEvent::Restarted {
                 id,
@@ -276,8 +306,10 @@ async fn a_killed_ssh_leads_to_a_sync_that_replaces_the_old_one() {
         assert_ne!(id, first);
         // Copied again, but nothing sent: the server had every file.
         let (files, sent) = mirrored(&mut events).await;
-        assert_eq!((files, sent), (3, 0));
+        assert_eq!((files, sent), (SITE_FILES - 2, 0));
         same(&root, &staging).await;
+        assert!(!staging.join("index.html").exists());
+        assert!(!staging.join("css").exists());
         gone(&old_staging).await;
         let list = local.call("file.sync.list", json!({})).await.unwrap();
         let ids: Vec<&str> = list

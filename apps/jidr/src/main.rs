@@ -716,12 +716,23 @@ async fn sync(c: &Client, out: Out, cmd: SyncCmd) -> JidrResult<()> {
     Ok(())
 }
 
+/// How long `jidr sync start` on a host waits, after Ctrl-C, for the host to
+/// stop the sync.
+const SYNC_STOP_WITHIN: Duration = Duration::from_secs(10);
+
 /// `jidr sync start` on a remote host (D53): the folder is mirrored into a
 /// staging folder on the host while this command runs (the host can't read
 /// it), until Ctrl-C stops the sync and exits 0. Prints the first copy's
 /// progress and one line per batch; `--json` prints one object, the sync,
 /// once the first copy is on the host (or the stopped sync on a Ctrl-C
-/// before that). A sync that ends on the host is an error.
+/// before that; `null` on one before the sync started). A sync that ends on
+/// the host is an error.
+///
+/// Ctrl-C is caught from the start, also while the sync starts. After it the
+/// sync is stopped within [`SYNC_STOP_WITHIN`], and a second Ctrl-C gives up
+/// at once. A terminal's Ctrl-C also ends `ssh` (it is in this process
+/// group), so a lost connection, the time limit or the second Ctrl-C count as
+/// stopped: the host ends a sync whose connection closed (`client_gone`).
 async fn remote_sync(
     c: &Client,
     out: Out,
@@ -729,13 +740,28 @@ async fn remote_sync(
     local: &Path,
     opts: jidr_client::sync::SyncOptions,
 ) -> JidrResult<()> {
-    let mut sync = jidr_client::sync::RemoteSync::start(c, device, local, opts)
-        .await
-        .map_err(|e| missing_provider("file.sync.start", e))?;
-    let mut rx = sync.events();
     // Polled once now, so a Ctrl-C from here on is caught, not fatal.
     let mut ctrl_c = std::pin::pin!(tokio::signal::ctrl_c());
     let _ = tokio::time::timeout(Duration::ZERO, ctrl_c.as_mut()).await;
+    let mut start = std::pin::pin!(jidr_client::sync::RemoteSync::start(c, device, local, opts));
+    let started = tokio::select! {
+        r = &mut start => Some(r),
+        _ = ctrl_c.as_mut() => None,
+    };
+    let mut sync = match started {
+        Some(r) => r.map_err(|e| missing_provider("file.sync.start", e))?,
+        None => {
+            // Stop what started, if it starts in time.
+            if let Some(Ok(sync)) = after_ctrl_c(&mut start).await {
+                stopped_after_ctrl_c(after_ctrl_c(sync.stop()).await)?;
+            }
+            out.ok(&Value::Null, |_| {
+                format!("Stopped syncing {} to {device}.", local.display())
+            });
+            return Ok(());
+        }
+    };
+    let mut rx = sync.events();
     let mut report = SyncReport {
         out,
         id: sync.id(),
@@ -762,7 +788,7 @@ async fn remote_sync(
         Some(Ok(stopped)) => Err(sync_ended(&stopped, &report.local)),
         Some(Err(e)) => Err(e),
         None => {
-            let v = sync.stop().await?.unwrap_or(Value::Null);
+            let v = stopped_after_ctrl_c(after_ctrl_c(sync.stop()).await)?;
             if !(out.json && report.shown) {
                 out.ok(&v, |_| {
                     format!("Stopped syncing {} to {}.", report.local, report.dest)
@@ -770,6 +796,28 @@ async fn remote_sync(
             }
             Ok(())
         }
+    }
+}
+
+/// `work` after a Ctrl-C: `None` when [`SYNC_STOP_WITHIN`] passes or a second
+/// Ctrl-C comes first.
+async fn after_ctrl_c<T>(work: impl std::future::Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        r = work => Some(r),
+        () = tokio::time::sleep(SYNC_STOP_WITHIN) => None,
+        _ = tokio::signal::ctrl_c() => None,
+    }
+}
+
+/// What stopping a remote sync after Ctrl-C gave: the stopped sync, or
+/// `null` when it had already ended, the connection was lost (the same
+/// Ctrl-C ended `ssh`), the time ran out or a second Ctrl-C came. The host
+/// ends the sync of a closed connection itself (`client_gone`).
+fn stopped_after_ctrl_c(stopped: Option<JidrResult<Option<Value>>>) -> JidrResult<Value> {
+    match stopped {
+        Some(Ok(v)) => Ok(v.unwrap_or(Value::Null)),
+        Some(Err(e)) if !jidr_client::is_lost(&e) => Err(e),
+        Some(Err(_)) | None => Ok(Value::Null),
     }
 }
 

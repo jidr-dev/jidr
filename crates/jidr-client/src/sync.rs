@@ -15,7 +15,9 @@
 //! `run` future) stops the watcher; [`RemoteSync::stop`] also ends the sync
 //! on the server, which otherwise ends when the connection closes
 //! (`client_gone`). After the connection is re-established the sync starts
-//! again with `replace: <old id>` and mirrors the folder again.
+//! again with `replace: <old id>`, which keeps the old staging folder's
+//! files: the folder is mirrored again (content the server holds isn't
+//! sent) and every path sent before that is gone here now is deleted there.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -100,8 +102,11 @@ pub struct Stopped {
     pub id: Uuid,
     /// `file.sync.stopped`'s reason (`requested`, `device_stopped`,
     /// `device_deleted`, `folder_gone`, `watch_failed`), `folder_gone` when
-    /// the local folder went, `watch_failed` when the local watcher did, and
-    /// `unknown` when the sync went while its events were missed.
+    /// the local folder went (or can't be read), `watch_failed` when the
+    /// local watcher did, `too_many_files` when the folder grew past the file
+    /// limit while the connection was down, and `unknown` when the sync went
+    /// while its events were missed or the server's answer to the restart
+    /// was unusable.
     pub reason: String,
 }
 
@@ -142,8 +147,9 @@ pub struct RemoteSync<'a> {
     remote: String,
     info: Value,
     sent: Sent,
-    /// The listing for the full copy that `run` does next.
-    copy: Option<Vec<PathBuf>>,
+    /// The full copy that `run` does next: every file, after deleting what
+    /// was sent and is gone here now.
+    copy: Option<Plan>,
     pending: Debouncer,
     events: broadcast::Receiver<Event>,
     reconnects: watch::Receiver<u64>,
@@ -170,8 +176,10 @@ impl std::fmt::Debug for RemoteSync<'_> {
 
 impl<'a> RemoteSync<'a> {
     /// Starts syncing the local folder `local` to `device` on the remote host
-    /// `client` is connected to. The folder is listed first, so a folder over
-    /// the file limit is `usage` before anything starts on the server.
+    /// `client` is connected to. The folder is listed before the sync starts,
+    /// so a folder over the file limit is `usage` before anything starts on
+    /// the server, and after the watcher, so a file made in between isn't
+    /// missed.
     /// Nothing is copied until [`run`](Self::run). A local connection is
     /// `usage` (it syncs the folder itself, with `file.sync.start {local}`);
     /// a server without `transfer.put` is `daemon_stale`.
@@ -198,9 +206,10 @@ impl<'a> RemoteSync<'a> {
         let ignore = Ignore::new(!opts.no_default_ignore, &opts.ignore);
         let max_files = opts.max_files.unwrap_or(DEFAULT_MAX_FILES);
         client.require_command("transfer.put").await?;
-        let files = listing(&root, &ignore, max_files).await?;
 
-        // Subscribed and watching before the sync starts: nothing is missed.
+        // Subscribed and watching before the folder is listed and the sync
+        // starts: nothing is missed. A file the watcher reports that the
+        // first copy sends too is sent once (`sent` holds its stamp).
         let events = client.subscribe(&["file.sync."]).await?;
         let mut reconnects = client.subscribe_reconnects();
         reconnects.borrow_and_update();
@@ -212,6 +221,7 @@ impl<'a> RemoteSync<'a> {
         watcher
             .watch(&root, notify::RecursiveMode::Recursive)
             .map_err(|e| JidrError::unexpected(format!("can't watch {}: {e}", root.display())))?;
+        let files = listing(&root, &ignore, max_files).await?;
 
         let params = json!({
             "device": device,
@@ -221,7 +231,13 @@ impl<'a> RemoteSync<'a> {
             "max_files": max_files,
         });
         let info = client.call("file.sync.start", params.clone()).await?;
-        let (id, staging) = started(&info)?;
+        let (id, staging) = match started(&info) {
+            Ok(s) => s,
+            Err(e) => {
+                stop_started(client, &info).await;
+                return Err(e);
+            }
+        };
         Ok(Self {
             client,
             root,
@@ -233,7 +249,10 @@ impl<'a> RemoteSync<'a> {
             remote,
             info,
             sent: Sent::new(),
-            copy: Some(files),
+            copy: Some(Plan {
+                deletes: Vec::new(),
+                puts: files,
+            }),
             pending: Debouncer::default(),
             events,
             reconnects,
@@ -300,9 +319,9 @@ impl<'a> RemoteSync<'a> {
         let mut job: Option<Job<'a>> = None;
         loop {
             if job.is_none()
-                && let Some(files) = self.copy.take()
+                && let Some(copy) = self.copy.take()
             {
-                job = Some(self.job(Kind::Copy, Vec::new(), files));
+                job = Some(self.job(Kind::Copy, copy.deletes, copy.puts));
             }
             let due = self
                 .pending
@@ -354,13 +373,14 @@ impl<'a> RemoteSync<'a> {
                     if !self.root.is_dir() {
                         return Ok(self.stop_here("folder_gone").await);
                     }
-                    match plan_batch(
-                        &self.root,
-                        &changed,
-                        &self.ignore,
-                        self.max_files,
-                        &self.sent,
-                    ) {
+                    let planned = off_runtime({
+                        let (root, ignore, sent) =
+                            (self.root.clone(), self.ignore.clone(), self.sent.clone());
+                        let max_files = self.max_files;
+                        move || plan_batch(&root, &changed, &ignore, max_files, &sent)
+                    })
+                    .await;
+                    match planned {
                         Ok(plan) if plan.is_empty() => {}
                         Ok(plan) => job = Some(self.job(Kind::Batch, plan.deletes, plan.puts)),
                         Err(e) => self.send(SyncEvent::Failed {
@@ -509,8 +529,13 @@ impl<'a> RemoteSync<'a> {
     }
 
     /// Once the connection is back, starts the sync again in place of the
-    /// old one (`replace`), then copies the whole folder again: the new
-    /// staging folder is empty, and content the server holds isn't sent.
+    /// old one (`replace`), then copies the whole folder again. The new sync
+    /// keeps the old staging folder's files, so `sent` stays and every path
+    /// in it that is gone here now is deleted there first (files deleted
+    /// while the connection was down); every file is put again, but content
+    /// the server holds isn't sent. A server that started the new staging
+    /// folder empty (the old sync had already ended) answers those deletes
+    /// `not_found`, which is as good.
     async fn restart(&mut self) -> JidrResult<()> {
         self.send(SyncEvent::Reconnecting);
         self.restarting = true;
@@ -534,24 +559,48 @@ impl<'a> RemoteSync<'a> {
             // The answer came on the new connection, so its count is final
             // now (it may still have moved just after `wait_connected`).
             self.reconnects.borrow_and_update();
-            let (id, staging) = started(&info)?;
+            let (id, staging) = match started(&info) {
+                Ok(s) => s,
+                Err(e) => {
+                    // The old sync was replaced and the new one is unusable:
+                    // stop it rather than leave it running unfed.
+                    stop_started(self.client, &info).await;
+                    self.end("unknown".into());
+                    return Err(e);
+                }
+            };
             let replaced = std::mem::replace(&mut self.id, id);
             self.staging = staging;
             self.info = info;
-            self.sent.clear();
             self.pending = Debouncer::default();
             self.send(SyncEvent::Restarted {
                 id,
                 replaced,
                 staging: self.staging.clone(),
             });
-            match listing(&self.root, &self.ignore, self.max_files).await {
-                Ok(files) => {
-                    self.copy = Some(files);
+            let planned = off_runtime({
+                let (root, ignore, sent) =
+                    (self.root.clone(), self.ignore.clone(), self.sent.clone());
+                let max_files = self.max_files;
+                move || recopy(&root, &ignore, max_files, &sent)
+            })
+            .await;
+            match planned {
+                Ok(copy) => {
+                    self.copy = Some(copy);
                     self.restarting = false;
                 }
                 Err(e) => {
-                    self.stop_here("requested").await;
+                    let reason = if e
+                        .data
+                        .as_ref()
+                        .is_some_and(|d| d.get("max_files").is_some())
+                    {
+                        "too_many_files"
+                    } else {
+                        "folder_gone"
+                    };
+                    self.stop_here(reason).await;
                     return Err(e);
                 }
             }
@@ -670,7 +719,7 @@ async fn work(
         let Some(wire) = wire_path(&rel) else {
             continue;
         };
-        let path = format!("{}/{wire}", target.staging.trim_end_matches(['/', '\\']));
+        let path = in_staging(&target.staging, &wire);
         match client
             .call("transfer.delete", json!({ "path": path }))
             .await
@@ -687,11 +736,18 @@ async fn work(
     }
     let (total_files, total_bytes) = match kind {
         Kind::Copy => {
-            let bytes = puts
-                .iter()
-                .filter_map(|r| Stamp::of(&target.root.join(r)))
-                .map(|s| s.len)
-                .sum();
+            let bytes = off_runtime({
+                let (root, files) = (target.root.clone(), puts.clone());
+                move || {
+                    Ok(files
+                        .iter()
+                        .filter_map(|r| Stamp::of(&root.join(r)))
+                        .map(|s| s.len)
+                        .sum::<u64>())
+                }
+            })
+            .await
+            .unwrap_or(0);
             let files = puts.len() as u64;
             target.send(SyncEvent::Copying { files, bytes });
             (files, bytes)
@@ -738,9 +794,11 @@ struct Put {
     sent: u64,
 }
 
-/// `transfer.put`, then the writes the server still needs, then
-/// `transfer.finish`. `None` when the file went or changed while it was
-/// sent (the watcher reports it again).
+/// `transfer.put`, then, unless the server placed the file at once, the
+/// writes it still needs and `transfer.finish`. `None` when the file went or
+/// changed while it was sent (the watcher reports it again). When `finish`
+/// finds another hash than the one sent, the file is hashed again: it is
+/// sent once more if it changed, and fails (reported) if it didn't.
 async fn put(client: &Client, target: &Target, rel: &Path) -> JidrResult<Option<Put>> {
     let Some(wire) = wire_path(rel) else {
         return Err(JidrError::usage(format!(
@@ -749,68 +807,103 @@ async fn put(client: &Client, target: &Target, rel: &Path) -> JidrResult<Option<
         )));
     };
     let abs = target.root.join(rel);
-    let Some(stamp) = Stamp::of(&abs) else {
-        return Ok(None);
-    };
-    let hashed = {
-        let abs = abs.clone();
-        tokio::task::spawn_blocking(move || crate::files::hash_file(&abs))
-            .await
-            .ctx(ErrorCode::Unexpected, "hashing a file")?
-    };
-    let (size, sha256) = match hashed {
-        Ok(h) => h,
-        Err(e) if e.code == ErrorCode::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let up = client
-        .call(
-            "transfer.put",
-            json!({ "sync": target.sync, "path": wire, "size": size, "sha256": sha256 }),
-        )
-        .await;
-    let up = match up {
-        Ok(up) => up,
-        // The sync ended: its `file.sync.stopped` says why.
-        Err(e) if e.code == ErrorCode::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let Some(id) = up["id"].as_str() else {
-        return Err(JidrError::unexpected("bad transfer.put reply"));
-    };
-    let offset = up["offset"].as_u64().unwrap_or(0);
-    if offset >= size {
-        // Known content: placed already, `finish` isn't needed.
-        return Ok(Some(Put { stamp, sent: 0 }));
-    }
-    let chunk = up["chunk_size"].as_u64().unwrap_or(1 << 20).max(1);
-    let written = client.write_upload(&abs, id, size, offset, chunk).await;
-    let finished = match written {
-        Ok(_) => client.call("transfer.finish", json!({ "id": id })).await,
-        Err(e) => Err(e),
-    };
-    match finished {
-        Ok(_) => Ok(Some(Put {
-            stamp,
-            sent: size - offset,
-        })),
-        Err(e) if is_lost(&e) => Err(e),
-        // The file changed while it was sent: the server dropped the upload.
-        Err(e) if reason(&e) == Some("hash_mismatch") => Ok(None),
-        Err(e) => {
-            // The file went or shrank here, or the sync ended there: drop
-            // the open upload, which counts against the connection's 4 (the
-            // server already did when the sync ended).
-            if let Some(part) = part_path(&target.staging, target.sync, id) {
-                let _ = client
-                    .call("transfer.delete", json!({ "path": part }))
-                    .await;
-            }
-            if e.code == ErrorCode::NotFound || Stamp::of(&abs) != Some(stamp) {
-                return Ok(None);
-            }
-            Err(e)
+    let mut retried = false;
+    loop {
+        let Some(stamp) = Stamp::of(&abs) else {
+            return Ok(None);
+        };
+        let Some((size, sha256)) = hash(&abs).await? else {
+            return Ok(None);
+        };
+        let up = client
+            .call(
+                "transfer.put",
+                json!({ "sync": target.sync, "path": wire, "size": size, "sha256": sha256 }),
+            )
+            .await;
+        let up = match up {
+            Ok(up) => up,
+            // The sync ended: its `file.sync.stopped` says why.
+            Err(e) if e.code == ErrorCode::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let Some(id) = up["id"].as_str() else {
+            return Err(JidrError::unexpected("bad transfer.put reply"));
+        };
+        let offset = up["offset"].as_u64().unwrap_or(0);
+        if is_placed(&up, offset, size) {
+            return Ok(Some(Put { stamp, sent: 0 }));
         }
+        let chunk = up["chunk_size"].as_u64().unwrap_or(1 << 20).max(1);
+        let written = client.write_upload(&abs, id, size, offset, chunk).await;
+        let finished = match written {
+            Ok(_) => client.call("transfer.finish", json!({ "id": id })).await,
+            Err(e) => Err(e),
+        };
+        match finished {
+            Ok(_) => {
+                return Ok(Some(Put {
+                    stamp,
+                    sent: size.saturating_sub(offset),
+                }));
+            }
+            Err(e) if is_lost(&e) => return Err(e),
+            // The server dropped the upload. A file that changed while it
+            // was sent goes again (once; after that the watcher has it).
+            Err(e) if reason(&e) == Some("hash_mismatch") => match hash(&abs).await? {
+                None => return Ok(None),
+                Some((s, h)) if s == size && h == sha256 => return Err(e),
+                Some(_) if retried => return Ok(None),
+                Some(_) => retried = true,
+            },
+            Err(e) => {
+                // The file went or shrank here, or the sync ended there: drop
+                // the open upload, which counts against the connection's 4
+                // (the server already did when the sync ended).
+                if let Some(part) = part_path(&target.staging, target.sync, id) {
+                    let _ = client
+                        .call("transfer.delete", json!({ "path": part }))
+                        .await;
+                }
+                if e.code == ErrorCode::NotFound || Stamp::of(&abs) != Some(stamp) {
+                    return Ok(None);
+                }
+                return Err(e);
+            }
+        }
+    }
+}
+
+/// Whether a `transfer.put` answer placed the file at once, so there is
+/// nothing to write or finish. A server that answers `placed` says so; an
+/// older one placed known content (`offset == size`) but not an empty file,
+/// which it left open until `finish`.
+fn is_placed(up: &Value, offset: u64, size: u64) -> bool {
+    match up["placed"].as_bool() {
+        Some(placed) => placed,
+        None => offset >= size && size > 0,
+    }
+}
+
+/// A file's size and SHA-256, read off the async runtime; `None` when it is
+/// gone.
+async fn hash(abs: &Path) -> JidrResult<Option<(u64, String)>> {
+    let abs = abs.to_owned();
+    let hashed = tokio::task::spawn_blocking(move || crate::files::hash_file(&abs))
+        .await
+        .ctx(ErrorCode::Unexpected, "hashing a file")?;
+    match hashed {
+        Ok(h) => Ok(Some(h)),
+        Err(e) if e.code == ErrorCode::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Stops the sync a `file.sync.start` answer names, if it names one: the
+/// answer was unusable, so nothing would feed that sync.
+async fn stop_started(client: &Client, info: &Value) {
+    if let Some(id) = info["id"].as_str() {
+        let _ = client.call("file.sync.stop", json!({ "id": id })).await;
     }
 }
 
@@ -839,9 +932,35 @@ fn listed(list: &Value, id: Uuid) -> bool {
 /// The folder's files, listed off the async runtime.
 async fn listing(root: &Path, ignore: &Ignore, max_files: u64) -> JidrResult<Vec<PathBuf>> {
     let (root, ignore) = (root.to_owned(), ignore.clone());
-    tokio::task::spawn_blocking(move || list_files(&root, &ignore, max_files))
+    off_runtime(move || list_files(&root, &ignore, max_files)).await
+}
+
+/// Runs filesystem work (walks, stats) on the blocking pool, so the runtime
+/// keeps forwarding events and noticing a broken connection meanwhile.
+async fn off_runtime<T: Send + 'static>(
+    work: impl FnOnce() -> JidrResult<T> + Send + 'static,
+) -> JidrResult<T> {
+    tokio::task::spawn_blocking(work)
         .await
-        .ctx(ErrorCode::Unexpected, "listing a folder")?
+        .ctx(ErrorCode::Unexpected, "reading the folder")?
+}
+
+/// `wire` (parts joined with `/`) inside the staging folder, joined with the
+/// separator the staging path itself uses: a Windows server's `\\?\…`
+/// paths don't take `/` as one.
+fn in_staging(staging: &str, wire: &str) -> String {
+    let staging = staging.trim_end_matches(['/', '\\']);
+    let sep = staging
+        .chars()
+        .rev()
+        .find(|c| matches!(c, '/' | '\\'))
+        .unwrap_or('/');
+    let wire = if sep == '/' {
+        wire.to_owned()
+    } else {
+        wire.replace('/', &sep.to_string())
+    };
+    format!("{staging}{sep}{wire}")
 }
 
 /// A relative path as `transfer.put` takes it: its parts joined with `/`
@@ -930,16 +1049,36 @@ fn plan_batch(
             deletes.insert(rel.clone());
         }
     }
-    // A delete inside another one is covered by it.
-    let all = deletes.clone();
-    let deletes = deletes
-        .into_iter()
-        .filter(|d| !all.iter().any(|o| o != d && d.starts_with(o)))
-        .collect();
     Ok(Plan {
-        deletes,
+        deletes: outermost(deletes),
         puts: puts.into_iter().collect(),
     })
+}
+
+/// The full copy after a reconnect: every file is put, after deleting each
+/// path that was `sent` and is no longer there (a folder that went is one
+/// delete).
+fn recopy(root: &Path, ignore: &Ignore, max_files: u64, sent: &Sent) -> JidrResult<Plan> {
+    let files = list_files(root, ignore, max_files)?;
+    let listed: BTreeSet<&PathBuf> = files.iter().collect();
+    let gone = sent
+        .keys()
+        .filter(|k| !listed.contains(k))
+        .map(|k| gone_from(root, Path::new(""), k))
+        .collect();
+    Ok(Plan {
+        deletes: outermost(gone),
+        puts: files,
+    })
+}
+
+/// The deletes that aren't inside another one (which covers them).
+fn outermost(deletes: BTreeSet<PathBuf>) -> Vec<PathBuf> {
+    deletes
+        .iter()
+        .filter(|d| !deletes.iter().any(|o| o != *d && d.starts_with(o)))
+        .cloned()
+        .collect()
 }
 
 /// The paths sent inside `rel` (all of them for the empty path).
@@ -1019,6 +1158,61 @@ mod tests {
         assert_eq!(part_path(&format!("/data/other/{sync}"), sync, "u1"), None);
         assert_eq!(part_path(&format!("sync/{sync}"), sync, "u1"), None);
         assert_eq!(part_path("/data/transfers/sync/x", sync, "u1"), None);
+    }
+
+    #[test]
+    fn staging_paths_use_the_staging_folders_separator() {
+        let sync = Uuid::nil();
+        assert_eq!(
+            in_staging(&format!("/data/transfers/sync/{sync}"), "a/b.txt"),
+            format!("/data/transfers/sync/{sync}/a/b.txt")
+        );
+        assert_eq!(
+            in_staging(&format!("/data/transfers/sync/{sync}/"), "a.txt"),
+            format!("/data/transfers/sync/{sync}/a.txt")
+        );
+        // A Windows server's canonical (verbatim) staging folder.
+        assert_eq!(
+            in_staging(&format!("\\\\?\\C:\\J\\transfers\\sync\\{sync}"), "a/b.txt"),
+            format!("\\\\?\\C:\\J\\transfers\\sync\\{sync}\\a\\b.txt")
+        );
+    }
+
+    /// Regression (CR-1): an empty file is finished unless the server says
+    /// it placed it; an older server's known content (`offset == size`) was
+    /// placed.
+    #[test]
+    fn only_a_placed_put_skips_finish() {
+        assert!(is_placed(&json!({ "placed": true, "offset": 0 }), 0, 0));
+        assert!(!is_placed(&json!({ "placed": false, "offset": 5 }), 5, 5));
+        assert!(!is_placed(&json!({ "placed": false, "offset": 0 }), 0, 0));
+        // No `placed`: an older server.
+        assert!(is_placed(&json!({ "offset": 5 }), 5, 5));
+        assert!(!is_placed(&json!({ "offset": 0 }), 0, 0));
+        assert!(!is_placed(&json!({ "offset": 2 }), 2, 5));
+    }
+
+    /// Regression (CR-5): after a reconnect, paths sent before and gone here
+    /// now are deleted in the (kept) staging folder; every file is put.
+    #[test]
+    fn a_recopy_deletes_what_went_and_puts_every_file() {
+        let t = tempfile::tempdir().unwrap();
+        write(t.path(), "keep.txt", b"k");
+        write(t.path(), "gone.txt", b"g");
+        write(t.path(), "dir/a.txt", b"a");
+        write(t.path(), "x", b"file");
+        let sent = sent_of(t.path(), &["keep.txt", "gone.txt", "dir/a.txt", "x"]);
+        std::fs::remove_file(t.path().join("gone.txt")).unwrap();
+        std::fs::remove_dir_all(t.path().join("dir")).unwrap();
+        std::fs::remove_file(t.path().join("x")).unwrap();
+        write(t.path(), "x/inner.txt", b"i");
+        write(t.path(), "new.txt", b"n");
+        let got = recopy(t.path(), &Ignore::new(true, &[]), 100, &sent).unwrap();
+        assert_eq!(got.deletes, [p("dir"), p("gone.txt"), p("x")]);
+        assert_eq!(got.puts, [p("keep.txt"), p("new.txt"), p("x/inner.txt")]);
+        // Nothing was sent yet: nothing to delete.
+        let fresh = recopy(t.path(), &Ignore::new(true, &[]), 100, &Sent::new()).unwrap();
+        assert!(fresh.deletes.is_empty());
     }
 
     #[test]
