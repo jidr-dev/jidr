@@ -337,8 +337,17 @@ async fn an_output_path_in_staging_is_reserved() {
     let h = Harness::start().await;
     logging_adb(&h);
     let mut local = h.client().await;
-    running_device(&mut local, "P").await;
+    // A loaded machine (another build holding it) can be slow to answer.
+    local.read_timeout = Duration::from_secs(60);
+    local
+        .ok("device.create", json!({ "name": "P", "image": "35" }))
+        .await;
+    // `jobs.wait` with a `timeout_s`, so no single read waits on the boot.
+    local
+        .run_long("device.start", json!({ "device": "P" }))
+        .await;
     let mut c = remote(&h).await;
+    c.read_timeout = Duration::from_secs(60);
     let s = c
         .ok(
             "file.sync.start",
@@ -352,6 +361,8 @@ async fn an_output_path_in_staging_is_reserved() {
         staging.clone(),
         sync_dir.clone(),
         sync_dir.join("other").join("x.png"),
+        // `sync` in another case is the same folder on APFS or NTFS.
+        h.paths.transfers_dir().join("SYNC").join("x.png"),
     ] {
         let r = c
             .call(
@@ -641,18 +652,22 @@ async fn a_put_of_known_content_is_placed_at_once() {
     let up = c
         .ok("transfer.put", put_params(&sync, "index.html", &bytes))
         .await;
+    assert_eq!(up["placed"], false, "{up}");
     send(&mut c, &up, &bytes, 1000).await;
     c.ok("transfer.finish", json!({ "id": up["id"] })).await;
 
-    // Another path, same content: in place before any write.
+    // Another path, same content: in place before any write, and nothing
+    // to finish (the id names no open upload).
     let again = c
         .ok("transfer.put", put_params(&sync, "copy/index.html", &bytes))
         .await;
     assert_eq!(again["offset"], bytes.len(), "{again}");
+    assert_eq!(again["placed"], true, "{again}");
     let dest = staging.join("copy").join("index.html");
+    assert_eq!(again["path"], dest.to_str().unwrap(), "{again}");
     assert_eq!(std::fs::read(&dest).unwrap(), bytes);
-    let done = c.ok("transfer.finish", json!({ "id": again["id"] })).await;
-    assert_eq!(done["path"], dest.to_str().unwrap(), "{done}");
+    let e = c.err("transfer.finish", json!({ "id": again["id"] })).await;
+    assert_eq!(e["data"]["code"], "not_found", "{e}");
     // Nothing is left open.
     let list = c.ok("transfer.list", json!({})).await;
     assert_eq!(list["uploads"], json!([]), "{list}");
@@ -662,6 +677,7 @@ async fn a_put_of_known_content_is_placed_at_once() {
         .ok("transfer.put", put_params(&sync, "index.html", &bytes))
         .await;
     assert_eq!(same["offset"], bytes.len(), "{same}");
+    assert_eq!(same["placed"], true, "{same}");
     assert_eq!(std::fs::read(staging.join("index.html")).unwrap(), bytes);
     no_part_in(&h.paths.transfers_dir());
 
@@ -671,6 +687,7 @@ async fn a_put_of_known_content_is_placed_at_once() {
         .ok("transfer.put", put_params(&sync, "old.html", &bytes))
         .await;
     assert_eq!(over["offset"], bytes.len(), "{over}");
+    assert_eq!(over["placed"], true, "{over}");
     assert_eq!(std::fs::read(staging.join("old.html")).unwrap(), bytes);
     c.ok("file.sync.stop", json!({ "id": sync })).await;
     assert!(!staging.exists());
@@ -685,6 +702,7 @@ async fn a_put_of_known_content_is_placed_at_once() {
         .ok("transfer.put", put_params(&s["id"], "index.html", &bytes))
         .await;
     assert_eq!(later["offset"], bytes.len(), "{later}");
+    assert_eq!(later["placed"], true, "{later}");
     assert_eq!(std::fs::read(staging.join("index.html")).unwrap(), bytes);
     no_part_in(&staging);
     h.stop().await;
@@ -767,11 +785,203 @@ async fn a_put_whose_sync_ends_fails_cleanly() {
     assert!(part.is_file());
 
     local.ok("file.sync.stop", json!({ "id": sync })).await;
+    // The sync's end took its open put with it.
+    assert!(!part.exists());
+    let list = c.ok("transfer.list", json!({})).await;
+    assert_eq!(list["uploads"], json!([]), "{list}");
     let e = c.err("transfer.finish", json!({ "id": up["id"] })).await;
     assert_eq!(e["data"]["code"], "not_found", "{e}");
-    assert!(!part.exists());
     assert!(!staging.exists());
     let e = c.err("transfer.finish", json!({ "id": up["id"] })).await;
     assert_eq!(e["data"]["code"], "not_found", "{e}");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn empty_files_are_placed_at_once_and_reach_the_device() {
+    let h = Harness::start().await;
+    let log = logging_adb(&h);
+    let mut local = h.client().await;
+    let (mut c, sync, staging) = with_sync(&h, &mut local).await;
+
+    // Five on one connection: none holds an open upload.
+    for n in 0..5 {
+        let path = format!("e/{n}.keep");
+        let up = c.ok("transfer.put", put_params(&sync, &path, b"")).await;
+        assert_eq!(up["placed"], true, "{up}");
+        assert_eq!(up["offset"], 0, "{up}");
+        let dest = staging.join("e").join(format!("{n}.keep"));
+        assert_eq!(up["path"], dest.to_str().unwrap(), "{up}");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"");
+    }
+    let list = c.ok("transfer.list", json!({})).await;
+    assert_eq!(list["uploads"], json!([]), "{list}");
+    no_part_in(&h.paths.transfers_dir());
+
+    // A wrong sha256 for no bytes is refused at once.
+    let mut bad = put_params(&sync, "bad.keep", b"");
+    bad["sha256"] = json!(sha(b"x"));
+    let e = c.err("transfer.put", bad).await;
+    assert_eq!(e["data"]["details"]["reason"], "hash_mismatch", "{e}");
+    assert!(!staging.join("bad.keep").exists());
+
+    // The sync pushes them.
+    logged(&log, &staging.join("e").display().to_string()).await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn placed_puts_leave_the_upload_table_alone() {
+    let h = Harness::start().await;
+    logging_adb(&h);
+    let mut local = h.client().await;
+    let (mut c, sync, staging) = with_sync(&h, &mut local).await;
+    let bytes = b"known".to_vec();
+    let up = c
+        .ok("transfer.put", put_params(&sync, "k.txt", &bytes))
+        .await;
+    send(&mut c, &up, &bytes, 1000).await;
+    c.ok("transfer.finish", json!({ "id": up["id"] })).await;
+
+    // Five known puts in a row: no `too_many_uploads`.
+    for n in 0..5 {
+        let up = c
+            .ok(
+                "transfer.put",
+                put_params(&sync, &format!("k{n}.txt"), &bytes),
+            )
+            .await;
+        assert_eq!(up["placed"], true, "{up}");
+        assert_eq!(
+            std::fs::read(staging.join(format!("k{n}.txt"))).unwrap(),
+            bytes
+        );
+    }
+    // The table is as it was: four new uploads still open, a fifth doesn't.
+    for n in 0..4 {
+        let other = format!("new {n}");
+        let up = c
+            .ok(
+                "transfer.put",
+                put_params(&sync, &format!("n{n}.txt"), other.as_bytes()),
+            )
+            .await;
+        assert_eq!(up["placed"], false, "{up}");
+    }
+    let e = c
+        .err("transfer.put", put_params(&sync, "n4.txt", b"new 4"))
+        .await;
+    assert_eq!(e["data"]["details"]["reason"], "too_many_uploads", "{e}");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_closed_connection_takes_its_open_puts_with_its_sync() {
+    let h = Harness::start().await;
+    logging_adb(&h);
+    let mut local = h.client().await;
+    let mut sub = subscribed(&h).await;
+    let (mut c, sync, _staging) = with_sync(&h, &mut local).await;
+    let bytes: Vec<u8> = (0..2000u32).map(|i| (i % 17) as u8).collect();
+    let up = c
+        .ok("transfer.put", put_params(&sync, "big.bin", &bytes))
+        .await;
+    send(&mut c, &up, &bytes[..1000], 1000).await;
+    let part = h
+        .paths
+        .transfers_dir()
+        .join(format!("{}.part", up["id"].as_str().unwrap()));
+    assert!(part.is_file());
+
+    drop(c);
+    assert_eq!(stopped(&mut sub, &sync).await, "client_gone");
+    assert!(!part.exists());
+    let list = local.ok("transfer.list", json!({})).await;
+    assert_eq!(list["uploads"], json!([]), "{list}");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn only_the_connection_that_put_writes_and_finishes_it() {
+    let h = Harness::start().await;
+    logging_adb(&h);
+    let mut local = h.client().await;
+    let (mut c, sync, staging) = with_sync(&h, &mut local).await;
+    let bytes = b"mine".to_vec();
+    let up = c
+        .ok("transfer.put", put_params(&sync, "m.txt", &bytes))
+        .await;
+
+    let mut other = remote(&h).await;
+    for conn in [&mut other, &mut local] {
+        let e = conn
+            .err(
+                "transfer.write",
+                json!({ "id": up["id"], "offset": 0, "data": b64(&bytes) }),
+            )
+            .await;
+        assert_eq!(e["data"]["code"], "usage", "{e}");
+        let e = conn.err("transfer.finish", json!({ "id": up["id"] })).await;
+        assert_eq!(e["data"]["code"], "usage", "{e}");
+    }
+    // The owner's put is untouched.
+    send(&mut c, &up, &bytes, 1000).await;
+    c.ok("transfer.finish", json!({ "id": up["id"] })).await;
+    assert_eq!(std::fs::read(staging.join("m.txt")).unwrap(), bytes);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn replace_adopts_the_old_staging_folder() {
+    let h = Harness::start().await;
+    let log = logging_adb(&h);
+    let mut local = h.client().await;
+    let mut sub = subscribed(&h).await;
+    let (mut first, old, old_staging) = with_sync(&h, &mut local).await;
+    synced(&mut sub, &old, |_| true).await;
+    let bytes = b"kept".to_vec();
+    let up = first
+        .ok("transfer.put", put_params(&old, "a/kept.txt", &bytes))
+        .await;
+    send(&mut first, &up, &bytes, 1000).await;
+    first.ok("transfer.finish", json!({ "id": up["id"] })).await;
+    let gone = old_staging.join("a").join("gone.txt");
+    std::fs::write(&gone, "gone").unwrap();
+
+    // A reconnected client replaces its sync: the files stay, under the
+    // new sync's staging folder.
+    let mut second = remote(&h).await;
+    let new = second
+        .ok(
+            "file.sync.start",
+            json!({ "device": "P", "remote": "/sdcard/Download/site", "replace": old }),
+        )
+        .await;
+    assert_eq!(stopped(&mut sub, &old).await, "requested");
+    assert!(!old_staging.exists());
+    let staging = staging_of(&h, &new);
+    assert_eq!(
+        std::fs::read(staging.join("a").join("kept.txt")).unwrap(),
+        bytes
+    );
+    assert!(staging.join("a").join("gone.txt").is_file());
+    synced(&mut sub, &new["id"], |_| true).await;
+
+    // The new connection deletes what went while it was away; the device
+    // follows (the log is cleared first: earlier batches name that path too).
+    std::fs::write(&log, "").unwrap();
+    second
+        .ok(
+            "transfer.delete",
+            json!({ "path": staging.join("a").join("gone.txt") }),
+        )
+        .await;
+    assert!(!staging.join("a").join("gone.txt").exists());
+    logged(&log, "/sdcard/Download/site/a/gone.txt").await;
+    // The old connection can't put into the new sync, nor delete in it.
+    let e = first
+        .err("transfer.put", put_params(&new["id"], "x.txt", b"x"))
+        .await;
+    assert_eq!(e["data"]["code"], "usage", "{e}");
     h.stop().await;
 }
