@@ -67,6 +67,34 @@ fn bad_names_urls_and_duplicates_are_refused() {
     assert_eq!(h.list().len(), 1, "nothing was added");
 }
 
+/// `any` and `local` are reserved for new hosts (D58), whatever the case.
+#[test]
+fn reserved_names_are_refused_by_add() {
+    let mut h = Hosts::default();
+    for name in ["any", "Any", "ANY", "local", "Local"] {
+        let e = h.add(name, "ssh://me@x").unwrap_err();
+        assert_eq!(e.code, ErrorCode::Usage, "{name}");
+        assert!(e.message.contains("reserved"), "{}", e.message);
+    }
+    assert!(h.list().is_empty());
+    h.add("anywhere", "ssh://me@x").unwrap();
+}
+
+/// A `hosts.json` written before the names were reserved still loads.
+#[test]
+fn an_existing_reserved_name_still_loads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = paths(&tmp);
+    std::fs::create_dir_all(&p.data).unwrap();
+    std::fs::write(
+        p.hosts_file(),
+        r#"{"hosts":[{"name":"any","url":"ssh://me@x","added_at":"2026-01-01T00:00:00Z"}]}"#,
+    )
+    .unwrap();
+    let h = Hosts::load(&p).unwrap();
+    assert_eq!(h.list()[0].name, "any");
+}
+
 #[test]
 fn a_hand_edited_bad_file_is_an_error_and_is_left_alone() {
     let tmp = tempfile::tempdir().unwrap();

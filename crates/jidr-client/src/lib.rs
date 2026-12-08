@@ -28,6 +28,7 @@ use uuid::Uuid;
 
 pub mod files;
 pub mod hosts;
+pub mod placement;
 pub mod resolve;
 pub mod ssh;
 pub mod transport;

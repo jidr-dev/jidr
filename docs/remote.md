@@ -116,7 +116,7 @@ jidr remote test mini                       # version, devices and RAM budget
 jidr remote rm mini                         # forget it (nothing changes on the server)
 ```
 
-`remote add` saves the host in `hosts.json` in Jidr's data folder, and removes it again if the check fails. The error names the cause: an untrusted host key (connect once with plain `ssh` to accept it), a refused key, a server without `jidr` on its `PATH`, or an unreachable host. The URL form is `ssh://[user@]host[:port]`; host names and the exact rules are in [cli.md](cli.md#remote-hosts).
+`remote add` saves the host in `hosts.json` in Jidr's data folder, and removes it again if the check fails. The names `any` and `local` are reserved and refused. The error names the cause: an untrusted host key (connect once with plain `ssh` to accept it), a refused key, a server without `jidr` on its `PATH`, or an unreachable host. The URL form is `ssh://[user@]host[:port]`; host names and the exact rules are in [cli.md](cli.md#remote-hosts).
 
 ## Using a server from the CLI
 

@@ -101,6 +101,20 @@ pub fn check_host_name(name: &str) -> JidrResult<()> {
     }
 }
 
+/// Names MCP's placement uses (`host: "any"`) and `local`: refused for a new
+/// host (D58). [`Hosts::load`] doesn't check them, so an older entry with one
+/// still loads and is reached through its `name/` prefix.
+const RESERVED_NAMES: [&str; 2] = ["any", "local"];
+
+fn check_new_host_name(name: &str) -> JidrResult<()> {
+    if RESERVED_NAMES.iter().any(|r| name.eq_ignore_ascii_case(r)) {
+        return Err(JidrError::usage(format!(
+            "'{name}' is reserved: it means any host in MCP's placement; pick another name"
+        )));
+    }
+    Ok(())
+}
+
 /// The contents of `hosts.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hosts {
@@ -167,6 +181,7 @@ impl Hosts {
     /// Adds a host. The name must be valid and unused, the URL `ssh://`.
     pub fn add(&mut self, name: &str, url: &str) -> JidrResult<&Host> {
         check_host_name(name)?;
+        check_new_host_name(name)?;
         SshTarget::parse(url)?;
         if self.get(name).is_some() {
             return Err(JidrError::usage(format!(
