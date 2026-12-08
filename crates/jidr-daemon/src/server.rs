@@ -16,11 +16,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::broadcast;
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::Daemon;
 use crate::audit::{Origin, RemoteConn};
+use crate::pairing::{self, PAIR_METHOD};
 use crate::rpc::{
     self, HelloParams, HelloResult, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR, Request,
     Response, RpcError,
@@ -56,12 +57,14 @@ fn line(v: &impl serde::Serialize) -> String {
 /// Serves one connection. `origin` is `None` on the daemon's socket, where
 /// a `dial` line may mark the connection remote; a transport that already
 /// knows the origin (the TLS listener, D57) passes it, and the connection
-/// starts out remote.
+/// starts out remote. `slot` is an unpaired TLS connection's handshake
+/// slot, given back when it pairs or closes.
 pub(crate) async fn handle_connection(
     daemon: Arc<Daemon>,
     r: Reader,
     mut w: Writer,
     origin: Option<Origin>,
+    mut slot: Option<OwnedSemaphorePermit>,
 ) {
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     let writer = tokio::spawn(async move {
@@ -77,10 +80,10 @@ pub(crate) async fn handle_connection(
     });
     let conn = daemon.client_connected();
     let hello = Arc::new(AtomicBool::new(false));
-    // A TLS key that isn't paired (D57): small lines, a deadline, and its
-    // first request closes the connection.
-    let unpaired = matches!(origin, Some(Origin::Tls { client: None, .. }));
-    let max_line = if unpaired {
+    // A TLS key that isn't paired (D57): small lines, a deadline, and only
+    // `pair` keeps the connection open.
+    let mut unpaired = matches!(origin, Some(Origin::Tls { client: None, .. }));
+    let mut max_line = if unpaired {
         UNPAIRED_MAX_LINE
     } else {
         MAX_LINE
@@ -181,6 +184,26 @@ pub(crate) async fn handle_connection(
             // Before `daemon.shutdown`, `hello` and every connection-scoped
             // method (D57).
             let id = req.id.clone().unwrap_or(Value::Null);
+            if req.method == PAIR_METHOD
+                && let Some(r) = remote.as_deref()
+            {
+                match pairing::pair(&daemon, conn, r, req.params) {
+                    Ok((name, paired)) => {
+                        // Paired: a remote connection like any other, with
+                        // its slot given back and the full line length.
+                        remote = Some(Arc::new(paired));
+                        unpaired = false;
+                        max_line = MAX_LINE;
+                        drop(slot.take());
+                        let _ = tx.send(line(&Response::ok(id, json!({ "name": name }))));
+                        continue;
+                    }
+                    Err(e) => {
+                        let _ = tx.send(line(&Response::err(id, RpcError::from_jidr(&e))));
+                        break;
+                    }
+                }
+            }
             let _ = tx.send(line(&Response::err(id, RpcError::from_jidr(&not_paired()))));
             break;
         }
@@ -189,6 +212,15 @@ pub(crate) async fn handle_connection(
             // Notifications from clients have no meaning here.
             continue;
         };
+        if req.method == PAIR_METHOD {
+            let _ = tx.send(line(&Response::err(
+                id,
+                RpcError::from_jidr(&JidrError::usage(
+                    "pair is only for a TLS connection whose key isn't paired yet",
+                )),
+            )));
+            continue;
+        }
         if req.method == "daemon.shutdown" {
             // Allowed before hello, so a newer client can replace a stale
             // daemon. Running emulators keep running and are re-adopted.
@@ -290,6 +322,7 @@ pub(crate) async fn handle_connection(
     for t in streams.into_iter().chain(subscription) {
         t.abort();
     }
+    drop(slot);
     drop(tx);
     // The writer has flushed every line, `stream.open`'s answer included.
     if let (Ok(mut w), Some(prepared)) = (writer.await, opened) {

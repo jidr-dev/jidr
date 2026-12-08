@@ -12,6 +12,7 @@ pub mod jobs;
 pub mod leases;
 pub mod lifecycle;
 pub mod locks;
+pub(crate) mod pairing;
 pub mod physical;
 pub mod pool;
 pub mod protocol_doc;
@@ -163,6 +164,7 @@ impl DaemonBuilder {
         registry.register(Arc::new(server_provider::ServerProvider::new(
             tls.clone(),
             self.server,
+            &host.name,
         )))?;
         for p in self.providers {
             registry.register(p)?;
@@ -338,7 +340,7 @@ impl Daemon {
                 }
                 accepted = listener.accept() => match accepted {
                     Ok((r, w)) => {
-                        tokio::spawn(server::handle_connection(self.clone(), r, w, None));
+                        tokio::spawn(server::handle_connection(self.clone(), r, w, None, None));
                     }
                     Err(e) => tracing::warn!("accept failed: {e}"),
                 },

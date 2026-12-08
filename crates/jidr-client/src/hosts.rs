@@ -84,22 +84,9 @@ fn is_ssh_word(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
-/// A host's short name: what comes before the `/` in `mini/Pixel`.
-pub fn check_host_name(name: &str) -> JidrResult<()> {
-    let ok = !name.is_empty()
-        && name.len() <= 63
-        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-    if ok {
-        Ok(())
-    } else {
-        Err(JidrError::usage(format!(
-            "'{name}' is not a host name: use letters, digits, '.', '_' and '-' (at most 63, starting with a letter or digit)"
-        )))
-    }
-}
+/// A host's short name: the rules live in `jidr-core`, so the daemon checks
+/// paired TLS clients' names the same way (D57).
+pub use jidr_core::check_host_name;
 
 /// The contents of `hosts.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

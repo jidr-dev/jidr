@@ -4,6 +4,7 @@
 pub mod cancel;
 pub mod error;
 pub mod model;
+pub mod names;
 pub mod paths;
 pub mod physical;
 pub mod process;
@@ -17,6 +18,7 @@ pub mod track;
 pub use cancel::Cancel;
 pub use error::{ErrorCode, JidrError, JidrResult, ResultExt};
 pub use model::*;
+pub use names::check_host_name;
 pub use paths::{Endpoint, JidrPaths};
 pub use physical::{
     PhoneBattery, PhoneConnectInfo, PhoneConnection, PhoneScreen, PhoneState, PhysicalDevice,

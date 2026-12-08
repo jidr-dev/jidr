@@ -5,8 +5,9 @@
 //! `<data>/tls/listen.json`. Each accepted connection goes through
 //! [`crate::server::handle_connection`] as a remote connection, exactly like a
 //! `dial` one. A key that isn't in `<data>/tls/clients.json` is unpaired: it
-//! keeps its handshake slot, has a short time to pair and small lines, and its
-//! first request is answered with `not_paired` and closes the connection.
+//! keeps its handshake slot, has a short time to pair and small lines, may
+//! only call `pair` ([`crate::pairing`]), and any other first request is
+//! answered with `not_paired` and closes the connection.
 //!
 //! `server.listen` (in [`crate::server_provider`]) moves, starts or stops it
 //! while the daemon runs; open connections stay when it stops.
@@ -27,6 +28,7 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::Daemon;
 use crate::audit::Origin;
+use crate::pairing::{Pairing, free_name};
 
 /// Longest request line of an unpaired connection.
 pub const UNPAIRED_MAX_LINE: usize = 4 * 1024;
@@ -70,6 +72,8 @@ pub struct TlsListener {
     key_file: PathBuf,
     pub(crate) limits: TlsLimits,
     pub(crate) paired: PairedClients,
+    /// The pending pairing tokens (`server.pair`), in memory only.
+    pub(crate) pairing: Pairing,
     task: Mutex<Option<JoinHandle<()>>>,
     bound: Bound,
     /// The serving daemon, set by [`start`](Self::start): accepted
@@ -86,6 +90,7 @@ impl TlsListener {
             key_file: paths.server_key_file(),
             limits,
             paired: PairedClients::load(&paths.paired_clients_file()),
+            pairing: Pairing::default(),
             task: Mutex::new(None),
             bound: Arc::new(Mutex::new(None)),
             daemon: Mutex::new(Weak::new()),
@@ -354,16 +359,16 @@ async fn accept(
         return;
     };
     let client = daemon.tls.paired.lookup(&pin);
-    // An unpaired connection keeps its slot until it closes, so there are at
-    // most `limits.handshakes` of them.
-    let _slot = client.is_none().then_some(permit);
+    // An unpaired connection keeps its slot until it pairs or closes, so
+    // there are at most `limits.handshakes` of them.
+    let slot = client.is_none().then_some(permit);
     let origin = Origin::Tls {
         peer,
         pin: pin.to_string(),
         client,
     };
     let (r, w) = tokio::io::split(tls);
-    crate::server::handle_connection(daemon, Box::new(r), Box::new(w), Some(origin)).await;
+    crate::server::handle_connection(daemon, Box::new(r), Box::new(w), Some(origin), slot).await;
 }
 
 /// One entry of `clients.json`.
@@ -396,11 +401,39 @@ impl ClientsFile {
             ))),
         }
     }
+
+    /// Writes `path` through a temp file and a rename, mode 0600 on Unix.
+    fn write(&self, path: &Path) -> JidrResult<()> {
+        let text = serde_json::to_string_pretty(self)
+            .ctx(ErrorCode::Unexpected, "encoding clients.json")?;
+        let fail = |e: std::io::Error| JidrError::unexpected(format!("{}: {e}", path.display()));
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(fail)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        // A leftover temp file may have other permissions: start afresh.
+        let _ = std::fs::remove_file(&tmp);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(&tmp)
+            .and_then(|mut f| {
+                std::io::Write::write_all(&mut f, text.as_bytes())?;
+                f.sync_all()
+            })
+            .and_then(|()| std::fs::rename(&tmp, path))
+            .map_err(fail)
+    }
 }
 
 /// The paired clients, loaded from `clients.json` when the daemon starts.
 #[derive(Debug)]
 pub(crate) struct PairedClients {
+    path: PathBuf,
     clients: Mutex<Vec<(Pin, String)>>,
 }
 
@@ -423,8 +456,38 @@ impl PairedClients {
             })
             .collect();
         Self {
+            path: path.to_path_buf(),
             clients: Mutex::new(clients),
         }
+    }
+
+    /// Pairs the key `pin` as `wanted`, or `wanted-2`, `wanted-3`… when the
+    /// name is taken, and saves `clients.json`. A key that is already paired
+    /// keeps its name. A `clients.json` that can't be read is an error, never
+    /// overwritten.
+    pub(crate) fn add(&self, pin: &Pin, wanted: &str, now: DateTime<Utc>) -> JidrResult<String> {
+        let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, name)) = clients.iter().find(|(p, _)| p == pin) {
+            return Ok(name.clone());
+        }
+        let mut file = ClientsFile::read(&self.path)?;
+        let key = pin.to_string();
+        if let Some(c) = file.clients.iter().find(|c| c.pin == key) {
+            clients.push((*pin, c.name.clone()));
+            return Ok(c.name.clone());
+        }
+        let name = free_name(wanted, |n| {
+            clients.iter().any(|(_, c)| c == n) || file.clients.iter().any(|c| c.name == n)
+        });
+        file.clients.push(PairedClient {
+            name: name.clone(),
+            pin: key,
+            paired_at: now,
+            last_seen: None,
+        });
+        file.write(&self.path)?;
+        clients.push((*pin, name.clone()));
+        Ok(name)
     }
 
     /// The name of the client paired with the key `pin`.

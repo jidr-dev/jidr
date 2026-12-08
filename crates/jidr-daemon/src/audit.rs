@@ -101,6 +101,22 @@ impl AuditLog {
         self.append(&entry);
     }
 
+    /// An unpaired TLS key paired as `name` (D57); `remote` is the
+    /// connection's new, paired origin.
+    pub(crate) fn paired(&self, conn: u64, remote: &RemoteConn, name: &str) {
+        let mut entry = remote.entry("paired", conn);
+        if let Some(obj) = entry.as_object_mut() {
+            obj.insert("name".into(), json!(name));
+        }
+        self.append(&entry);
+    }
+
+    /// A `pair` with a wrong, used or expired secret (D57). The secret is
+    /// never written.
+    pub(crate) fn pair_failed(&self, conn: u64, remote: &RemoteConn) {
+        self.append(&remote.entry("pair_failed", conn));
+    }
+
     fn append(&self, entry: &Value) {
         let result = (|| {
             if let Some(dir) = self.path.parent() {

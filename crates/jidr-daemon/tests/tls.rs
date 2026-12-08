@@ -437,3 +437,300 @@ async fn server_listen_is_usage_on_a_plain_daemon_and_over_dial() {
     assert!(!paths(tmp.path()).listen_file().exists());
     d.stop().await;
 }
+
+/// A server daemon listening on `127.0.0.1:0`, a local connection to it, the
+/// bound address and the server key's pin.
+async fn pairing_server(root: &Path) -> (TestDaemon, Conn, SocketAddr, Pin) {
+    let d = TestDaemon::start_in_server_mode(root).await.unwrap();
+    let mut c = local(&d).await;
+    let r = c
+        .ok("server.listen", json!({ "addr": "127.0.0.1:0" }))
+        .await;
+    let addr = r["addr"].as_str().unwrap().parse().unwrap();
+    let pin = Pin::parse(r["pin"].as_str().unwrap()).unwrap();
+    (d, c, addr, pin)
+}
+
+/// The secret of `server.pair`'s token: its last 32 hex digits.
+fn secret(r: &Value) -> String {
+    let token = r["token"].as_str().unwrap();
+    token.rsplit('.').next().unwrap().to_owned()
+}
+
+fn pair_refused(r: &Value) -> bool {
+    r["error"]["data"]["code"] == "usage"
+        && r["error"]["data"]["details"]["reason"] == "pair_refused"
+}
+
+fn audit_lines(d: &TestDaemon, event: &str) -> Vec<Value> {
+    std::fs::read_to_string(d.paths.audit_log())
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|l| l["event"] == event)
+        .collect()
+}
+
+#[tokio::test]
+async fn pairing_then_hello_on_the_same_and_a_new_connection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (d, mut c, addr, pin) = pairing_server(tmp.path()).await;
+
+    let r = c.ok("server.pair", json!({})).await;
+    let token = r["token"].as_str().unwrap();
+    assert_eq!(jidr_tls::PairToken::parse(token).unwrap().pin, pin);
+    assert_eq!(r["url"], format!("jidr://{addr}"), "{r}");
+    assert_eq!(r["pin"], pin.to_string(), "{r}");
+    let command = r["command"].as_str().unwrap();
+    assert!(command.starts_with("jidr remote add "), "{command}");
+    assert!(
+        command.ends_with(&format!(" jidr://{addr} --pair {token}")),
+        "{command}"
+    );
+    let expires: chrono::DateTime<chrono::Utc> = r["expires_at"].as_str().unwrap().parse().unwrap();
+    let ttl = expires - chrono::Utc::now();
+    assert!(ttl > chrono::Duration::seconds(590) && ttl <= chrono::Duration::seconds(600));
+
+    // Pair, then the line cap is gone and `hello` works on the same
+    // connection.
+    let key = KeyPair::generate().unwrap();
+    let mut t = tls_conn(addr, &key, pin).await;
+    let paired = t
+        .ok("pair", json!({ "secret": secret(&r), "name": "laptop" }))
+        .await;
+    assert_eq!(paired, json!({ "name": "laptop" }));
+    let long = json!({ "version": "x", "protocol": "0.1", "client": "y".repeat(5000) });
+    assert_eq!(t.ok("hello", long).await["protocol"], "0.1");
+    // Still a remote connection with its rules.
+    let e = t.err("daemon.shutdown", json!({})).await;
+    assert_eq!(e["data"]["code"], "usage", "{e}");
+    let e = t.err("pair", json!({ "secret": secret(&r) })).await;
+    assert_eq!(e["data"]["code"], "usage", "{e}");
+
+    // A new connection with the same key is paired from the start.
+    let mut again = tls_conn(addr, &key, pin).await;
+    again.ok("hello", hello()).await;
+
+    // `clients.json` has the client, mode 0600.
+    let file = paths(tmp.path()).paired_clients_file();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let clients: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(clients["clients"][0]["name"], "laptop", "{clients}");
+    assert_eq!(clients["clients"][0]["pin"], key.pin().to_string());
+
+    let line = &audit_lines(&d, "paired")[0];
+    assert_eq!(line["name"], "laptop", "{line}");
+    assert_eq!(line["pin"], key.pin().to_string(), "{line}");
+    assert_eq!(line["transport"], "tls", "{line}");
+    assert!(line["peer"].as_str().unwrap().starts_with("127.0.0.1:"));
+    let line = audit_lines(&d, "connection")
+        .into_iter()
+        .find(|l| l["transport"] == "tls")
+        .unwrap();
+    assert_eq!(line["client_name"], "laptop", "{line}");
+
+    // The used token is refused, and the connection closes.
+    let mut other = tls_conn(addr, &KeyPair::generate().unwrap(), pin).await;
+    let r2 = other.call("pair", json!({ "secret": secret(&r) })).await;
+    assert!(pair_refused(&r2), "{r2}");
+    assert!(!r2.to_string().contains(&secret(&r)), "{r2}");
+    assert!(closed(&mut other).await);
+    let failed = &audit_lines(&d, "pair_failed")[0];
+    assert!(failed["peer"].as_str().unwrap().starts_with("127.0.0.1:"));
+    let audit = std::fs::read_to_string(d.paths.audit_log()).unwrap();
+    assert!(!audit.contains(&secret(&r)), "{audit}");
+    d.stop().await;
+}
+
+/// Pairs a new key over TLS with `secret` (and the client's `name`): the
+/// answer, the connection and the key.
+async fn pair_as(
+    addr: SocketAddr,
+    pin: Pin,
+    name: Option<&str>,
+    secret: String,
+) -> (Value, Conn, KeyPair) {
+    let key = KeyPair::generate().unwrap();
+    let mut t = tls_conn(addr, &key, pin).await;
+    let mut params = json!({ "secret": secret });
+    if let Some(n) = name {
+        params["name"] = json!(n);
+    }
+    (t.call("pair", params).await, t, key)
+}
+
+#[tokio::test]
+async fn pair_names_and_refusals() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (d, mut c, addr, pin) = pairing_server(tmp.path()).await;
+
+    // The server's name wins over the client's; a taken one gets `-2`.
+    for want in ["ci", "ci-2"] {
+        let r = c.ok("server.pair", json!({ "name": "ci" })).await;
+        let (r, _, _) = pair_as(addr, pin, Some("mine"), secret(&r)).await;
+        assert_eq!(r["result"]["name"], want, "{r}");
+    }
+    // Else the client's, else `client-<8 hex of its pin>`.
+    let r = c.ok("server.pair", json!({})).await;
+    let (r, _, _) = pair_as(addr, pin, Some("mine"), secret(&r)).await;
+    assert_eq!(r["result"]["name"], "mine", "{r}");
+    let r = c.ok("server.pair", json!({})).await;
+    let (r, _, key) = pair_as(addr, pin, None, secret(&r)).await;
+    let hex = key.pin().to_string();
+    assert_eq!(
+        r["result"]["name"],
+        format!("client-{}", &hex["sha256:".len()..][..8]),
+        "{r}"
+    );
+
+    // A bad client name is `usage` (not a refused secret), closes, and
+    // leaves the token for another try.
+    let token = c.ok("server.pair", json!({})).await;
+    let (r, mut t, _) = pair_as(addr, pin, Some("bad name"), secret(&token)).await;
+    assert_eq!(r["error"]["data"]["code"], "usage", "{r}");
+    assert!(!pair_refused(&r), "{r}");
+    assert!(closed(&mut t).await);
+    // A wrong or malformed secret is refused and leaves it too.
+    for wrong in ["00".repeat(16), "not hex".into()] {
+        let (r, mut t, _) = pair_as(addr, pin, None, wrong).await;
+        assert!(pair_refused(&r), "{r}");
+        assert!(closed(&mut t).await);
+    }
+    let (r, _, _) = pair_as(addr, pin, Some("kept"), secret(&token)).await;
+    assert_eq!(r["result"]["name"], "kept", "{r}");
+    assert_eq!(audit_lines(&d, "pair_failed").len(), 2);
+
+    // A bad `server.pair` name, ttl or address is `usage`.
+    for params in [
+        json!({ "name": "-x" }),
+        json!({ "ttl_s": 59 }),
+        json!({ "ttl_s": 3601 }),
+        json!({ "address": "0.0.0.0" }),
+    ] {
+        let e = c.err("server.pair", params.clone()).await;
+        assert_eq!(e["data"]["code"], "usage", "{params}: {e}");
+    }
+    let r = c
+        .ok(
+            "server.pair",
+            json!({ "ttl_s": 60, "address": "mini.example:9000" }),
+        )
+        .await;
+    assert_eq!(r["url"], "jidr://mini.example:9000", "{r}");
+    d.stop().await;
+}
+
+#[tokio::test]
+async fn two_concurrent_pairs_with_one_secret_have_one_winner() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (d, mut c, addr, pin) = pairing_server(tmp.path()).await;
+    let r = c.ok("server.pair", json!({})).await;
+    let mut tries = Vec::new();
+    for _ in 0..2 {
+        let mut t = tls_conn(addr, &KeyPair::generate().unwrap(), pin).await;
+        let params = json!({ "secret": secret(&r) });
+        tries.push(tokio::spawn(async move { t.call("pair", params).await }));
+    }
+    let mut answers = Vec::new();
+    for t in tries {
+        answers.push(t.await.unwrap());
+    }
+    let won = answers.iter().filter(|a| a.get("result").is_some()).count();
+    let refused = answers.iter().filter(|a| pair_refused(a)).count();
+    assert_eq!((won, refused), (1, 1), "{answers:?}");
+    d.stop().await;
+}
+
+#[tokio::test]
+async fn a_paired_connection_gives_its_handshake_slot_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (d, mut c, addr, pin) = pairing_server(tmp.path()).await;
+    let r = c.ok("server.pair", json!({})).await;
+    let mut held = Vec::new();
+    for _ in 0..7 {
+        held.push(handshake(addr, &KeyPair::generate().unwrap(), pin).await);
+    }
+    let mut t = tls_conn(addr, &KeyPair::generate().unwrap(), pin).await;
+    t.ok("pair", json!({ "secret": secret(&r) })).await;
+    // Eight connections are open, but only seven are unpaired: a ninth
+    // handshake gets a slot.
+    let ninth = tokio::time::timeout(
+        Duration::from_secs(5),
+        handshake(addr, &KeyPair::generate().unwrap(), pin),
+    )
+    .await
+    .expect("the paired connection kept its slot");
+    drop((ninth, held));
+    t.ok("hello", hello()).await;
+    d.stop().await;
+}
+
+#[tokio::test]
+async fn pair_is_usage_on_sockets_and_dial_connections() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (d, mut c, _, _) = pairing_server(tmp.path()).await;
+    let r = c.ok("server.pair", json!({})).await;
+
+    let e = c.err("pair", json!({ "secret": secret(&r) })).await;
+    assert_eq!(e["data"]["code"], "usage", "{e}");
+    // Before `hello` too, and the connection stays open.
+    let mut fresh = Conn::open(&d.paths.endpoint()).await;
+    let e = fresh.err("pair", json!({ "secret": secret(&r) })).await;
+    assert_eq!(e["data"]["code"], "usage", "{e}");
+    fresh
+        .ok(
+            "hello",
+            json!({ "version": jidr_daemon::VERSION, "client": "t" }),
+        )
+        .await;
+
+    let mut dial = Conn::open(&d.paths.endpoint()).await;
+    dial.send_raw(DIAL).await;
+    let e = dial.err("pair", json!({ "secret": secret(&r) })).await;
+    assert_eq!(e["data"]["code"], "usage", "{e}");
+    dial.ok("hello", hello()).await;
+
+    // Remotely, `server.pair` is refused too.
+    let e = dial.err("server.pair", json!({})).await;
+    assert_eq!(e["data"]["code"], "usage", "{e}");
+    assert!(e["message"].as_str().unwrap().contains("remote"), "{e}");
+    d.stop().await;
+}
+
+#[tokio::test]
+async fn server_pair_is_usage_when_off_or_on_a_wildcard_and_busy_past_eight() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = TestDaemon::start_in_server_mode(tmp.path()).await.unwrap();
+    let mut c = local(&d).await;
+    let e = c.err("server.pair", json!({})).await;
+    assert_eq!(e["data"]["code"], "usage", "{e}");
+    assert!(e["message"].as_str().unwrap().contains("off"), "{e}");
+
+    let r = c.ok("server.listen", json!({ "addr": "0.0.0.0:0" })).await;
+    let port = r["addr"]
+        .as_str()
+        .unwrap()
+        .parse::<SocketAddr>()
+        .unwrap()
+        .port();
+    let e = c.err("server.pair", json!({})).await;
+    assert_eq!(e["data"]["code"], "usage", "{e}");
+    assert!(e["message"].as_str().unwrap().contains("address"), "{e}");
+    let r = c.ok("server.pair", json!({ "address": "fd7a::5" })).await;
+    assert_eq!(r["url"], format!("jidr://[fd7a::5]:{port}"), "{r}");
+
+    // Eight pending tokens at most (one is already pending).
+    for _ in 0..7 {
+        c.ok("server.pair", json!({ "address": "100.64.0.5" }))
+            .await;
+    }
+    let e = c
+        .err("server.pair", json!({ "address": "100.64.0.5" }))
+        .await;
+    assert_eq!(e["data"]["code"], "busy", "{e}");
+    d.stop().await;
+}
