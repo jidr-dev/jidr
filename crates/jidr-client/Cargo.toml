@@ -27,6 +27,7 @@ zip.workspace = true
 jidr-daemon = { workspace = true, features = ["testing"] }
 jidr-testkit.workspace = true
 jidr-backend.workspace = true
+jidr-sdk.workspace = true
 tempfile.workspace = true
 
 [lints]

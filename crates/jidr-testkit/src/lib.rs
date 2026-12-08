@@ -94,15 +94,49 @@ pub enum FakeSsh<'a> {
         args: &'a [&'a str],
         env: &'a [(&'a str, &'a str)],
     },
+    /// Writes `stderr` and exits 255, as OpenSSH does when it can't connect
+    /// or log in (a broken host).
+    Fail { stderr: &'a str },
 }
 
-/// Installs a fake `ssh` in `dir` doing what `shape` says. For a failing
-/// `ssh` (exit 255 with OpenSSH's message) use [`install_fake`] with
-/// `[{ "stderr": "...\n", "exit": 255 }]`, or [`set_rules`] to switch an
-/// installed fake between shapes.
+/// What the fake of [`install_fake_ssh_hosts`] says for a destination it
+/// wasn't given (exit 255, like a host name that doesn't resolve).
+pub const UNKNOWN_HOST: &str =
+    "ssh: Could not resolve hostname: nodename nor servname provided, or not known\n";
+
+/// Installs a fake `ssh` in `dir` doing what `shape` says. [`set_rules`]
+/// switches an installed fake between shapes.
 pub fn install_fake_ssh(dir: &Path, shape: FakeSsh<'_>) -> io::Result<PathBuf> {
+    install_fake(dir, "ssh", &json!([ssh_rule(shape)]))
+}
+
+/// Installs one fake `ssh` in `dir` that acts per host: each
+/// `(destination, shape)` pair is a rule for the calls whose destination
+/// argument (`[user@]host`, from the host's URL in `hosts.json`) equals
+/// `destination`, so each host reaches its own daemon, or fails. Any other
+/// destination fails with [`UNKNOWN_HOST`]. Call it again with a changed
+/// list to change one host: the rules are swapped whole, and an `ssh`
+/// already running keeps its shape. Compiles on every OS; `Bridge` works
+/// on Unix only.
+pub fn install_fake_ssh_hosts(dir: &Path, hosts: &[(&str, FakeSsh<'_>)]) -> io::Result<PathBuf> {
+    let mut rules: Vec<Value> = hosts
+        .iter()
+        .map(|(destination, shape)| {
+            let mut rule = ssh_rule(*shape);
+            rule["arg_equals"] = json!(destination);
+            rule
+        })
+        .collect();
+    rules.push(ssh_rule(FakeSsh::Fail {
+        stderr: UNKNOWN_HOST,
+    }));
+    install_fake(dir, "ssh", &Value::Array(rules))
+}
+
+/// The `jidr-fake-tool` rule acting out one shape.
+fn ssh_rule(shape: FakeSsh<'_>) -> Value {
     let text = |p: &Path| p.to_string_lossy().into_owned();
-    let rule = match shape {
+    match shape {
         FakeSsh::Bridge {
             socket,
             first_line,
@@ -122,8 +156,8 @@ pub fn install_fake_ssh(dir: &Path, shape: FakeSsh<'_>) -> io::Result<PathBuf> {
             "exec_args": args,
             "exec_env": env.iter().copied().collect::<BTreeMap<_, _>>(),
         }),
-    };
-    install_fake(dir, "ssh", &json!([rule]))
+        FakeSsh::Fail { stderr } => json!({ "stderr": stderr, "exit": 255 }),
+    }
 }
 
 /// Replaces the rules of the fake at `fake`. The file is swapped whole, so a

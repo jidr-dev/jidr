@@ -184,6 +184,26 @@ pub(crate) fn name_taken(name: &str) -> JidrError {
     ))
 }
 
+/// The names MCP's `host` param gives a meaning, with that meaning: refused
+/// for a new host (D58). [`Hosts::load`] doesn't check them, so an older
+/// entry with one still loads and is reached through its `name/` prefix.
+const RESERVED_NAMES: [(&str, &str); 2] = [
+    ("any", "any host, in MCP's placement"),
+    ("local", "this machine, in MCP"),
+];
+
+pub(crate) fn check_new_host_name(name: &str) -> JidrResult<()> {
+    match RESERVED_NAMES
+        .iter()
+        .find(|(r, _)| name.eq_ignore_ascii_case(r))
+    {
+        Some((_, means)) => Err(JidrError::usage(format!(
+            "'{name}' is reserved: it means {means}; pick another name"
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// The contents of `hosts.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hosts {
@@ -251,6 +271,7 @@ impl Hosts {
     /// `jidr://` host needs a pin: [`add_paired`](Self::add_paired)).
     pub fn add(&mut self, name: &str, url: &str) -> JidrResult<&Host> {
         check_host_name(name)?;
+        check_new_host_name(name)?;
         let host = Host {
             name: name.to_owned(),
             url: url.to_owned(),
@@ -265,6 +286,7 @@ impl Hosts {
     /// (D57). The name must be valid and unused.
     pub fn add_paired(&mut self, name: &str, url: &str, pin: &jidr_tls::Pin) -> JidrResult<&Host> {
         check_host_name(name)?;
+        check_new_host_name(name)?;
         let host = Host {
             name: name.to_owned(),
             url: url.to_owned(),

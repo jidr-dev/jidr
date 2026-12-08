@@ -4,7 +4,7 @@
 
 use jidr_client::hosts::{Hosts, SshTarget, Target};
 use jidr_client::resolve::Resolved;
-use jidr_client::{Client, first_release};
+use jidr_client::{Client, first_release, pair_host};
 use jidr_core::{ErrorCode, JidrPaths};
 use jidr_daemon::testing::TestDaemon;
 
@@ -66,6 +66,66 @@ fn bad_names_urls_and_duplicates_are_refused() {
         assert_eq!(e.code, ErrorCode::Usage, "{name:?} {url:?}");
     }
     assert_eq!(h.list().len(), 1, "nothing was added");
+}
+
+/// `any` and `local` are reserved for new hosts (D58), whatever the case,
+/// and the refusal says what each one means.
+#[test]
+fn reserved_names_are_refused_by_add() {
+    let mut h = Hosts::default();
+    for (name, means) in [
+        ("any", "any host"),
+        ("Any", "any host"),
+        ("ANY", "any host"),
+        ("local", "this machine"),
+        ("Local", "this machine"),
+    ] {
+        let e = h.add(name, "ssh://me@x").unwrap_err();
+        assert_eq!(e.code, ErrorCode::Usage, "{name}");
+        assert!(e.message.contains("reserved"), "{}", e.message);
+        assert!(e.message.contains(means), "{name}: {}", e.message);
+    }
+    assert!(h.list().is_empty());
+    h.add("anywhere", "ssh://me@x").unwrap();
+}
+
+/// A paired `jidr://` host can't take a reserved name either (D57, D58), and
+/// `pair_host` refuses one before it connects or reads the token.
+#[tokio::test]
+async fn reserved_names_are_refused_for_paired_hosts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = paths(&tmp);
+    let pin = jidr_tls::Pin::parse(&format!("sha256:{}", "ab".repeat(32))).unwrap();
+    let mut h = Hosts::default();
+    for name in ["any", "Local"] {
+        let e = h
+            .add_paired(name, "jidr://10.0.0.7:7444", &pin)
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::Usage, "{name}");
+        assert!(e.message.contains("reserved"), "{}", e.message);
+        let e = pair_host(&p, name, "jidr://127.0.0.1:1", "not-a-token", None)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::Usage, "{name}");
+        assert!(e.message.contains("reserved"), "{}", e.message);
+    }
+    assert!(h.list().is_empty());
+    assert!(!p.hosts_file().exists(), "nothing was saved");
+}
+
+/// A `hosts.json` written before the names were reserved still loads.
+#[test]
+fn an_existing_reserved_name_still_loads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = paths(&tmp);
+    std::fs::create_dir_all(&p.data).unwrap();
+    std::fs::write(
+        p.hosts_file(),
+        r#"{"hosts":[{"name":"any","url":"ssh://me@x","added_at":"2026-01-01T00:00:00Z"}]}"#,
+    )
+    .unwrap();
+    let h = Hosts::load(&p).unwrap();
+    assert_eq!(h.list()[0].name, "any");
 }
 
 #[test]

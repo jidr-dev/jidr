@@ -31,6 +31,7 @@ use uuid::Uuid;
 
 pub mod files;
 pub mod hosts;
+pub mod placement;
 pub mod resolve;
 pub mod ssh;
 pub mod stream;
@@ -685,6 +686,11 @@ impl Client {
         self.host.is_some()
     }
 
+    /// Whether the connection is up now (always true for a local one).
+    pub fn is_connected(&self) -> bool {
+        *self.connected.borrow()
+    }
+
     /// The error of a call that met a lost connection.
     fn lost(&self, local: String) -> JidrError {
         match &self.host {
@@ -952,6 +958,7 @@ pub async fn pair_host(
     client_name: Option<&str>,
 ) -> JidrResult<HelloResult> {
     hosts::check_host_name(name)?;
+    hosts::check_new_host_name(name)?;
     if hosts::Hosts::load(paths)?.get(name).is_some() {
         return Err(hosts::name_taken(name));
     }

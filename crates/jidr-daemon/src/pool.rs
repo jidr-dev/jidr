@@ -351,7 +351,7 @@ impl PoolProvider {
             .filter(|d| d.base)
             .map(|d| {
                 let n = leases.iter().filter(|l| l.base == d.id).count();
-                json!({ "id": d.id, "name": d.name, "image": d.image, "profile": d.profile, "root": d.root.mode, "leases": n, "created_at": d.created_at })
+                json!({ "id": d.id, "name": d.name, "image": d.image, "profile": d.profile, "root": d.root.mode, "leases": n, "expected_mb": self.state.expected_mb(&d), "created_at": d.created_at })
             })
             .collect();
         Ok(Value::Array(bases))
@@ -517,7 +517,7 @@ impl CommandProvider for PoolProvider {
                 "Save a running device as a read-only base for pool clones (snapshot jidr-base, animations off)",
             )
             .long_running(),
-            CommandSpec::new::<jidr_core::provider::NoParams>("base.list", "Bases and how many clones each has leased"),
+            CommandSpec::new::<jidr_core::provider::NoParams>("base.list", "Bases, how many clones each has leased and expected_mb, what a clone is expected to cost against host.budget"),
             CommandSpec::new::<BaseParams>("base.delete", "Delete a base (none of its clones may be leased)")
                 .destructive(),
             CommandSpec::new::<PoolGetParams>(

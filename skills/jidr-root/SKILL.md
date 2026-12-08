@@ -93,7 +93,7 @@ jidr proxy show Phone
 ```
 
 - Burp exports its CA as DER (Proxy › Proxy settings › Import / export CA certificate); mitmproxy keeps it in `~/.mitmproxy/mitmproxy-ca-cert.pem`.
-- In the emulator, `10.0.2.2` is the Mac's `127.0.0.1`. `127.0.0.1` on the device is the device itself.
+- In the emulator, `10.0.2.2` is `127.0.0.1` of the machine the emulator runs on (a saved host's, for a `host/device`). `127.0.0.1` on the device is the device itself.
 - The proxy works on any root mode and takes effect at once; only the certificate needs `magisk`.
 - An app that pins its certificates still refuses the proxy. Say so rather than trying to patch the app.
 
@@ -105,7 +105,7 @@ jidr cert remove Phone a4ac454c.0       # a store file name, subject hash or SHA
 jidr cert remove Phone --all            # every CA Jidr added
 ```
 
-With MCP: `ca_cert_install {device, path}`, `proxy_set {device, port, host?}` and `proxy_clear {device}`; other `root.cacert.*` commands go through `command_run`.
+With MCP: `ca_cert_install {device, path}`, `proxy_set {device, port, host?}` (`host` is the proxy's address as the device sees it, `10.0.2.2` by default) and `proxy_clear {device}`; other `root.cacert.*` commands go through `command_run`.
 
 ## Packet loss and bad DNS (on-device helper)
 

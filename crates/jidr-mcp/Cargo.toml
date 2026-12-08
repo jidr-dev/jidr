@@ -26,6 +26,7 @@ async-trait.workspace = true
 jidr-daemon = { workspace = true, features = ["testing"] }
 jidr-adb.workspace = true
 jidr-backend.workspace = true
+jidr-sdk.workspace = true
 jidr-widgets.workspace = true
 jidr-testkit.workspace = true
 png.workspace = true
