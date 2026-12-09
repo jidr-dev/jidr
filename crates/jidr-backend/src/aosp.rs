@@ -19,6 +19,7 @@ use tokio::time::{Instant, sleep, timeout};
 
 use crate::grpc;
 use crate::ports::{PortAllocator, Ports};
+use crate::screen::{self, FrameStream, InputSink};
 use crate::{
     Backend, BootProgress, BootStage, InstanceInfo, LaunchOptions, LaunchSpec, SOFTWARE_GPU,
     default_gpu,
@@ -708,6 +709,21 @@ impl Backend for AospBackend {
             .await
             .ok()
             .flatten()
+    }
+
+    async fn screen_frames(
+        &self,
+        instance: &InstanceInfo,
+        width: u32,
+        height: u32,
+    ) -> JidrResult<FrameStream> {
+        let (controller, _) = grpc::connect(instance).await?;
+        screen::grpc_frames(controller, width, height).await
+    }
+
+    async fn screen_input(&self, instance: &InstanceInfo) -> JidrResult<InputSink> {
+        let (controller, _) = grpc::connect(instance).await?;
+        Ok(screen::grpc_input(controller))
     }
 }
 
