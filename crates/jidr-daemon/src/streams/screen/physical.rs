@@ -11,17 +11,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use jidr_adb::Adb;
-use jidr_backend::{InputSink, RawFrame};
+use jidr_backend::InputSink;
+use jidr_core::JidrResult;
 use jidr_core::provider::{CallCtx, CommandProvider, DaemonContext};
-use jidr_core::shot;
-use jidr_core::{JidrError, JidrResult};
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, watch};
-use tokio::time::Instant;
-use tokio_stream::wrappers::ReceiverStream;
+use tokio::sync::watch;
 
 use super::gesture::{Gesture, gesture_sink};
-use super::{Captured, Frames, Shown};
+use super::{Frames, Shown, polled};
 use crate::state::State;
 
 /// The most frames a second a phone's screen stream sends (GAPS RA-5): one
@@ -29,8 +26,6 @@ use crate::state::State;
 pub(super) const PHONE_FPS_MAX: u32 = 4;
 /// How long one `screencap` may take.
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long the loop waits after a failed capture before the next one.
-const RETRY: Duration = Duration::from_secs(2);
 
 /// A ready phone, resolved once when the stream opens.
 pub(super) struct Phone {
@@ -61,9 +56,7 @@ impl Phone {
             .device(serial.clone())
             .with_timeout(CAPTURE_TIMEOUT);
         let png = adb.screencap_png().await?;
-        let size = shot::png_size(&png)
-            .filter(|(w, h)| *w > 0 && *h > 0)
-            .ok_or_else(|| JidrError::unexpected(format!("{serial}'s screencap has no size")))?;
+        let size = polled::size(&png, &serial)?;
         let phone = Self {
             serial,
             adb,
@@ -76,49 +69,16 @@ impl Phone {
     }
 
     /// The capture loop, its frames fitted into `max` (0 × 0: the screen's
-    /// size). A failed capture waits [`RETRY`] and the loop goes on: the
-    /// stream stays open. It stops once the frames are dropped.
+    /// size). A failed capture is retried and the stream stays open
+    /// ([`polled`]). It stops once the frames are dropped.
     pub(super) fn frames(&self, max: (u32, u32)) -> Frames {
-        let (tx, rx) = mpsc::channel(1);
-        let mut first = self.first.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let (adb, period, serial) = (self.adb.clone(), self.period, self.serial.clone());
-        tokio::spawn(async move {
-            loop {
-                let started = Instant::now();
-                let png = match first.take() {
-                    Some(png) => Ok(png),
-                    None => tokio::select! {
-                        () = tx.closed() => return,
-                        png = adb.screencap_png() => png,
-                    },
-                };
-                let frame = match png {
-                    Ok(png) => tokio::task::spawn_blocking(move || captured(&png, max))
-                        .await
-                        .unwrap_or_else(|e| {
-                            Err(JidrError::unexpected(format!("decoding a capture: {e}")))
-                        }),
-                    Err(e) => Err(e),
-                };
-                let next = match frame {
-                    Ok(frame) => {
-                        if tx.send(Ok(frame)).await.is_err() {
-                            return;
-                        }
-                        started + period
-                    }
-                    Err(e) => {
-                        tracing::debug!(%serial, "phone screen capture failed, again in 2 s: {e}");
-                        Instant::now() + RETRY
-                    }
-                };
-                tokio::select! {
-                    () = tx.closed() => return,
-                    () = tokio::time::sleep_until(next) => {}
-                }
-            }
-        });
-        Box::pin(ReceiverStream::new(rx))
+        let first = self.first.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let adb = self.adb.clone();
+        let capture = move || {
+            let adb = adb.clone();
+            async move { adb.screencap_png().await }
+        };
+        polled::frames(self.serial.clone(), capture, first, self.period, max)
     }
 
     /// The stream's input: gestures become `physical.*` commands, run one
@@ -140,21 +100,6 @@ impl Phone {
         });
         sink
     }
-}
-
-/// A capture as a frame fitted into `max`, with the screen's own size.
-fn captured(png: &[u8], max: (u32, u32)) -> JidrResult<Captured> {
-    let (rgba, width, height) = shot::png_rgba(png)?;
-    let (rgba, w, h) = shot::fit_rgba(rgba, (width, height), max);
-    Ok(Captured {
-        frame: RawFrame {
-            rgba,
-            width: w,
-            height: h,
-            quarter: 0,
-        },
-        device: (width, height),
-    })
 }
 
 /// The `physical.*` command that does `gesture` on phone `serial`, `None`
@@ -282,25 +227,5 @@ mod tests {
         );
         assert!(dropped);
         assert_eq!(command("S1", Gesture::Text("✓".into()), &mut dropped), None);
-    }
-
-    #[test]
-    fn screen_phone_captures_are_fitted_and_keep_the_screen_size() {
-        let mut png = Vec::new();
-        {
-            let mut enc = png::Encoder::new(&mut png, 40, 80);
-            enc.set_color(png::ColorType::Rgb);
-            let mut wr = enc.write_header().unwrap();
-            wr.write_image_data(&[90u8; 40 * 80 * 3]).unwrap();
-        }
-        let c = captured(&png, (20, 1000)).unwrap();
-        assert_eq!(
-            (c.frame.width, c.frame.height, c.frame.quarter),
-            (20, 40, 0)
-        );
-        assert_eq!(c.frame.rgba.len(), 20 * 40 * 4);
-        assert_eq!(c.device, (40, 80));
-        assert_eq!(captured(&png, (0, 0)).unwrap().frame.width, 40);
-        assert!(captured(b"\x89PNG broken", (0, 0)).is_err());
     }
 }

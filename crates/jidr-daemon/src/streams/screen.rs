@@ -16,10 +16,12 @@
 //!
 //! [`Source`] says where frames come from and where input goes: an
 //! emulator's [`Backend::screen_frames`] and [`Backend::screen_input`], or a
-//! USB phone's `screencap` loop and the gesture rule's `physical.*`
-//! commands (`physical`, `gesture`). Each frame carries the device's size
-//! as that frame shows it ([`Captured`]), which a phone's changes when it
-//! rotates; touches map to the size of the newest frame sent ([`Shown`]).
+//! USB phone's `screencap` loop and an iOS simulator's `simctl` screenshot
+//! loop (`polled`), with the gesture rule's `physical.*` or `simulator.*`
+//! commands (`physical`, `simulator`, `gesture`). Each frame carries the
+//! device's size as that frame shows it ([`Captured`]), which a phone's
+//! changes when it rotates; touches map to the size of the newest frame sent
+//! ([`Shown`]).
 
 use std::borrow::Cow;
 use std::io;
@@ -44,6 +46,7 @@ use tokio_stream::{Stream, StreamExt};
 use uuid::Uuid;
 
 use self::physical::{PHONE_FPS_MAX, Phone};
+use self::simulator::{SIM_FPS_MAX, Simulator};
 use super::{End, finish, race};
 use crate::Daemon;
 use crate::state::State;
@@ -51,6 +54,8 @@ use crate::transport::Writer;
 
 mod gesture;
 mod physical;
+mod polled;
+mod simulator;
 
 /// The most frames a second an emulator's screen stream sends (GAPS RA-5).
 pub(crate) const SCREEN_FPS_MAX: u32 = 30;
@@ -70,7 +75,7 @@ const WHEEL_UNITS_PER_PIXEL: f32 = 3.0;
 struct Captured {
     frame: RawFrame,
     /// An emulator's panel in its natural orientation (the frame's quarter
-    /// turns it); a phone's screen as captured.
+    /// turns it); a phone's or a simulator's screen as captured.
     device: (u32, u32),
 }
 
@@ -96,6 +101,8 @@ enum Source {
     },
     /// A USB phone, through adb and `physical.*`.
     Physical(Phone),
+    /// An iOS simulator, through `simctl` and `simulator.*`.
+    Simulator(Simulator),
 }
 
 impl Source {
@@ -114,6 +121,7 @@ impl Source {
                 })))
             }
             Self::Physical(phone) => Ok(phone.frames((width, height))),
+            Self::Simulator(sim) => Ok(sim.frames((width, height))),
         }
     }
 
@@ -125,6 +133,7 @@ impl Source {
                 backend, instance, ..
             } => backend.screen_input(instance).await,
             Self::Physical(phone) => Ok(phone.input(shown)),
+            Self::Simulator(sim) => Ok(sim.input(shown)),
         }
     }
 }
@@ -155,12 +164,12 @@ impl std::fmt::Debug for Screen {
 /// What `stream.open`'s result says about a screen stream.
 pub(crate) struct ScreenInfo {
     pub(crate) codec: &'static str,
-    /// An emulator's own size in its natural orientation; a phone's screen
-    /// as its first capture shows it.
+    /// An emulator's own size in its natural orientation; a phone's or a
+    /// simulator's screen as its first capture shows it.
     pub(crate) width: u32,
     pub(crate) height: u32,
     /// The Jidr device, kept from auto-hibernating while the stream is open
-    /// (`None` for a phone, which doesn't hibernate).
+    /// (`None` for a phone or a simulator, which don't hibernate).
     pub(crate) device: Option<Uuid>,
 }
 
@@ -216,9 +225,15 @@ impl Daemon {
                 (Source::Physical(phone), size, None, fps)
             }
             TARGET_SIMULATOR => {
-                return Err(JidrError::usage(format!(
-                    "screen streams of target \"{TARGET_SIMULATOR}\" are not available yet"
-                )));
+                let commands = self
+                    .registry
+                    .get("simulator.tap")
+                    .map(|(provider, _)| provider.clone())
+                    .ok_or_else(|| JidrError::unexpected("no provider has simulator.tap"))?;
+                let fps = capped(SIM_FPS_MAX);
+                let (sim, size) =
+                    Simulator::open(self.state.clone(), commands, &p.device, fps).await?;
+                (Source::Simulator(sim), size, None, fps)
             }
             other => {
                 return Err(JidrError::usage(format!(

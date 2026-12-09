@@ -628,10 +628,9 @@ mod screen {
             (screen_params(json!({ "max_width": 0 })), "usage"),
             (screen_params(json!({ "max_height": 0 })), "usage"),
             (screen_params(json!({ "extra": 1 })), "usage"),
-            // `P` is no phone adb sees; simulators come later; `adb` is a
-            // pipe's target.
+            // `P` is no phone adb sees; `adb` is a pipe's target. Simulators
+            // need a fake simctl: `screen_simulator.rs`.
             (screen_params(json!({ "target": "physical" })), "not_found"),
-            (screen_params(json!({ "target": "simulator" })), "usage"),
             (screen_params(json!({ "target": "adb" })), "usage"),
             // A device that isn't running, and one that doesn't exist.
             (screen_params(json!({ "device": "S" })), "not_found"),
