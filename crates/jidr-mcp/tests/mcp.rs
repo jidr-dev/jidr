@@ -235,6 +235,59 @@ async fn destructive_policy_d5() {
     d.stop().await;
 }
 
+/// An agent can't open the TLS listener (D57) without `--allow-destructive`,
+/// even naming a device it owns.
+#[tokio::test]
+async fn server_commands_need_allow_destructive() {
+    let (_t, d, _human, mcp) = setup(McpOptions::default()).await;
+    mcp.ok(
+        "command_run",
+        json!({ "command": "device.create", "params": { "name": "Mine", "image": "35" } }),
+    )
+    .await;
+    for params in [
+        json!({ "addr": "127.0.0.1:0" }),
+        json!({ "device": "Mine", "addr": "127.0.0.1:0" }),
+    ] {
+        let e = mcp
+            .err(
+                "command_run",
+                json!({ "command": "server.listen", "params": params }),
+            )
+            .await;
+        assert_eq!(e["data"]["policy"], "D5", "{e}");
+        assert!(
+            e["message"]
+                .as_str()
+                .unwrap()
+                .contains("--allow-destructive"),
+            "{e}"
+        );
+    }
+    d.stop().await;
+
+    // With --allow-destructive the daemon answers (this one isn't a server).
+    let (_t, d, _human, mcp) = setup(McpOptions {
+        allow_destructive: true,
+    })
+    .await;
+    let e = mcp
+        .err(
+            "command_run",
+            json!({ "command": "server.listen", "params": {} }),
+        )
+        .await;
+    assert!(e["data"]["policy"].is_null(), "{e}");
+    // On Windows the daemon refuses servers before it asks for server mode.
+    let expected = if cfg!(windows) {
+        "isn't available on Windows"
+    } else {
+        "jidr server install"
+    };
+    assert!(e["message"].as_str().unwrap().contains(expected), "{e}");
+    d.stop().await;
+}
+
 /// The MCPB bundle's manifest (packaging/mcp/manifest.json) lists the tools
 /// for Claude Desktop and the registries; it must match what the server serves.
 #[test]

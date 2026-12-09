@@ -13,6 +13,7 @@ members = [
     "crates/jidr-widgets",
     "crates/jidr-cpio",
     "crates/jidr-root",
+    "crates/jidr-tls",
     "crates/jidr-helper",
     "crates/jidr-fake-tool",
     "crates/jidr-testkit",
@@ -50,6 +51,7 @@ jidr-mcp = { path = "crates/jidr-mcp" }
 jidr-widgets = { path = "crates/jidr-widgets" }
 jidr-cpio = { path = "crates/jidr-cpio" }
 jidr-root = { path = "crates/jidr-root" }
+jidr-tls = { path = "crates/jidr-tls" }
 jidr-helper = { path = "crates/jidr-helper" }
 jidr-testkit = { path = "crates/jidr-testkit" }
 jidr-ui = { path = "crates/jidr-ui" }
@@ -103,6 +105,12 @@ winreg = "0.55"
 rspolib = "0.1.2"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 sha1 = "0.11"
+
+# Remote hosts over TLS (D57): TLS 1.3, raw public keys, the aws-lc-rs provider only, at the
+# versions `reqwest` already locks. No `ring` and no `tls12` from these entries.
+rustls = { version = "0.23.45", default-features = false, features = ["aws_lc_rs", "std"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
+aws-lc-rs = { version = "1.18.2", default-features = false, features = ["aws-lc-sys"] }
 
 # Windows executable resources (icon, version info): build-dependency of jidr-gui only.
 winresource = "0.1.34"

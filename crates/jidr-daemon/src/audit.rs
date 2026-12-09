@@ -2,9 +2,11 @@
 //! object per line.
 
 use std::io::Write;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use jidr_core::rpc::DialParams;
+use jidr_tls::Pin;
 use serde_json::{Value, json};
 
 /// Appends audit lines. A failed write is logged, never fatal.
@@ -13,31 +15,60 @@ pub struct AuditLog {
     path: PathBuf,
 }
 
-/// What the daemon knows about a remote connection: where it came from (the
-/// `dial` line) and, after `hello`, what it calls itself.
+/// How a remote connection reached the daemon.
+#[derive(Debug)]
+pub(crate) enum Origin {
+    /// Bridged by `jidr daemon dial` over `ssh`; the `dial` line's params.
+    Ssh(DialParams),
+    /// Accepted by the TLS listener (D57): the peer's address, its key's pin
+    /// and, for a paired key, the client's name.
+    Tls {
+        peer: SocketAddr,
+        pin: Pin,
+        client: Option<String>,
+    },
+}
+
+/// What the daemon knows about a remote connection: where it came from and,
+/// after `hello`, what it calls itself.
 #[derive(Debug)]
 pub(crate) struct RemoteConn {
-    pub(crate) source: DialParams,
+    pub(crate) origin: Origin,
     pub(crate) client: std::sync::OnceLock<String>,
 }
 
 impl RemoteConn {
-    pub(crate) fn new(source: DialParams) -> Self {
+    pub(crate) fn new(origin: Origin) -> Self {
         Self {
-            source,
+            origin,
             client: std::sync::OnceLock::new(),
         }
     }
 
     fn entry(&self, event: &str, conn: u64) -> Value {
-        json!({
+        let mut entry = json!({
             "time": chrono::Utc::now().to_rfc3339(),
             "event": event,
             "connection": conn,
             "client": self.client.get(),
-            "ssh_client": self.source.ssh_client,
-            "ssh_connection": self.source.ssh_connection,
-        })
+        });
+        let Some(obj) = entry.as_object_mut() else {
+            return entry;
+        };
+        match &self.origin {
+            Origin::Ssh(dial) => {
+                obj.insert("transport".into(), json!("ssh"));
+                obj.insert("ssh_client".into(), json!(dial.ssh_client));
+                obj.insert("ssh_connection".into(), json!(dial.ssh_connection));
+            }
+            Origin::Tls { peer, pin, client } => {
+                obj.insert("transport".into(), json!("tls"));
+                obj.insert("peer".into(), json!(peer.to_string()));
+                obj.insert("pin".into(), json!(pin.to_string()));
+                obj.insert("client_name".into(), json!(client));
+            }
+        }
+        entry
     }
 }
 
@@ -69,6 +100,35 @@ impl AuditLog {
             obj.insert("device".into(), json!(device));
         }
         self.append(&entry);
+    }
+
+    /// An unpaired TLS key paired as `name` (D57); `remote` is the
+    /// connection's new, paired origin.
+    pub(crate) fn paired(&self, conn: u64, remote: &RemoteConn, name: &str) {
+        let mut entry = remote.entry("paired", conn);
+        if let Some(obj) = entry.as_object_mut() {
+            obj.insert("name".into(), json!(name));
+        }
+        self.append(&entry);
+    }
+
+    /// A `pair` with a wrong, used or expired secret (D57). The secret is
+    /// never written.
+    pub(crate) fn pair_failed(&self, conn: u64, remote: &RemoteConn) {
+        self.append(&remote.entry("pair_failed", conn));
+    }
+
+    /// `server.revoke` removed the paired TLS client `name` (D57) and closed
+    /// `closed` of its connections. Run on the server itself, so the line has
+    /// no connection.
+    pub(crate) fn revoked(&self, name: &str, pin: &str, closed: usize) {
+        self.append(&json!({
+            "time": chrono::Utc::now().to_rfc3339(),
+            "event": "revoked",
+            "name": name,
+            "pin": pin,
+            "closed": closed,
+        }));
     }
 
     fn append(&self, entry: &Value) {

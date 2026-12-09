@@ -12,6 +12,7 @@ pub mod jobs;
 pub mod leases;
 pub mod lifecycle;
 pub mod locks;
+pub(crate) mod pairing;
 pub mod physical;
 pub mod pool;
 pub mod protocol_doc;
@@ -20,6 +21,7 @@ pub(crate) mod pty;
 pub mod registry;
 pub use jidr_core::rpc;
 pub mod server;
+pub mod server_provider;
 pub mod sim_runner;
 pub mod simulator;
 pub mod state;
@@ -28,6 +30,7 @@ pub(crate) mod streams;
 pub mod sync;
 #[cfg(feature = "testing")]
 pub mod testing;
+pub mod tls_listener;
 pub mod transfers;
 pub mod transport;
 pub mod validate;
@@ -62,9 +65,11 @@ pub struct Daemon {
     clients: AtomicUsize,
     /// Open connections that sent `dial` (D53).
     remote_clients: Arc<AtomicUsize>,
-    pub(crate) audit: audit::AuditLog,
+    pub(crate) audit: Arc<audit::AuditLog>,
     pub(crate) host: jidr_core::rpc::HostInfo,
     next_conn: AtomicU64,
+    /// The TLS listener of a server daemon (D57).
+    pub(crate) tls: Arc<tls_listener::TlsListener>,
 }
 
 impl std::fmt::Debug for Daemon {
@@ -83,6 +88,7 @@ pub struct DaemonBuilder {
     version: Option<String>,
     host_memory: Option<jidr_sdk::host::HostMemory>,
     server: bool,
+    tls_limits: tls_listener::TlsLimits,
 }
 
 impl DaemonBuilder {
@@ -114,6 +120,12 @@ impl DaemonBuilder {
         self
     }
 
+    /// Overrides the TLS listener's limits (tests shorten its timeouts, D57).
+    pub fn tls_limits(mut self, limits: tls_listener::TlsLimits) -> Self {
+        self.tls_limits = limits;
+        self
+    }
+
     pub fn build(self) -> JidrResult<Arc<Daemon>> {
         let idle_timeout = self.config.idle_timeout;
         let state = State::new(self.config, self.backend, self.host_memory)?;
@@ -129,13 +141,18 @@ impl DaemonBuilder {
             arch: std::env::consts::ARCH.into(),
             version: version.clone(),
         };
-        let audit = audit::AuditLog::new(state.paths.audit_log());
+        let audit = Arc::new(audit::AuditLog::new(state.paths.audit_log()));
+        let tls = Arc::new(tls_listener::TlsListener::new(
+            &state.paths,
+            self.tls_limits,
+        ));
         let remote_clients = Arc::new(AtomicUsize::new(0));
         let mut registry = Registry::new();
         let core: Arc<dyn CommandProvider> = Arc::new(core_provider::CoreProvider::new(
             state.clone(),
             self.server,
             remote_clients.clone(),
+            tls.clone(),
         ));
         registry.register(core)?;
         registry.register(Arc::new(jobs::JobsProvider::new(jobs.clone())))?;
@@ -144,6 +161,12 @@ impl DaemonBuilder {
         registry.register(Arc::new(simulator::SimulatorProvider::new(state.clone())))?;
         registry.register(Arc::new(sync::SyncProvider::new(state.clone())))?;
         registry.register(Arc::new(transfers::TransfersProvider::new(state.clone())))?;
+        registry.register(Arc::new(server_provider::ServerProvider::new(
+            tls.clone(),
+            audit.clone(),
+            self.server,
+            &host.name,
+        )))?;
         for p in self.providers {
             registry.register(p)?;
         }
@@ -162,6 +185,7 @@ impl DaemonBuilder {
             audit,
             host,
             next_conn: AtomicU64::new(0),
+            tls,
         }))
     }
 }
@@ -175,6 +199,7 @@ impl Daemon {
             version: None,
             host_memory: None,
             server: false,
+            tls_limits: tls_listener::TlsLimits::default(),
         }
     }
 
@@ -242,6 +267,9 @@ impl Daemon {
         let mut listener = server::bind(&endpoint)?;
         self.state.adopt_running().await;
         tracing::info!(socket = %endpoint, version = %self.version, "daemon listening");
+        if self.server {
+            self.tls.start(&self);
+        }
         let idle = {
             let me = self.clone();
             let timeout = self.idle_timeout;
@@ -313,7 +341,7 @@ impl Daemon {
                 }
                 accepted = listener.accept() => match accepted {
                     Ok((r, w)) => {
-                        tokio::spawn(server::handle_connection(self.clone(), r, w));
+                        tokio::spawn(server::handle_connection(self.clone(), r, w, None, None));
                     }
                     Err(e) => tracing::warn!("accept failed: {e}"),
                 },
@@ -329,6 +357,7 @@ impl Daemon {
             let _ = std::fs::remove_file(path);
         }
         self.closing.send_replace(true);
+        self.tls.stop().await;
         Ok(())
     }
 }

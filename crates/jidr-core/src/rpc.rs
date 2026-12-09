@@ -173,6 +173,10 @@ pub struct HostInfo {
 /// connection as remote, before `hello`, at most once (D53).
 pub const DIAL_METHOD: &str = "dial";
 
+/// The connection-scoped `pair` request: redeems a pairing token's secret on
+/// a TLS connection whose key isn't paired yet, before `hello` (D57).
+pub const PAIR_METHOD: &str = "pair";
+
 /// `dial` params: the SSH environment of `jidr daemon dial`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

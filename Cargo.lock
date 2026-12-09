@@ -3061,11 +3061,13 @@ dependencies = [
  "jidr-daemon",
  "jidr-sdk",
  "jidr-testkit",
+ "jidr-tls",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "uuid",
  "zip",
 ]
@@ -3116,6 +3118,7 @@ dependencies = [
  "jidr-sdk",
  "jidr-simctl",
  "jidr-testkit",
+ "jidr-tls",
  "notify",
  "proptest",
  "rustix 1.1.5",
@@ -3126,6 +3129,7 @@ dependencies = [
  "sysinfo",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "uuid",
  "windows-sys 0.61.2",
@@ -3282,6 +3286,20 @@ dependencies = [
  "escargot",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "jidr-tls"
+version = "0.11.0"
+dependencies = [
+ "aws-lc-rs",
+ "hex",
+ "jidr-core",
+ "rustls",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

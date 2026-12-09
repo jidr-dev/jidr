@@ -86,6 +86,11 @@ pub struct Conn {
 impl Conn {
     pub async fn open(endpoint: &Endpoint) -> Self {
         let (r, w) = jidr_client::transport::connect(endpoint).await.unwrap();
+        Self::from_parts(r, w)
+    }
+
+    /// A connection over another transport (a TLS stream, D57).
+    pub fn from_parts(r: Reader, w: Writer) -> Self {
         Self {
             reader: BufReader::new(r),
             writer: w,
@@ -99,6 +104,8 @@ impl Conn {
             .write_all(format!("{line}\n").as_bytes())
             .await
             .unwrap();
+        // A TLS stream may hold the bytes until flushed.
+        self.writer.flush().await.unwrap();
     }
 
     pub async fn read(&mut self) -> Value {

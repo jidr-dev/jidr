@@ -16,7 +16,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use jidr_core::rpc::{EVENT_METHOD, Event, HelloResult, PROTOCOL_VERSION, Response, RpcError};
+use jidr_core::rpc::{
+    EVENT_METHOD, Event, HelloResult, PAIR_METHOD, PROTOCOL_VERSION, Response, RpcError,
+};
 use jidr_core::stream::StreamOpenParams;
 use jidr_core::{Endpoint, ErrorCode, JidrError, JidrPaths, JidrResult, Job, JobState, ResultExt};
 use serde::Serialize;
@@ -33,6 +35,7 @@ pub mod placement;
 pub mod resolve;
 pub mod ssh;
 pub mod stream;
+mod tls;
 pub mod transport;
 
 /// The client version sent in `hello`; must equal the daemon's.
@@ -159,7 +162,8 @@ type Subscriptions = Arc<std::sync::Mutex<Vec<Vec<String>>>>;
 
 /// Why a remote connection is down: the error of the last reconnect attempt,
 /// and whether a retry can't fix it (a refused key, an untrusted host key, a
-/// server without `jidr` or too old).
+/// server without `jidr` or too old, a changed TLS server key, a revoked TLS
+/// client).
 #[derive(Debug, Clone)]
 struct Failure {
     error: JidrError,
@@ -204,10 +208,109 @@ enum Origin {
         // Boxed: on Windows `Local` is far smaller (clippy::large_enum_variant).
         paths: Box<JidrPaths>,
         name: String,
-        target: hosts::SshTarget,
         client: String,
+        dialer: Dialer,
+    },
+}
+
+/// How a remote connection is opened: the first time, on each reconnect and
+/// for each stream (D53, D57).
+#[derive(Clone)]
+enum Dialer {
+    /// `ssh ... jidr daemon dial`. `slot` holds the `ssh` of the client's own
+    /// connection (a stream holds its own).
+    Ssh {
+        target: hosts::SshTarget,
+        opts: ssh::SshOptions,
+        slot: SshSlot,
+    },
+    /// A TLS connection to a `jidr://` host's listener. `opts` gives only
+    /// the reconnect timings, the same as an `ssh` host's.
+    Tls {
+        target: tls::TlsTarget,
         opts: ssh::SshOptions,
     },
+}
+
+/// A connection a [`Dialer`] opened, after `hello`.
+struct Dialed {
+    r: BufReader<transport::Reader>,
+    w: transport::Writer,
+    hello: HelloResult,
+    /// The `ssh` that carries the connection, if any; dropping it kills it.
+    ssh: Option<ssh::Ssh>,
+}
+
+impl Dialer {
+    /// Opens a connection to the host `name` and says `hello` with the
+    /// client's `protocol`. Failures are explained as in
+    /// [`Client::connect_host`].
+    async fn open(
+        &self,
+        paths: &JidrPaths,
+        name: &str,
+        client: &str,
+        events: &broadcast::Sender<Event>,
+    ) -> JidrResult<Dialed> {
+        match self {
+            Self::Ssh { target, opts, .. } => {
+                let (ssh, r, w) = ssh::Ssh::spawn(paths, name, target, opts)?;
+                match Client::hello(r, w, client, true, events).await {
+                    Ok((r, w, hello)) => Ok(Dialed {
+                        r,
+                        w,
+                        hello,
+                        ssh: Some(ssh),
+                    }),
+                    Err(e) if ssh::is_old_hello(&e) => Err(ssh::server_too_old(name)),
+                    Err(e) => Err(ssh.explain(e).await),
+                }
+            }
+            Self::Tls { target, .. } => {
+                let (r, w) = target.connect(name).await?;
+                let (r, w, hello) = Client::hello(r, w, client, true, events).await?;
+                Ok(Dialed {
+                    r,
+                    w,
+                    hello,
+                    ssh: None,
+                })
+            }
+        }
+    }
+
+    /// Makes `ssh` the client's own connection, replacing (and killing) the
+    /// one before it. A TLS connection has none.
+    fn keep(&self, ssh: Option<ssh::Ssh>) {
+        match self {
+            Self::Ssh { slot, .. } => *slot.lock().unwrap_or_else(|e| e.into_inner()) = ssh,
+            Self::Tls { .. } => {}
+        }
+    }
+
+    /// Where the client's own `ssh` is kept, killed when the client drops
+    /// (always empty for a TLS connection).
+    fn slot(&self) -> SshSlot {
+        match self {
+            Self::Ssh { slot, .. } => slot.clone(),
+            Self::Tls { .. } => SshSlot::default(),
+        }
+    }
+
+    /// The reconnect timings.
+    fn opts(&self) -> &ssh::SshOptions {
+        match self {
+            Self::Ssh { opts, .. } | Self::Tls { opts, .. } => opts,
+        }
+    }
+
+    /// Whether reconnecting can't fix `e`.
+    fn is_permanent(&self, e: &JidrError) -> bool {
+        match self {
+            Self::Ssh { .. } => ssh::is_permanent(e),
+            Self::Tls { .. } => tls::is_permanent(e),
+        }
+    }
 }
 
 impl std::fmt::Debug for Client {
@@ -226,14 +329,12 @@ impl Drop for Client {
     }
 }
 
-/// Everything the reader task needs to re-run `ssh` for a remote connection.
+/// Everything the reader task needs to reopen a remote connection.
 struct Remote {
     paths: JidrPaths,
     name: String,
-    target: hosts::SshTarget,
     client: String,
-    opts: ssh::SshOptions,
-    ssh: SshSlot,
+    dialer: Dialer,
     subs: Subscriptions,
     writer: SharedWriter,
     connected: Arc<watch::Sender<bool>>,
@@ -242,22 +343,23 @@ struct Remote {
 }
 
 impl Remote {
-    /// Waits, then runs `ssh` again until a connection says hello (backoff
-    /// doubling up to the cap), re-subscribes the events and swaps the writer.
-    /// Every failed attempt is recorded for the calls that wait; one a retry
-    /// can't fix (a refused key, an untrusted host key, no `jidr`, a server
-    /// that is too old) ends the reconnecting: `None`.
+    /// Waits, then dials again (`ssh` or TLS) until a connection says hello
+    /// (backoff doubling up to the cap), re-subscribes the events and swaps
+    /// the writer. Every failed attempt is recorded for the calls that wait;
+    /// one a retry can't fix (a refused key, an untrusted host key, no
+    /// `jidr`, a server that is too old, a changed TLS server key, a revoked
+    /// TLS client) ends the reconnecting: `None`.
     async fn redial(
         &self,
         events: &broadcast::Sender<Event>,
     ) -> Option<BufReader<transport::Reader>> {
-        let (mut delay, max) = self.opts.backoff();
+        let (mut delay, max) = self.dialer.opts().backoff();
         loop {
             tokio::time::sleep(delay).await;
             match self.dial(events).await {
                 Ok(r) => return Some(r),
                 Err(error) => {
-                    let permanent = ssh::is_permanent(&error);
+                    let permanent = self.dialer.is_permanent(&error);
                     self.failure
                         .send_replace(Some(Failure { error, permanent }));
                     if permanent {
@@ -273,15 +375,12 @@ impl Remote {
         &self,
         events: &broadcast::Sender<Event>,
     ) -> JidrResult<BufReader<transport::Reader>> {
-        let (ssh, r, mut w) = ssh::Ssh::spawn(&self.paths, &self.name, &self.target, &self.opts)?;
-        let mut r = BufReader::new(r);
-        let hello = hello_params(&self.client, true);
-        if let Err(e) = exchange(&mut r, &mut w, 1, "hello", hello, events).await {
-            if ssh::is_old_hello(&e) {
-                return Err(ssh::server_too_old(&self.name));
-            }
-            return Err(ssh.explain(e).await);
-        }
+        let Dialed {
+            mut r, mut w, ssh, ..
+        } = self
+            .dialer
+            .open(&self.paths, &self.name, &self.client, events)
+            .await?;
         let topics = self.subs.lock().unwrap_or_else(|e| e.into_inner()).clone();
         for (i, topics) in topics.iter().enumerate() {
             let params = json!({ "topics": topics });
@@ -295,7 +394,7 @@ impl Remote {
             )
             .await?;
         }
-        *self.ssh.lock().unwrap_or_else(|e| e.into_inner()) = Some(ssh);
+        self.dialer.keep(ssh);
         *self.writer.lock().await = w;
         self.failure.send_replace(None);
         self.connected.send_replace(true);
@@ -407,14 +506,22 @@ impl Client {
     }
 
     /// Connects to the host `name` from `hosts.json` through `ssh ... jidr
-    /// daemon dial` (D53). The server may run another release: the client
-    /// sends its `protocol` in `hello`. Failures of `ssh` are `unexpected`
-    /// with `details.ssh` of `host_key`, `auth`, `no_jidr` or `unreachable`.
+    /// daemon dial` (D53), or over TLS to a `jidr://` host's listener with
+    /// this install's client key, trusting only the host's `pin` (D57). The
+    /// server may run another release: the client sends its `protocol` in
+    /// `hello`. Failures of `ssh` are `unexpected` with `details.ssh` of
+    /// `host_key`, `auth`, `no_jidr` or `unreachable`; failures of TLS are
+    /// `unexpected` with `details.tls` of `pin_mismatch`, `unreachable` or
+    /// `handshake` (10 s for the connection and the handshake). A client
+    /// whose key isn't paired gets `usage` with `details.reason:
+    /// "not_paired"`. Both reconnect with the same backoff when the
+    /// connection breaks.
     pub async fn connect_host(paths: &JidrPaths, name: &str, client: &str) -> JidrResult<Self> {
         Self::connect_host_with(paths, name, client, &ssh::SshOptions::default()).await
     }
 
-    /// [`connect_host`](Self::connect_host) with an explicit `ssh` program.
+    /// [`connect_host`](Self::connect_host) with an explicit `ssh` program
+    /// and reconnect timings (also used by a `jidr://` host).
     pub async fn connect_host_with(
         paths: &JidrPaths,
         name: &str,
@@ -425,28 +532,34 @@ impl Client {
         let host = hosts
             .get(name)
             .ok_or_else(|| JidrError::not_found(format!("no host named '{name}'")))?;
-        let target = hosts::SshTarget::parse(&host.url)?;
-        let (ssh, r, w) = ssh::Ssh::spawn(paths, name, &target, opts)?;
-        let (events, _) = broadcast::channel(1024);
-        let (r, w, hello) = match Self::hello(r, w, client, true, &events).await {
-            Ok(opened) => opened,
-            Err(e) if ssh::is_old_hello(&e) => return Err(ssh::server_too_old(name)),
-            Err(e) => return Err(ssh.explain(e).await),
+        let dialer = match host.target()? {
+            hosts::Target::Ssh(target) => Dialer::Ssh {
+                target,
+                opts: opts.clone(),
+                slot: SshSlot::default(),
+            },
+            hosts::Target::Tls { host: addr, port } => {
+                let pin = jidr_tls::Pin::parse(host.pin.as_deref().unwrap_or_default())?;
+                Dialer::Tls {
+                    target: tls::TlsTarget::new(paths, &addr, port, pin)?,
+                    opts: opts.clone(),
+                }
+            }
         };
+        let (events, _) = broadcast::channel(1024);
+        let Dialed { r, w, hello, ssh } = dialer.open(paths, name, client, &events).await?;
+        dialer.keep(ssh);
         let origin = Origin::Remote {
             paths: Box::new(paths.clone()),
             name: name.to_owned(),
-            target: target.clone(),
             client: client.to_owned(),
-            opts: opts.clone(),
+            dialer: dialer.clone(),
         };
         let setup = RemoteSetup {
             paths: paths.clone(),
             name: name.to_owned(),
-            target,
             client: client.to_owned(),
-            opts: opts.clone(),
-            ssh,
+            dialer,
         };
         Ok(Self::start(r, w, hello, events, Some(setup), origin))
     }
@@ -482,26 +595,23 @@ impl Client {
         let reconnects = Arc::new(watch::channel(0).0);
         let failure: FailureSlot = Arc::new(watch::channel(None).0);
         let subs = Subscriptions::default();
-        let ssh = SshSlot::default();
+        let ssh = remote
+            .as_ref()
+            .map_or_else(SshSlot::default, |s| s.dialer.slot());
         let host = remote.as_ref().map(|s| s.name.clone());
         let wait = remote
             .as_ref()
-            .map_or_else(Duration::default, |s| s.opts.wait());
-        let remote = remote.map(|s| {
-            *ssh.lock().unwrap_or_else(|e| e.into_inner()) = Some(s.ssh);
-            Remote {
-                paths: s.paths,
-                name: s.name,
-                target: s.target,
-                client: s.client,
-                opts: s.opts,
-                ssh: ssh.clone(),
-                subs: subs.clone(),
-                writer: writer.clone(),
-                connected: connected.clone(),
-                reconnects: reconnects.clone(),
-                failure: failure.clone(),
-            }
+            .map_or_else(Duration::default, |s| s.dialer.opts().wait());
+        let remote = remote.map(|s| Remote {
+            paths: s.paths,
+            name: s.name,
+            client: s.client,
+            dialer: s.dialer,
+            subs: subs.clone(),
+            writer: writer.clone(),
+            connected: connected.clone(),
+            reconnects: reconnects.clone(),
+            failure: failure.clone(),
         });
         let reader = tokio::spawn(read_loop(
             r,
@@ -531,7 +641,8 @@ impl Client {
 
     /// Opens a stream (`stream.open`, D53) on a new connection to the daemon
     /// this client talks to: the same endpoint, or for a remote host one more
-    /// `ssh ... jidr daemon dial` (a channel of the shared `ControlMaster`).
+    /// `ssh ... jidr daemon dial` (a channel of the shared `ControlMaster`)
+    /// or one more TLS connection with the same key (D57).
     /// The stream never reconnects; this client's own connection is not used
     /// and keeps answering calls. A refused `stream.open` comes back typed
     /// (`not_found` for a stopped device, `usage` for bad params).
@@ -549,16 +660,11 @@ impl Client {
             Origin::Remote {
                 paths,
                 name,
-                target,
                 client,
-                opts,
+                dialer,
             } => {
-                let (ssh, r, w) = ssh::Ssh::spawn(paths, name, target, opts)?;
-                match Self::hello(r, w, client, true, &events).await {
-                    Ok((r, w, hello)) => (Some(ssh), Some(name.clone()), Some(hello), (r, w)),
-                    Err(e) if ssh::is_old_hello(&e) => return Err(ssh::server_too_old(name)),
-                    Err(e) => return Err(ssh.explain(e).await),
-                }
+                let Dialed { r, w, hello, ssh } = dialer.open(paths, name, client, &events).await?;
+                (ssh, Some(name.clone()), Some(hello), (r, w))
             }
         };
         let opened = exchange(&mut r, &mut w, 2, "stream.open", params, &events)
@@ -704,7 +810,12 @@ impl Client {
         line.push('\n');
         {
             let mut w = self.writer.lock().await;
-            if let Err(e) = w.write_all(line.as_bytes()).await {
+            // Flushed: a TLS stream may hold back what it couldn't send yet.
+            let sent = match w.write_all(line.as_bytes()).await {
+                Ok(()) => w.flush().await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = sent {
                 self.pending
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -819,6 +930,75 @@ impl Client {
     }
 }
 
+/// The `client` this install names itself in the `hello` of a pairing.
+const PAIR_CLIENT: &str = "pair";
+
+/// Pairs this install with a server's TLS listener (D57) and saves the
+/// server as the host `name`, with the pin from `token` (as `jidr server
+/// pair` printed it). `name` must be a free host name; it is this machine's
+/// alias for the server and is never sent. The server names this client
+/// `client_name` if given (else its own choice, e.g. `client-<8 hex>`).
+///
+/// It connects to `url` (`jidr://host[:port]`) trusting only the token's pin,
+/// sends `pair` with the token's secret, says `hello`, and only then saves
+/// the host. Nothing is saved on any failure. A wrong, used or expired token
+/// is `usage` with `details.reason: "pair_refused"`; TLS failures are as in
+/// [`Client::connect_host`]. Never puts the token's secret in an error.
+///
+/// When the server already trusts this install's key (`pair` answers
+/// `details.reason: "already_paired"`), that is success: the handshake has
+/// checked the server's key against the token's pin, so it goes on to
+/// `hello` and saves the host, and the token stays unused until it expires.
+/// A pairing whose `hello` or save failed can therefore just be run again.
+pub async fn pair_host(
+    paths: &JidrPaths,
+    name: &str,
+    url: &str,
+    token: &str,
+    client_name: Option<&str>,
+) -> JidrResult<HelloResult> {
+    hosts::check_host_name(name)?;
+    hosts::check_new_host_name(name)?;
+    if hosts::Hosts::load(paths)?.get(name).is_some() {
+        return Err(hosts::name_taken(name));
+    }
+    let hosts::Target::Tls { host, port } = hosts::Target::parse(url)? else {
+        return Err(JidrError::usage(format!(
+            "'{url}' is an ssh:// URL; pairing needs the server's jidr://host:port URL"
+        )));
+    };
+    let token = jidr_tls::PairToken::parse(token)?;
+    let target = tls::TlsTarget::new(paths, &host, port, token.pin)?;
+    let (r, mut w) = target.connect(name).await?;
+    let mut r = BufReader::new(r);
+    let (events, _) = broadcast::channel(1);
+    let mut params = json!({ "secret": hex::encode(token.secret) });
+    if let Some(client_name) = client_name {
+        params["name"] = json!(client_name);
+    }
+    match exchange(&mut r, &mut w, 1, PAIR_METHOD, params, &events).await {
+        Ok(_) => {}
+        // Paired before: the server trusts this key and keeps its name.
+        Err(e) if tls::reason(&e) == Some("already_paired") => {}
+        Err(e) if tls::reason(&e) == Some("pair_refused") => {
+            return Err(JidrError::usage(
+                "the token was wrong, used or expired; get a new one with `jidr server pair` on the server",
+            )
+            .with_data(json!({ "reason": "pair_refused" })));
+        }
+        Err(e) => return Err(e),
+    }
+    let params = hello_params(PAIR_CLIENT, true);
+    let hello = exchange(&mut r, &mut w, 2, "hello", params, &events).await?;
+    let hello: HelloResult =
+        serde_json::from_value(hello).ctx(ErrorCode::Unexpected, "bad hello reply")?;
+    // Read again: another `jidr remote add` may have saved hosts meanwhile.
+    let mut hosts = hosts::Hosts::load(paths)?;
+    hosts.add_paired(name, url, &token.pin)?;
+    hosts.save(paths)?;
+    Ok(hello)
+}
+
 /// The job id of a `{job, pending: true}` answer.
 pub fn pending_job(v: &Value) -> Option<Uuid> {
     if v.get("pending") != Some(&Value::Bool(true)) {
@@ -837,10 +1017,9 @@ fn is_unavailable_err(e: &JidrError) -> bool {
 struct RemoteSetup {
     paths: JidrPaths,
     name: String,
-    target: hosts::SshTarget,
     client: String,
-    opts: ssh::SshOptions,
-    ssh: ssh::Ssh,
+    /// Holds the connection's `ssh` already.
+    dialer: Dialer,
 }
 
 /// Reads the daemon's lines until the connection ends. A remote connection

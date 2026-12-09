@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::state::State;
+use crate::tls_listener::TlsListener;
 
 pub struct CoreProvider {
     state: Arc<State>,
@@ -31,6 +32,8 @@ pub struct CoreProvider {
     server: bool,
     /// The daemon's count of open remote connections.
     remote_clients: Arc<AtomicUsize>,
+    /// The TLS listener (D57), for `daemon.status` `listen`.
+    tls: Arc<TlsListener>,
     /// The two slow parts of `daemon.status`, which the GUI asks for every
     /// 3 s: see [`STATUS_CACHE`].
     transfers_bytes: Mutex<Option<(Instant, u64)>>,
@@ -54,11 +57,17 @@ fn remember<T>(slot: &Mutex<Option<(Instant, T)>>, value: T) {
 }
 
 impl CoreProvider {
-    pub fn new(state: Arc<State>, server: bool, remote_clients: Arc<AtomicUsize>) -> Self {
+    pub fn new(
+        state: Arc<State>,
+        server: bool,
+        remote_clients: Arc<AtomicUsize>,
+        tls: Arc<TlsListener>,
+    ) -> Self {
         Self {
             state,
             server,
             remote_clients,
+            tls,
             transfers_bytes: Mutex::new(None),
             gui_session: Mutex::new(None),
         }
@@ -106,6 +115,10 @@ impl CoreProvider {
                 "max_bytes": u64::from(self.state.settings().transfers_max_mb) * 1024 * 1024,
             },
             "gui_session": gui_session,
+            "listen": self.tls.listening().map(|(addr, pin)| json!({
+                "addr": addr.to_string(),
+                "pin": pin.to_string(),
+            })),
         }))
     }
 }
@@ -1020,7 +1033,7 @@ impl CommandProvider for CoreProvider {
         vec![
             CommandSpec::new::<NoParams>(
                 "daemon.status",
-                "Daemon version, uptime, device counts, server mode, remote connections and the transfers folder",
+                "Daemon version, uptime, device counts, server mode, remote connections, the transfers folder and the TLS listener",
             ),
             CommandSpec::new::<NoParams>(
                 "host.budget",
