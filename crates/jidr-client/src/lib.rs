@@ -102,13 +102,20 @@ type Pending = Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Response>>>>;
 /// How to start the daemon when none is running (D4: on demand).
 #[derive(Debug, Clone, Default)]
 pub struct SpawnOptions {
-    /// The `jidr` binary. Default: `$JIDR_DAEMON_BIN`, then the `jidr` shipped
-    /// with the current executable ([`bundled_jidr`]), then `jidr` on `PATH`.
+    /// The `jidr` binary. Default: `$JIDR_DAEMON_BIN` (not with
+    /// `ssh_session`), then the `jidr` shipped with the current executable
+    /// ([`bundled_jidr`]), then `jidr` on `PATH`.
     pub program: Option<PathBuf>,
     /// Replace a daemon of another version instead of failing with `daemon_stale`.
     pub restart_stale: bool,
     /// How long to wait for a spawned daemon (default 15 s).
     pub timeout: Option<Duration>,
+    /// The environment came with an `ssh` session (`jidr daemon dial`,
+    /// D53), where a client's own variables can reach it (an sshd with
+    /// `AcceptEnv JIDR_*`). Then `JIDR_DAEMON_BIN` is ignored and the daemon
+    /// gets no `JIDR_*` variable but `JIDR_HOME`, so a client can't choose
+    /// a program the server runs (GAPS RF29).
+    pub ssh_session: bool,
 }
 
 impl SpawnOptions {
@@ -116,7 +123,7 @@ impl SpawnOptions {
         if let Some(p) = &self.program {
             return p.clone();
         }
-        if let Some(p) = std::env::var_os("JIDR_DAEMON_BIN") {
+        if let Some(p) = std::env::var_os("JIDR_DAEMON_BIN").filter(|_| !self.ssh_session) {
             return PathBuf::from(p);
         }
         std::env::current_exe()
@@ -950,8 +957,9 @@ const PAIR_CLIENT: &str = "pair";
 /// When the server already trusts this install's key (`pair` answers
 /// `details.reason: "already_paired"`), that is success: the handshake has
 /// checked the server's key against the token's pin, so it goes on to
-/// `hello` and saves the host, and the token stays unused until it expires.
-/// A pairing whose `hello` or save failed can therefore just be run again.
+/// `hello` and saves the host. The server spends the token all the same
+/// (TL-26). A pairing whose `hello` or save failed can just be run again,
+/// even with the same token: the server trusts the key already.
 pub async fn pair_host(
     paths: &JidrPaths,
     name: &str,
@@ -1179,6 +1187,11 @@ pub fn spawn_daemon(paths: &JidrPaths, opts: &SpawnOptions) -> JidrResult<()> {
         .stderr(Stdio::from(log_err))
         // `jidr daemon` refuses to run with a host (`--host`, `JIDR_HOST`).
         .env_remove("JIDR_HOST");
+    if opts.ssh_session {
+        for name in untrusted_overrides(std::env::vars_os().map(|(k, _)| k)) {
+            cmd.env_remove(name);
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -1203,6 +1216,20 @@ pub fn spawn_daemon(paths: &JidrPaths, opts: &SpawnOptions) -> JidrResult<()> {
     Ok(())
 }
 
+/// The variables a daemon started from an `ssh` session doesn't get: every
+/// `JIDR_*` but `JIDR_HOME` (the data folder `dial` itself connects to).
+/// Many name a program or a folder of programs the daemon runs
+/// (`JIDR_LAUNCHCTL`, `JIDR_SIMCTL`, `JIDR_HELPER_DIR`, `JIDR_SDK_REPO`…);
+/// dropping them all keeps a later one from being missed (RF29).
+fn untrusted_overrides(names: impl Iterator<Item = std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    names
+        .filter(|n| {
+            n.to_str()
+                .is_some_and(|n| n.starts_with("JIDR_") && n != jidr_core::paths::JIDR_HOME_ENV)
+        })
+        .collect()
+}
+
 /// Turns a raw JSON-RPC error into a `JidrError` (for callers that speak
 /// the protocol themselves).
 pub fn error_from_rpc(e: &RpcError) -> JidrError {
@@ -1211,8 +1238,37 @@ pub fn error_from_rpc(e: &RpcError) -> JidrError {
 
 #[cfg(test)]
 mod tests {
-    use super::bundled_jidr;
+    use super::{bundled_jidr, untrusted_overrides};
     use std::path::Path;
+
+    /// RF29: a daemon started from an ssh session keeps only `JIDR_HOME` of
+    /// the `JIDR_*` variables.
+    #[test]
+    fn only_jidr_home_reaches_a_daemon_started_over_ssh() {
+        let names = [
+            "JIDR_HOME",
+            "JIDR_LAUNCHCTL",
+            "JIDR_SIMCTL",
+            "JIDR_HELPER_DIR",
+            "JIDR_SDK_REPO",
+            "JIDR_SOMETHING_NEW",
+            "PATH",
+            "HOME",
+            "SSH_CLIENT",
+            "XJIDR_LAUNCHCTL",
+        ];
+        let dropped = untrusted_overrides(names.iter().map(Into::into));
+        assert_eq!(
+            dropped,
+            [
+                "JIDR_LAUNCHCTL",
+                "JIDR_SIMCTL",
+                "JIDR_HELPER_DIR",
+                "JIDR_SDK_REPO",
+                "JIDR_SOMETHING_NEW",
+            ]
+        );
+    }
 
     fn touch(p: &Path) {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();

@@ -73,6 +73,8 @@ command="/opt/homebrew/bin/jidr daemon dial",restrict ssh-ed25519 AAAA… me@lap
 
 Use the absolute path of the `jidr` the service runs (here a Homebrew install on a Mac; `/usr/local/bin/jidr` on Linux). `restrict` turns off port, agent and X11 forwarding, a pty and `~/.ssh/rc`; `command=` makes every login run the bridge whatever the client asks for. The absolute path also avoids the ssh `PATH` problem above: over a non-interactive `ssh`, macOS's `PATH` is `/usr/bin:/bin:/usr/sbin:/sbin` and doesn't include `/opt/homebrew/bin`. The server confines a remote connection to its transfers folder, and this key is what makes that confinement hold: a full login could run `jidr` on the server without it.
 
+Don't let a client's environment through either: leave `JIDR_*` (and anything wider) out of sshd's `AcceptEnv`, and keep `PermitUserEnvironment` off. `jidr daemon dial` guards against it anyway: in an ssh session (`SSH_CONNECTION` or `SSH_CLIENT` set) it ignores the `JIDR_*` overrides that name a program (`JIDR_DAEMON_BIN`, `JIDR_LAUNCHCTL`), starts the daemon from its own `jidr`, and passes that daemon no `JIDR_*` variable but `JIDR_HOME`. A variable can't tell where it came from, so an override set in the `command=` itself is ignored the same way; `JIDR_HOME` there still works.
+
 ### Tailscale, not open ports
 
 Don't put `ssh` on the public internet for this. Put the server and your clients on a [Tailscale](https://tailscale.com) network (or another VPN) and save the host by its tailnet name: `jidr remote add mini ssh://me@mini`. Nothing then listens for strangers, and you don't forward any port.
@@ -152,6 +154,12 @@ It listens on `127.0.0.1` only, on a free port outside 5555-5585 unless you give
 
 Files you name move for you: an input file is uploaded and removed after the command, and an output file is downloaded to the path you gave. Which commands do this, and the limits (a file is sent again each time; a folder is refused except for `sim install`), are in [cli.md](cli.md#remote-hosts).
 
+### Several clients on one server
+
+A synced folder (`jidr --host mini sync start …`) belongs to the client that started it. After a dropped connection only that client can start it again in place of the old one (keeping the server's copy), and only on the same device; any other client gets an error that names nobody, and the sync runs on. The server knows a client the same way on each of its connections: a TLS client by its key, an `ssh` client by its address as `ssh` reports it. Every `ssh` key logs in as the same user on the server, and the server can't see which key was used, so `ssh` clients behind one address count as one client, and a laptop that reconnects from another address can't take its sync back: stop the old one (`jidr --host mini sync list`, then `sync stop <id>`) and start again.
+
+A plain upload (an input file, `transfer.upload`) isn't tied to a client: it is named by its content's hash, a client that sends the same bytes resumes or reuses it (even after the server's daemon restarts), and its hash is checked before it is used, so another client can't change what you uploaded.
+
 ## Using a server from an AI agent
 
 `jidr mcp` serves this machine and every saved host: an agent passes `mini/<device>` (a device name, a phone's serial or a simulator's UDID) to `screenshot`, `tap`, `ui_dump` and the other device tools, and MCP connects to `mini` the first time a call names it. So an agent that runs `jidr mcp` can reach every host in your `hosts.json`. A host you add while it runs works without a restart. `jidr mcp --host mini` serves the server's devices alone: add it to Claude Code with `claude mcp add jidr-mini -- jidr mcp --host mini`. `pool_get {base, host: "mini"}` and `simulator_lease {host: "mini"}` lease a device on `mini` and return its `device_ref` (`mini/<name>`) for the other tools; leases on a host survive a dropped connection either way. Screenshots come back inline either way. The routing, file handling and lease rules are in [mcp.md](mcp.md#remote-hosts).
@@ -216,7 +224,7 @@ jidr server clients                          # name, key, paired, last seen, con
 jidr server clients rm laptop                # unpair it and close its connections now
 ```
 
-A removed client's next command fails with "this client's key is not paired with the server" (exit 2). To pair it again, make a new token, and on the client `jidr remote rm mini` and `jidr remote add … --pair <token>`. If you only removed the host on the client (or a pairing's check failed before the host was saved), the server still trusts its key: `remote add … --pair <token>` with a new token adds the host again, the client keeps its name on the server, and the token stays unused until it expires.
+A removed client's next command fails with "this client's key is not paired with the server" (exit 2). To pair it again, make a new token, and on the client `jidr remote rm mini` and `jidr remote add … --pair <token>`. If you only removed the host on the client (or a pairing's check failed before the host was saved), the server still trusts its key: `remote add … --pair <token>` with a new token adds the host again, the client keeps its name on the server, and the token is spent as a pairing would spend it, so nobody else can pair with it.
 
 ### What a paired client may do
 

@@ -160,6 +160,25 @@ pub(crate) fn host_alias(host_name: &str) -> String {
     }
 }
 
+/// `pair {secret}` on a TLS connection whose key is already paired (TL-26):
+/// a secret that names a pending token spends it, as a successful `pair`
+/// would, so a token shown to a client that turned out to be paired can't
+/// pair another key later. `true` when a token was spent. The answer is
+/// `already_paired` either way, so nothing here tells the client whether
+/// its secret was right.
+pub(crate) fn spend(daemon: &Daemon, params: Value) -> bool {
+    let Ok(p) = serde_json::from_value::<PairRequest>(params) else {
+        return false;
+    };
+    let mut secret = [0u8; 16];
+    hex::decode_to_slice(p.secret.trim(), &mut secret).is_ok()
+        && daemon
+            .tls
+            .pairing
+            .redeem(&secret, Utc::now(), |_| Ok(()))
+            .is_some()
+}
+
 /// `pair {secret, name?}` on the unpaired TLS connection `remote`: redeems
 /// the token, adds the client to `clients.json` and returns its name with
 /// the connection's new, paired origin. Every error closes the connection;

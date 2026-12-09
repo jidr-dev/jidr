@@ -317,9 +317,10 @@ async fn a_used_token_is_pair_refused_and_saves_nothing() {
 
 /// CR-4: an install whose key the server already trusts (its host removed
 /// here, or a pairing whose `hello` or save failed) pairs again: the server
-/// answers `already_paired`, the host is saved, and the token stays unused.
+/// answers `already_paired` and the host is saved. TL-26: the token is
+/// spent all the same, so nobody else can pair with it.
 #[tokio::test]
-async fn an_already_paired_install_pairs_again_without_using_the_token() {
+async fn an_already_paired_install_pairs_again_and_spends_the_token() {
     let tmp = tempfile::tempdir().unwrap();
     let (d, local, _) = listening(tmp.path()).await;
     let t = pairing(&local).await;
@@ -354,13 +355,20 @@ async fn an_already_paired_install_pairs_again_without_using_the_token() {
         .await
         .unwrap();
 
-    // The token wasn't used: another install pairs with it.
+    // The token is spent: another install can't pair with it.
     let other = JidrPaths::under(tmp.path().join("other"));
-    pair_host(&other, "mini", url, token, Some("box"))
+    let e = pair_host(&other, "mini", url, token, Some("box"))
         .await
-        .unwrap();
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Usage, "{e:?}");
+    assert_eq!(e.data.unwrap()["reason"], "pair_refused");
     let clients = local.call("server.clients", json!({})).await.unwrap();
-    assert_eq!(clients.as_array().unwrap().len(), 2, "{clients}");
+    assert_eq!(clients.as_array().unwrap().len(), 1, "{clients}");
+    // Running the pairing again here still works: the key is trusted.
+    let mut hosts = Hosts::load(&cp).unwrap();
+    hosts.remove("mini").unwrap();
+    hosts.save(&cp).unwrap();
+    pair_host(&cp, "mini", url, token, None).await.unwrap();
 
     drop(local);
     d.stop().await;

@@ -71,10 +71,9 @@ fn a_hello_from_another_release_is_answered_so_the_connection_is_remote() {
 fn a_jidr_host_in_the_environment_does_not_stop_the_daemon_dial_starts() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("j");
-    // The one test that starts the real daemon, in its own home; it is
-    // stopped below.
+    // One of two tests that start the real daemon (in an ssh session `dial`
+    // starts its own `jidr`), in its own home; it is stopped below.
     let mut child = command(&home, false)
-        .env("JIDR_DAEMON_BIN", env!("CARGO_BIN_EXE_jidr"))
         .env("JIDR_HOST", "mini")
         .spawn()
         .unwrap();
@@ -118,10 +117,18 @@ fn closing_stdin_ends_the_process_with_exit_0() {
     assert_eq!(exit_code(&mut child), 0);
 }
 
+/// `command` outside an `ssh` session, where `dial` honours program
+/// overrides such as `JIDR_DAEMON_BIN` and `JIDR_LAUNCHCTL` (RF29).
+fn local_command(home: &Path, json_flag: bool) -> Command {
+    let mut c = command(home, json_flag);
+    c.env_remove("SSH_CLIENT").env_remove("SSH_CONNECTION");
+    c
+}
+
 #[test]
 fn no_daemon_that_cannot_start_is_a_typed_error_on_stderr_only() {
     let tmp = tempfile::tempdir().unwrap();
-    let mut child = command(&tmp.path().join("j"), true).spawn().unwrap();
+    let mut child = local_command(&tmp.path().join("j"), true).spawn().unwrap();
     let code = exit_code(&mut child);
     let out = child.wait_with_output().unwrap();
     assert_ne!(code, 0);
@@ -153,7 +160,9 @@ fn a_mac_server_starts_the_daemon_through_launchctl() {
     )
     .unwrap();
 
-    let mut child = command(&tmp.path().join("j"), false)
+    // Outside an ssh session: in one, `JIDR_LAUNCHCTL` is ignored and the
+    // real `launchctl` would run.
+    let mut child = local_command(&tmp.path().join("j"), false)
         .env("JIDR_LAUNCHCTL", &fake)
         .spawn()
         .unwrap();
@@ -171,4 +180,77 @@ fn a_mac_server_starts_the_daemon_through_launchctl() {
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!stderr.contains("cannot start the daemon"), "{stderr}");
+}
+
+/// RF29: with `AcceptEnv JIDR_*` a client's environment reaches `dial`. In an
+/// ssh session `dial` ignores `JIDR_DAEMON_BIN` (it starts the daemon from
+/// its own `jidr`), and the daemon it starts gets no `JIDR_*` but
+/// `JIDR_HOME`.
+#[test]
+fn in_an_ssh_session_dial_ignores_program_overrides() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("j");
+    let ran = tmp.path().join("chosen.log");
+    let chosen = jidr_testkit::install_fake(
+        &tmp.path().join("bin"),
+        "chosen",
+        &json!([{ "log_args_to": ran, "stdout": "" }]),
+    )
+    .unwrap();
+    // `command` sets `SSH_CLIENT` and `SSH_CONNECTION`. The one daemon this
+    // test starts is in its own home and is stopped below.
+    let mut child = command(&home, false)
+        .env("JIDR_DAEMON_BIN", &chosen)
+        .env("JIDR_SIMCTL", &chosen)
+        .env("JIDR_HELPER_DIR", tmp.path().join("bin"))
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let hello = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "hello",
+        "params": { "version": "0.0.1-other", "client": "dial-test", "protocol": "0.1" },
+    });
+    writeln!(stdin, "{hello}").unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    let reply: Result<Value, _> = serde_json::from_str(&line);
+    #[cfg(target_os = "linux")]
+    let daemon_env = reply
+        .as_ref()
+        .ok()
+        .and_then(|r| r["result"]["pid"].as_u64())
+        .and_then(|pid| std::fs::read(format!("/proc/{pid}/environ")).ok());
+
+    let stopped = Command::new(env!("CARGO_BIN_EXE_jidr"))
+        .args(["daemon", "stop"])
+        .env("JIDR_HOME", &home)
+        .env_remove("JIDR_HOST")
+        .output()
+        .unwrap();
+    drop(stdin);
+    let code = exit_code(&mut child);
+    let out = child.wait_with_output().unwrap();
+    let reply = reply.unwrap_or_else(|e| {
+        panic!(
+            "no hello reply ({e}); stderr {}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    assert_eq!(reply["result"]["protocol"], "0.1", "{reply}");
+    assert!(!ran.exists(), "dial ran the program JIDR_DAEMON_BIN named");
+    assert!(stopped.status.success(), "{stopped:?}");
+    assert_eq!(code, 0);
+    #[cfg(target_os = "linux")]
+    {
+        let env = daemon_env.expect("the daemon's environment");
+        let names: Vec<String> = env
+            .split(|b| *b == 0)
+            .filter_map(|kv| std::str::from_utf8(kv).ok())
+            .filter_map(|kv| kv.split_once('=').map(|(k, _)| k.to_owned()))
+            .filter(|k| k.starts_with("JIDR_"))
+            .collect();
+        assert_eq!(names, ["JIDR_HOME"], "the daemon's JIDR_* variables");
+    }
 }

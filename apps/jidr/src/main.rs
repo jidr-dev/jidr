@@ -120,6 +120,7 @@ async fn connect(
         program: std::env::current_exe().ok(),
         restart_stale,
         timeout: None,
+        ssh_session: false,
     };
     match Client::connect_or_spawn(paths, "cli", &opts).await {
         Err(e)

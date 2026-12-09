@@ -273,7 +273,8 @@ pub async fn run(paths: &JidrPaths, cmd: &RemoteCmd, out: Out) -> JidrResult<()>
                 ));
             }
             // A server that already trusts this machine's key is no error
-            // (`already_paired`): the host is saved and the token unused.
+            // (`already_paired`): the host is saved (the server spends the
+            // token all the same).
             jidr_client::pair_host(paths, name, url, token, client_name.as_deref())
                 .await
                 .map_err(|mut e| {

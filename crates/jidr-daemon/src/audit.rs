@@ -45,6 +45,29 @@ impl RemoteConn {
         }
     }
 
+    /// Who the client is, the same on each of its connections (a client
+    /// that reconnects gets a new connection id): `tls:<pin>` for a TLS key,
+    /// `ssh:<address>` for the client address `dial` reports
+    /// (`SSH_CONNECTION`, else `SSH_CLIENT`), or `ssh` when it reports none
+    /// (a `dial` run on the server itself). Every `ssh` key logs in as the
+    /// server's one user and `dial` can't tell keys apart, so over ssh this
+    /// is the client's address: clients behind one address are one client.
+    pub(crate) fn identity(&self) -> String {
+        match &self.origin {
+            Origin::Tls { pin, .. } => format!("tls:{pin}"),
+            Origin::Ssh(dial) => {
+                let address = [&dial.ssh_connection, &dial.ssh_client]
+                    .into_iter()
+                    .flatten()
+                    .find_map(|v| v.split_whitespace().next());
+                match address {
+                    Some(a) => format!("ssh:{a}"),
+                    None => "ssh".to_owned(),
+                }
+            }
+        }
+    }
+
     fn entry(&self, event: &str, conn: u64) -> Value {
         let mut entry = json!({
             "time": chrono::Utc::now().to_rfc3339(),
@@ -150,5 +173,50 @@ impl AuditLog {
         if let Err(e) = result {
             tracing::warn!("{}: {e}", self.path.display());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ssh(client: Option<&str>, connection: Option<&str>) -> RemoteConn {
+        RemoteConn::new(Origin::Ssh(DialParams {
+            ssh_client: client.map(str::to_owned),
+            ssh_connection: connection.map(str::to_owned),
+        }))
+    }
+
+    /// ST-22: a reconnected client has the same identity; another key or
+    /// address hasn't.
+    #[test]
+    fn identity_is_the_tls_key_or_the_ssh_address() {
+        let a = ssh(Some("10.0.0.2 5000 22"), Some("10.0.0.2 5000 10.0.0.1 22"));
+        let again = ssh(Some("10.0.0.2 6000 22"), Some("10.0.0.2 6000 10.0.0.1 22"));
+        assert_eq!(a.identity(), "ssh:10.0.0.2");
+        assert_eq!(a.identity(), again.identity());
+        assert_eq!(
+            ssh(Some("10.0.0.2 5000 22"), None).identity(),
+            "ssh:10.0.0.2"
+        );
+        assert_eq!(ssh(Some("fe80::1 5000 22"), None).identity(), "ssh:fe80::1");
+        assert_ne!(a.identity(), ssh(Some("10.0.0.3 5000 22"), None).identity());
+        assert_eq!(ssh(None, None).identity(), "ssh");
+        assert_eq!(ssh(Some(" "), None).identity(), "ssh");
+
+        let tls = |key: &[u8], port: u16| {
+            RemoteConn::new(Origin::Tls {
+                peer: SocketAddr::from(([127, 0, 0, 1], port)),
+                pin: Pin::of(key),
+                client: Some("laptop".into()),
+            })
+        };
+        let laptop = tls(b"laptop", 4000);
+        assert_eq!(laptop.identity(), format!("tls:{}", Pin::of(b"laptop")));
+        // Another connection of the same key, from another port.
+        assert_eq!(laptop.identity(), tls(b"laptop", 4001).identity());
+        // Another key, even under the same name.
+        assert_ne!(laptop.identity(), tls(b"box", 4000).identity());
+        assert_ne!(laptop.identity(), a.identity());
     }
 }

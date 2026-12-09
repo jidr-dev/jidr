@@ -141,6 +141,7 @@ async fn spawns_jidr_daemon_when_none_is_running() {
         program: Some(fake),
         restart_stale: false,
         timeout: Some(Duration::from_secs(1)),
+        ssh_session: false,
     };
     let e = Client::connect_or_spawn(&paths, "test", &opts)
         .await

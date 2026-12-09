@@ -153,6 +153,11 @@ pub struct CallCtx {
     pub connection: Option<u64>,
     /// The call came on a remote connection (after `dial`, D53).
     pub remote: bool,
+    /// Who the remote client is, the same on each of its connections, so a
+    /// client that reconnects is recognised: `tls:<pin>` for a paired TLS
+    /// key (D57), `ssh:<address>` for the source address `dial` reports
+    /// (`ssh` when it reports none). `None` on a local connection.
+    pub client: Option<String>,
     /// Where an output with no `path` goes instead of the host's capture
     /// folders: the transfers folder, on a remote connection with
     /// `remote_paths: confined` (D53). Also marks the connection as confined.
@@ -176,6 +181,7 @@ impl CallCtx {
             cancel: Cancel::new(),
             connection: None,
             remote: false,
+            client: None,
             capture_folder: None,
         }
     }
@@ -189,6 +195,13 @@ impl CallCtx {
     /// The same context, for a call on a remote connection (or not).
     pub fn remote(mut self, remote: bool) -> Self {
         self.remote = remote;
+        self
+    }
+
+    /// The same context, for a call from remote client `client` (as in the
+    /// `client` field).
+    pub fn from_client(mut self, client: Option<String>) -> Self {
+        self.client = client;
         self
     }
 
