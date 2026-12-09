@@ -124,6 +124,7 @@ impl Daemon {
                 stream: Uuid::new_v4().to_string(),
                 kind: p.kind,
                 target: p.target,
+                ..Default::default()
             },
             Prepared {
                 run,

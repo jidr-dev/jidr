@@ -160,10 +160,7 @@ async fn a_paired_host_connects_over_tls_and_the_server_names_the_client() {
             kind: "pipe".into(),
             target: "adb".into(),
             device: "nope".into(),
-            command: None,
-            tty: None,
-            rows: None,
-            cols: None,
+            ..Default::default()
         })
         .await
         .unwrap_err();

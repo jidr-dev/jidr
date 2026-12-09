@@ -8,6 +8,7 @@
 
 use std::io;
 
+use crate::error::{JidrError, JidrResult};
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -15,6 +16,23 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// The largest payload of one frame: 1 MiB.
 pub const MAX_PAYLOAD: usize = 1024 * 1024;
+
+/// Bytes of the prefix of a screen stream's data frames.
+pub const SCREEN_HEADER_LEN: usize = 16;
+/// The JPEG codec of a screen stream.
+pub const CODEC_JPEG: &str = "jpeg";
+/// Frames a screen stream's daemon sends before the client acknowledges one.
+pub const SCREEN_ACK_WINDOW: u32 = 2;
+/// A screen stream's target: a Jidr emulator.
+pub const TARGET_EMULATOR: &str = "emulator";
+/// A screen stream's target: a USB phone, by adb serial.
+pub const TARGET_PHYSICAL: &str = "physical";
+/// A screen stream's target: an iOS simulator, by UDID.
+pub const TARGET_SIMULATOR: &str = "simulator";
+/// [`ScreenFrameHeader::flags`] bit 0: the frame is a keyframe.
+pub const FLAG_KEYFRAME: u8 = 1;
+/// [`ScreenFrameHeader::flags`] bit 1: reserved for a frame split over several data frames.
+pub const FLAG_CONTINUED: u8 = 2;
 
 /// The type byte of a frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,15 +108,36 @@ pub struct StreamOpenParams {
     /// The PTY's size in columns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cols: Option<u16>,
+    /// A screen stream: what the client decodes, in order of preference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codecs: Option<Vec<String>>,
+    /// A screen stream: the widest frame the client wants, in pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_width: Option<u32>,
+    /// A screen stream: the tallest frame the client wants, in pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_height: Option<u32>,
+    /// A screen stream: the client's frame-rate cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps: Option<u32>,
 }
 
 /// Result of `stream.open`; the connection carries frames after its line.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct StreamOpenResult {
     /// The stream's id.
     pub stream: String,
     pub kind: String,
     pub target: String,
+    /// A screen stream: the codec of its frames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec: Option<String>,
+    /// A screen stream: the device's own width in pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    /// A screen stream: the device's own height in pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
 }
 
 /// Payload of a [`FrameType::Resize`] frame.
@@ -128,6 +167,150 @@ impl ClosePayload {
         }
         serde_json::from_slice(payload).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
+}
+
+/// The 16-byte prefix of a data frame on a screen stream, all big-endian.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScreenFrameHeader {
+    /// Always 1.
+    pub version: u8,
+    /// [`FLAG_KEYFRAME`], [`FLAG_CONTINUED`]; other bits are kept as they came.
+    pub flags: u8,
+    /// Rotation in quarter turns, 0 to 3, the way the frame is shown.
+    pub quarter: u8,
+    /// The image's width in pixels.
+    pub width: u16,
+    /// The image's height in pixels.
+    pub height: u16,
+    /// +1 per frame sent.
+    pub seq: u32,
+    /// Milliseconds since the stream opened, on the daemon's clock.
+    pub captured_ms: u32,
+}
+
+impl ScreenFrameHeader {
+    /// The prefix as it goes on the wire.
+    pub fn encode(&self) -> [u8; SCREEN_HEADER_LEN] {
+        let mut out = [0u8; SCREEN_HEADER_LEN];
+        out[0] = self.version;
+        out[1] = self.flags;
+        out[2] = self.quarter;
+        out[4..6].copy_from_slice(&self.width.to_be_bytes());
+        out[6..8].copy_from_slice(&self.height.to_be_bytes());
+        out[8..12].copy_from_slice(&self.seq.to_be_bytes());
+        out[12..16].copy_from_slice(&self.captured_ms.to_be_bytes());
+        out
+    }
+
+    /// Splits a data frame's payload into its prefix and the encoded image.
+    /// An error for a payload under 16 bytes, a version other than 1 or a
+    /// quarter above 3.
+    pub fn decode(payload: &[u8]) -> JidrResult<(Self, &[u8])> {
+        let Some((head, image)) = payload.split_at_checked(SCREEN_HEADER_LEN) else {
+            return Err(JidrError::usage(format!(
+                "screen frame of {} bytes, shorter than its {SCREEN_HEADER_LEN} byte prefix",
+                payload.len()
+            )));
+        };
+        let header = Self {
+            version: head[0],
+            flags: head[1],
+            quarter: head[2],
+            width: u16::from_be_bytes([head[4], head[5]]),
+            height: u16::from_be_bytes([head[6], head[7]]),
+            seq: u32::from_be_bytes([head[8], head[9], head[10], head[11]]),
+            captured_ms: u32::from_be_bytes([head[12], head[13], head[14], head[15]]),
+        };
+        if header.version != 1 {
+            return Err(JidrError::usage(format!(
+                "screen frame version {}, expected 1",
+                header.version
+            )));
+        }
+        if header.quarter > 3 {
+            return Err(JidrError::usage(format!(
+                "screen frame rotation {}, expected 0 to 3",
+                header.quarter
+            )));
+        }
+        Ok((header, image))
+    }
+}
+
+/// What a touch event does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TouchAction {
+    Down,
+    Move,
+    Up,
+}
+
+/// What a key event does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyAction {
+    Down,
+    Up,
+    Press,
+}
+
+/// One input event of a screen stream, the JSON of an input frame. Unknown
+/// fields are ignored and an unknown `type` is [`InputEvent::Unknown`], so
+/// later clients can add events.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum InputEvent {
+    /// A finger; `x` and `y` are fractions (0 to 1) of the frame as shown.
+    Touch {
+        action: TouchAction,
+        pointer: u8,
+        x: f32,
+        y: f32,
+    },
+    /// A key; `key` is a W3C `KeyboardEvent.key` value.
+    Key { key: String, action: KeyAction },
+    /// Unicode text.
+    Text { text: String },
+    /// The mouse wheel.
+    Wheel { dx: f32, dy: f32 },
+    /// The last frame the client has shown.
+    Ack { seq: u32 },
+    /// Reserved for H.264; ignored on JPEG.
+    Keyframe {},
+    /// A type this version doesn't know.
+    #[serde(other)]
+    Unknown,
+}
+
+impl InputEvent {
+    /// Refuses a touch with `x` or `y` outside 0 to 1 (or not finite) and a
+    /// pointer above 9.
+    pub fn check(&self) -> JidrResult<()> {
+        if let Self::Touch { pointer, x, y, .. } = self {
+            if *pointer > 9 {
+                return Err(JidrError::usage(format!(
+                    "touch pointer {pointer}, expected 0 to 9"
+                )));
+            }
+            for (name, v) in [("x", x), ("y", y)] {
+                if !v.is_finite() || !(0.0..=1.0).contains(v) {
+                    return Err(JidrError::usage(format!(
+                        "touch {name} {v}, expected a fraction from 0 to 1"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Payload of a resize frame on a screen stream: the client's new largest
+/// frame. Unknown fields are ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScreenResize {
+    pub width: u32,
+    pub height: u32,
 }
 
 fn invalid(message: String) -> io::Error {
@@ -309,6 +492,180 @@ mod tests {
                 r#"{"kind":"pipe","target":"adb","device":"d","x":1}"#
             )
             .is_err()
+        );
+    }
+    #[test]
+    fn screen_header_matches_its_byte_layout() {
+        let header = ScreenFrameHeader {
+            version: 1,
+            flags: FLAG_KEYFRAME,
+            quarter: 3,
+            width: 0x0438,
+            height: 0x0870,
+            seq: 0x0102_0304,
+            captured_ms: 0x0A0B_0C0D,
+        };
+        let bytes = [
+            1, 1, 3, 0, 0x04, 0x38, 0x08, 0x70, 1, 2, 3, 4, 0x0A, 0x0B, 0x0C, 0x0D,
+        ];
+        assert_eq!(header.encode(), bytes);
+        let mut payload = bytes.to_vec();
+        payload.extend_from_slice(b"jpeg");
+        let (got, image) = ScreenFrameHeader::decode(&payload).unwrap();
+        assert_eq!(got, header);
+        assert_eq!(image, b"jpeg");
+    }
+
+    #[test]
+    fn screen_header_refuses_bad_prefixes_and_keeps_unknown_flags() {
+        let mut bytes = [0u8; SCREEN_HEADER_LEN];
+        bytes[0] = 1;
+        assert!(ScreenFrameHeader::decode(&bytes[..15]).is_err());
+        bytes[0] = 2;
+        assert!(ScreenFrameHeader::decode(&bytes).is_err());
+        bytes[0] = 1;
+        bytes[2] = 4;
+        assert!(ScreenFrameHeader::decode(&bytes).is_err());
+        bytes[2] = 0;
+        bytes[1] = 0xF5;
+        let (got, image) = ScreenFrameHeader::decode(&bytes).unwrap();
+        assert_eq!(got.flags, 0xF5);
+        assert!(image.is_empty());
+        assert_eq!(FLAG_CONTINUED, 2);
+    }
+
+    fn event(json: &str) -> InputEvent {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn input_events_parse_and_unknown_things_are_ignored() {
+        assert_eq!(
+            event(r#"{"type":"touch","action":"down","pointer":1,"x":0.5,"y":0.25}"#),
+            InputEvent::Touch {
+                action: TouchAction::Down,
+                pointer: 1,
+                x: 0.5,
+                y: 0.25
+            }
+        );
+        assert_eq!(
+            event(r#"{"type":"key","key":"ArrowLeft","action":"press"}"#),
+            InputEvent::Key {
+                key: "ArrowLeft".into(),
+                action: KeyAction::Press
+            }
+        );
+        assert_eq!(
+            event(r#"{"type":"text","text":"héllo"}"#),
+            InputEvent::Text {
+                text: "héllo".into()
+            }
+        );
+        assert_eq!(
+            event(r#"{"type":"wheel","dx":0,"dy":-1.5}"#),
+            InputEvent::Wheel { dx: 0.0, dy: -1.5 }
+        );
+        assert_eq!(
+            event(r#"{"type":"ack","seq":7}"#),
+            InputEvent::Ack { seq: 7 }
+        );
+        assert_eq!(event(r#"{"type":"keyframe"}"#), InputEvent::Keyframe {});
+        assert_eq!(
+            event(r#"{"type":"keyframe","later":true}"#),
+            InputEvent::Keyframe {}
+        );
+        assert_eq!(
+            event(r#"{"type":"ack","seq":7,"later":[1]}"#),
+            InputEvent::Ack { seq: 7 }
+        );
+        assert_eq!(
+            event(r#"{"type":"gamepad","stick":[0,1]}"#),
+            InputEvent::Unknown
+        );
+        assert!(serde_json::from_str::<InputEvent>(r#"{"type":"touch""#).is_err());
+        assert!(serde_json::from_str::<InputEvent>(r#"{"type":"ack","seq":-1}"#).is_err());
+    }
+
+    #[test]
+    fn input_check_bounds_touches() {
+        let touch = |pointer, x, y| InputEvent::Touch {
+            action: TouchAction::Move,
+            pointer,
+            x,
+            y,
+        };
+        assert!(touch(0, 0.0, 1.0).check().is_ok());
+        assert!(touch(9, 0.5, 0.5).check().is_ok());
+        assert!(touch(10, 0.5, 0.5).check().is_err());
+        assert!(touch(0, -0.01, 0.5).check().is_err());
+        assert!(touch(0, 0.5, 1.01).check().is_err());
+        assert!(touch(0, f32::NAN, 0.5).check().is_err());
+        assert!(touch(0, 0.5, f32::INFINITY).check().is_err());
+        assert!(InputEvent::Unknown.check().is_ok());
+        assert!(InputEvent::Ack { seq: 1 }.check().is_ok());
+    }
+
+    #[test]
+    fn screen_resize_ignores_unknown_fields() {
+        let r: ScreenResize = serde_json::from_str(r#"{"width":720,"height":1280,"x":1}"#).unwrap();
+        assert_eq!(
+            r,
+            ScreenResize {
+                width: 720,
+                height: 1280
+            }
+        );
+    }
+
+    #[test]
+    fn pipe_result_serializes_as_before_and_screen_fields_show_up() {
+        let pipe = StreamOpenResult {
+            stream: "s".into(),
+            kind: "pipe".into(),
+            target: "adb".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_string(&pipe).unwrap(),
+            r#"{"stream":"s","kind":"pipe","target":"adb"}"#
+        );
+        let old: StreamOpenResult =
+            serde_json::from_str(r#"{"stream":"s","kind":"pipe","target":"adb"}"#).unwrap();
+        assert_eq!(old, pipe);
+        let screen = StreamOpenResult {
+            codec: Some(CODEC_JPEG.into()),
+            width: Some(1080),
+            height: Some(2400),
+            ..pipe
+        };
+        assert_eq!(
+            serde_json::to_string(&screen).unwrap(),
+            r#"{"stream":"s","kind":"pipe","target":"adb","codec":"jpeg","width":1080,"height":2400}"#
+        );
+    }
+
+    #[test]
+    fn screen_open_params_round_trip_and_still_reject_unknown_fields() {
+        let json = format!(
+            r#"{{"kind":"screen","target":"{TARGET_EMULATOR}","device":"d","codecs":["jpeg"],"max_width":720,"max_height":1280,"fps":30}}"#
+        );
+        let p: StreamOpenParams = serde_json::from_str(&json).unwrap();
+        assert_eq!(p.codecs, Some(vec![CODEC_JPEG.to_string()]));
+        assert_eq!(
+            (p.max_width, p.max_height, p.fps),
+            (Some(720), Some(1280), Some(30))
+        );
+        assert_eq!(serde_json::to_string(&p).unwrap(), json);
+        assert!(
+            serde_json::from_str::<StreamOpenParams>(
+                r#"{"kind":"screen","target":"emulator","device":"d","bitrate":1}"#
+            )
+            .is_err()
+        );
+        assert_eq!(
+            [TARGET_PHYSICAL, TARGET_SIMULATOR, "x"].len() as u32 + SCREEN_ACK_WINDOW,
+            5
         );
     }
 }
