@@ -259,6 +259,29 @@ What is not there yet (the CLI and MCP only; no desktop app):
 
 The server's confinement also isn't a boundary on a Mac with Xcode (see above).
 
+## Measuring a screen stream
+
+Gate 0b measures screen streams before the desktop app plays remote screens (#140). The probe is an example in `jidr-client`, built from a checkout and not installed:
+
+```bash
+cargo run -p jidr-client --example screen_probe -- --host mini --device Pixel --size 400
+cargo run -p jidr-client --example screen_probe -- --host mini --device Pixel --size 800 --seconds 30
+```
+
+`--host` is a host from `jidr remote list`; leave it out to measure the local daemon (the baseline without a link). `--target` is `emulator` (the default), `physical` (a phone's serial) or `simulator` (a UDID). `--size` (400 or 800) is the longest side of the frames asked for, and `--seconds` (default 30) how long the stream is held: scroll an app on the device meanwhile. The probe acks each frame as it arrives, as a player does once it has shown one, then prints one JSON line, like this one (made-up figures):
+
+```json
+{"host":"mini","target":"emulator","device":"Pixel","size":400,"codec":"jpeg","device_size":[1080,2400],"frame_size":[180,400],"seconds":30.0,"frames":720,"fps":24.0,"mbit_s":4.2,"frame_bytes":{"min":14012.0,"median":21730.0,"max":30544.0},"jitter_ms":{"median":2.1,"p95":9.8,"max":31.0},"rtt_ms":0.6,"closed":null}
+```
+
+- `fps` and `mbit_s` are over the whole hold; `mbit_s` counts the frames as sent (framing, prefix and JPEG).
+- `frame_bytes` are the JPEGs' sizes.
+- `jitter_ms` is each frame's arrival minus its capture time (`captured_ms`), both relative to the first frame.
+- `rtt_ms` is the median of 5 `daemon.status` calls, the link's round trip.
+- `closed` is the stream's close when it ended before the time was up.
+
+The gate passes at 20 fps or more at 400 px within 15 Mbit/s. A server older than screen streams answers `daemon_stale`.
+
 ## What gate 0a measured
 
 Gate 0a (2026-12-07) is a hands-on check of this design on two real servers, using the merged code (`jidr 0.11.0`, debug builds). Every figure below is from that run.
