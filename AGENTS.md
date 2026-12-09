@@ -22,6 +22,7 @@ Jidr is an open-source Genymotion Desktop alternative in Rust with one-click roo
 | `crates/jidr-widgets` | provider for sensors, phone, network, GPS, dev tools, media, snapshots | Apache-2.0 |
 | `crates/jidr-cpio` | ramdisk cpio and gz/lz4/xz codecs | Apache-2.0 |
 | `crates/jidr-root` | provider for root modes (adb, Magisk, verify, revert, build props) | Apache-2.0 |
+| `crates/jidr-tls` | keys, pins, pairing tokens and rustls configs for remote hosts over TLS (D57) | Apache-2.0 |
 | `crates/jidr-fake-tool` | tests only: a fake `adb`, `emulator` or `simctl` driven by a JSON rule file, so fakes need no `sh` | Apache-2.0 |
 | `crates/jidr-testkit` | tests only: installs `jidr-fake-tool` as a fake with its rules or a Rust handler | Apache-2.0 |
 | `crates/jidr-ui` | Slint GUI library | **GPL-3.0-only** |

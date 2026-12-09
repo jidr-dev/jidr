@@ -8,12 +8,12 @@ Jidr can run its devices on another Mac or Linux machine and drive them from thi
 laptop: jidr (CLI) or jidr mcp  --ssh-->  server: jidr daemon dial  -->  jidr daemon --server  -->  emulators, simulators
 ```
 
-The server runs one Jidr daemon that owns its devices. Your laptop never talks to a port on the server: the CLI and `jidr mcp` start `ssh <host> jidr daemon dial`, which bridges the SSH session to the daemon's socket, and the same JSON-RPC protocol the local CLI uses runs over it. Authentication is your own `ssh` key; nothing listens for strangers. A remote connection is confined to the server's transfers folder, and files named on the command line (an APK, a screenshot path) are copied for you. Phase 1 has no Jidr app for hosts yet: it is the CLI and MCP.
+The server runs one Jidr daemon that owns its devices. Your laptop never talks to a port on the server: the CLI and `jidr mcp` start `ssh <host> jidr daemon dial`, which bridges the SSH session to the daemon's socket, and the same JSON-RPC protocol the local CLI uses runs over it. Authentication is your own `ssh` key; nothing listens for strangers. (A server can also listen for paired clients over TLS instead: see [Without SSH](#without-ssh-the-tls-listener).) A remote connection is confined to the server's transfers folder, and files named on the command line (an APK, a screenshot path) are copied for you. Phase 1 has no Jidr app for hosts yet: it is the CLI and MCP.
 
 ## Prerequisites
 
 - A server: a Linux machine with KVM, or a Mac, with `jidr` installed and set up as below. Android emulators need a hypervisor; iOS simulators need a Mac with Xcode.
-- A client: your Mac or Linux machine with `jidr` and a working `ssh`. Windows clients are untested.
+- A client: your Mac, Linux or Windows machine with `jidr` and a working `ssh`. Windows clients' tests run on Linux and macOS only (see [What doesn't work yet](#what-doesnt-work-yet)).
 - `ssh` access from the client to the server with a key (it never asks for a password), and `jidr` on the server's non-interactive `PATH`.
 - Both sides on the same release, or close to it; a mismatch fails with a message that says which side to upgrade.
 
@@ -158,6 +158,82 @@ Files you name move for you: an input file is uploaded and removed after the com
 
 An agent doesn't have to pick the host. `hosts_list` shows this machine and every saved host with its connection, OS, Jidr version and free RAM budget (a host that doesn't answer in 10 s has an `error`). `pool_get {base, host: "any"}` asks every host at once for its budget and its bases and leases on the one that has the base and the most free room (`simulator_lease {host: "any"}`: the Mac with the most free room); a host that can't be reached is skipped. Its result's `placed` says where it went and what every host said, and if that host filled up meanwhile, the next one that fits is tried once. The ranking is in [mcp.md](mcp.md#placement-host-any).
 
+## Without SSH: the TLS listener
+
+A server can also take clients directly, without `ssh` accounts or `authorized_keys` lines (D57). The server's daemon listens on a TCP address you choose, over TLS 1.3, and only accepts clients you have paired with a one-time token. Once a client is paired, everything above works the same way: `--host`, `host/device`, file moves, `jidr remote adb`, the shells and `jidr mcp --host`.
+
+```
+laptop: jidr (CLI) or jidr mcp  --TLS-->  server: jidr daemon --server (listening on 100.64.0.5:7444)  -->  emulators, simulators
+```
+
+### Setting it up
+
+The listener runs in a server daemon (`jidr server install`, above) on Linux or macOS; Windows can't be a server. It is off until you name an address. Use the server's Tailscale (or other VPN) address, so only machines on your tailnet can reach the port:
+
+```bash
+tailscale ip -4                              # 100.64.0.5, say
+jidr server listen --addr 100.64.0.5         # port 7444 unless you give one: 100.64.0.5:7444
+jidr server listen                           # is it on, where, and the server key's pin
+jidr server status                           # also shows the listener and how many clients are paired
+jidr server listen --off                     # stop accepting; open connections stay until they close
+```
+
+The address is saved, so the listener comes back when the daemon restarts (with port 0, the port it picked is saved). The server's key is made the first time (`tls/server.key` in Jidr's data folder, mode 0600). `0.0.0.0` and `::` (every interface) work but print a warning; never forward the port to the internet. `listen`, `pair` and `clients` act on the server you run them on and refuse `--host`.
+
+A host firewall can drop the port while `jidr server listen` says it listens; clients then get `unreachable` or a handshake timeout. Let it in on the VPN interface only:
+
+- Fedora or RHEL (`firewalld`): `sudo firewall-cmd --permanent --zone=<the tailscale0 interface's zone> --add-port=7444/tcp`, then `sudo firewall-cmd --reload`.
+- Ubuntu with `ufw` on: `sudo ufw allow in on tailscale0 to any port 7444 proto tcp`.
+- macOS with the Application Firewall on: allow `jidr` under System Settings > Network > Firewall > Options. A server nobody is logged in to never shows the prompt, so add it by hand.
+
+### Pairing a client
+
+On the server, make a token:
+
+```bash
+jidr server pair --name laptop
+# On the client, run:
+#
+#   jidr remote add mini jidr://100.64.0.5:7444 --pair jidr-pair-1.<64 hex>.<32 hex>
+#
+# The token works once, until 2026-12-08T12:10:00Z. …
+```
+
+Run the printed line on the client. It connects to the address, checks that the server's key is the one the token names (so a machine in the middle can't pose as the server), sends the token's secret, saves the host with the server key's pin, and then runs the same check as `jidr remote test`. The token works once and expires after 10 minutes (`--ttl 30m`, at most an hour). If the listener is on `0.0.0.0`, give `--address` the address clients dial. `--name` names the client on the server; without it the client's `--as <name>` is used, else `client-<8 hex of its key>`. The name `mini` in the printed line is only the server's own host name: pick any name for the host on the client.
+
+The client's key is made on first use (`tls/client.key` in its data folder, mode 0600 on Linux and macOS; on Windows it relies on your user profile folder's permissions and isn't checked), one per install, and used for every `jidr://` host. Then:
+
+```bash
+jidr remote ls                               # TRANSPORT tls
+jidr --host mini device list
+jidr remote test mini                        # mini: tls ok, jidr …
+```
+
+### Listing and removing clients
+
+```bash
+jidr server clients                          # name, key, paired, last seen, connected
+jidr server clients rm laptop                # unpair it and close its connections now
+```
+
+A removed client's next command fails with "this client's key is not paired with the server" (exit 2). To pair it again, make a new token, and on the client `jidr remote rm mini` and `jidr remote add … --pair <token>`. If you only removed the host on the client (or a pairing's check failed before the host was saved), the server still trusts its key: `remote add … --pair <token>` with a new token adds the host again, the client keeps its name on the server, and the token stays unused until it expires.
+
+### What a paired client may do
+
+Exactly what an `ssh` client with the `authorized_keys` line above may do. Its connection is remote: paths are confined to the server's transfers folder (unless the server's `remote_paths` is `trusted`), and `daemon.shutdown`, the remote-path settings and every `server.*` command are refused, so a client can't pair others, list or remove clients, or move the listener. Those need the server itself. The same caveat applies: [confinement is not a boundary](#confinement-is-not-a-boundary-on-a-mac-server-with-xcode) on a Mac server with Xcode, so pair only machines you would let run code as the server's user.
+
+### Threat model, in short
+
+- **Who can connect:** anyone who reaches the port can start a TLS handshake, but only a paired key gets further; an unknown key may only try a token. There is no unauthenticated mode, not even on a LAN.
+- **Pairing:** the token holds the server key's hash and a 128-bit secret, so the client checks the server before it sends the secret, and the secret can't be guessed. A leaked token works once and for at most an hour; `jidr server clients` shows every pairing.
+- **A lost laptop:** `jidr server clients rm <name>` removes its key and closes its connections at once.
+- **An agent on the server:** `jidr mcp` refuses every `server.*` command without `--allow-destructive`, so a local agent can't open the listener or mint tokens.
+- **Before pairing:** at most 8 handshakes at once, each with 10 s to finish; at most 8 unpaired connections, each with 10 s to pair and lines of at most 4 KiB (a ninth is closed at once, so they can't keep paired clients out); at most 8 tokens wait at once.
+- **Key files:** both keys are mode 0600 in Jidr's data folder (a Windows client's key relies on the user profile folder's permissions instead) and are not encrypted: anyone who can read them can already run `jidr` as that user.
+- **Not covered:** someone who already runs code as the server's user (they have the daemon's socket), and floods of connections (use a VPN address).
+
+The protocol details are under "TLS listener" in [control-protocol.md](control-protocol.md).
+
 ## What doesn't work yet
 
 What is not there yet (the CLI and MCP only; no desktop app):
@@ -168,10 +244,10 @@ What is not there yet (the CLI and MCP only; no desktop app):
 - **adb forwarding is for emulators.** `jidr remote adb` reaches a running emulator's adb port, not its console or gRPC ports, and not a USB phone (use `jidr phone shell` for a phone).
 - **Placement is MCP's only.** `host: "any"` places `pool_get` and `simulator_lease` leases; the CLI has no `--host any` and the app doesn't place yet. Persistent devices (`device.create`, `device.start`) go where you name them, and there is no budget shared across hosts: two agents placing at once can pick the same host, where `pool.get` waits for room.
 - **Folders.** Pulling a folder from a device is not supported on a host, and `push` of a folder is refused.
-- **Windows clients are untested** and have no connection sharing; Windows can't be a server.
-- **`ssh` only.** There is no native TLS listener or pairing; use a VPN such as Tailscale (above).
+- **Windows clients are supported, but their tests run on Linux and macOS only:** the test servers (a fake `ssh` and the TLS listener) need a Unix host, so no CI job connects a Windows client to a host yet. Over `ssh` they have no connection sharing. Windows can't be a server.
+- **The TLS listener has no key rotation.** A server key can't be replaced without pairing every client again, and client keys don't expire (see [Without SSH](#without-ssh-the-tls-listener)).
 - **Events published while a connection was down are lost**, and a recording does not survive a lost connection. A call in flight when the link drops fails with "connection to <host> was lost".
-- **Local-only commands.** `doctor`, `uninstall`, `server install|uninstall` and `daemon run|stop` act on the machine you run them on and refuse `--host`.
+- **Local-only commands.** `doctor`, `uninstall`, `server install|uninstall|listen|pair|clients` and `daemon run|stop` act on the machine you run them on and refuse `--host`.
 
 The server's confinement also isn't a boundary on a Mac with Xcode (see above).
 

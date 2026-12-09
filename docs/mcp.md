@@ -77,7 +77,7 @@ Use a device of your own, never the user's (for example not `emulator-5554`):
 
 ## Remote hosts
 
-`jidr mcp` serves this machine **and every [saved host](cli.md#remote-hosts)** (D58): an agent it runs for can reach the devices of every host in `hosts.json`, over `ssh`. A device tool's `device` routes by its host prefix, like the CLI's names: `mini/Pixel` (or `mini/<serial>`, `mini/<udid>`) runs on `mini` as `Pixel`; a name whose prefix isn't a saved host (`Pixel`, `emulator-5554`, `other/x`) stays on this machine; `mini:Pixel` is `usage` (write `mini/Pixel`). This covers `screenshot`, `tap`, `swipe`, `type_text`, `press_key`, `ui_dump`, `logcat_tail`, `proxy_set`, `proxy_clear` and `ca_cert_install`.
+`jidr mcp` serves this machine **and every [saved host](cli.md#remote-hosts)** (D58): an agent it runs for can reach the devices of every host in `hosts.json`, over `ssh` (or TLS, for a `jidr://` host, D57). A device tool's `device` routes by its host prefix, like the CLI's names: `mini/Pixel` (or `mini/<serial>`, `mini/<udid>`) runs on `mini` as `Pixel`; a name whose prefix isn't a saved host (`Pixel`, `emulator-5554`, `other/x`) stays on this machine; `mini:Pixel` is `usage` (write `mini/Pixel`). This covers `screenshot`, `tap`, `swipe`, `type_text`, `press_key`, `ui_dump`, `logcat_tail`, `proxy_set`, `proxy_clear` and `ca_cert_install`.
 
 `command_run`, `command_list`, `jobs_list`, `jobs_cancel`, `pool_get` and `simulator_lease` take a `host`: a saved host's name, or `"local"` for this machine (the default). `pool_get` and `simulator_lease` also take `"any"` ([placement](#placement-host-any)); the other tools refuse it with `usage`. `hosts_list` shows which hosts MCP serves, whether each is connected, and its free RAM budget.
 
@@ -111,6 +111,7 @@ claude mcp add jidr-mini -- jidr mcp --host mini
 
 On a remote host, in either form:
 
+- A `jidr://` host paired with a server's TLS listener (`jidr remote add <name> jidr://… --pair <token>`, D57) works like an `ssh://` one: everything below applies, with the TLS connection in place of the `ssh` link. `server.*` commands need `--allow-destructive` (see the [safety policy](#safety-policy-d5)).
 - Screenshots and UI dumps come back inline, as locally.
 - `command_run` and `ca_cert_install` move files for the agent: a local path for a file the command reads (`file.install`'s `apk`, `file.push`, a certificate) is uploaded to the server first and deleted after the command; a file the command writes is downloaded to the local path the agent gave (or to this machine's capture folder). A command that is still running when `timeout_s` ends returns the job, and its files stay on the server until the job ends (the server's 24-hour clean-up removes leftovers).
 - Leases on a remote host survive a dropped connection, per host: on every saved host MCP is connected to, and on X under `--host X`. `jidr mcp` remembers the connection leases that `pool_get`, `simulator_lease` and `command_run` (`pool.get`, `simulator.lease`) return, each under the host it was taken on, and forgets them when `pool_release`, `simulator_release` or `command_run` (`pool.release`, `simulator.release`) ends them there. Each host's connection is watched on its own: when one host's `ssh` link comes back, MCP calls `pool.renew` / `simulator.renew` for that host's leases only (the other hosts' are left alone), without `ttl_s`, which moves the lease to the new connection before its 2 minutes of grace run out. Only connection leases recorded when the call returns are renewed: a lease with a `ttl_s` is not tied to the connection and is left alone, and so is one whose job was still running when `command_run` gave up at `timeout_s` (it isn't recorded when the job ends later; call `pool.renew` / `simulator.renew` yourself within the 2 minutes). A job that finishes after the link came back is followed again and recorded, and since the reconnect's renewals ran before it was recorded, MCP renews its lease on the new connection as soon as the job ends. A renew the server refuses as `busy` (it hasn't noticed the old connection is gone) is retried with growing pauses for up to the 2 minutes of grace, then logged. A lease the server no longer has (it was released or reaped in the meantime) is dropped; a call made while the link is down waits for it (up to 2 minutes) or fails with `data.lost: true`.
@@ -133,6 +134,8 @@ By default an agent can read, interact, start and stop. Commands flagged destruc
 
 - the device is **agent-owned**: devices an agent creates through `command_run device.create` are agent-owned automatically, and a person can mark one with `jidr device edit <name> --agent-owned true`; or
 - the server runs as `jidr mcp --allow-destructive`.
+
+`server.*` commands (the TLS listener and pairing of a server, D57) are refused without `--allow-destructive`, agent-owned device or not, so an agent can't open the listener or mint pairing tokens.
 
 Refusals carry `data.policy = "D5"`. Connection-level protocol methods (`hello`, `events.subscribe`, `logcat.follow`, `daemon.shutdown`) aren't callable through MCP.
 

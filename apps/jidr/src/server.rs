@@ -5,15 +5,17 @@
 //! `--host`.
 
 use std::ffi::{OsStr, OsString};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use jidr_client::Client;
+use jidr_client::hosts::DEFAULT_TLS_PORT;
 use jidr_core::{JidrError, JidrResult};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::output;
+use crate::output::{self, Out};
 
 /// `jidr server status`: asks the daemon and puts the answers together.
 pub async fn status(c: &Client) -> JidrResult<Value> {
@@ -30,16 +32,37 @@ pub async fn status(c: &Client) -> JidrResult<Value> {
     } else {
         None
     };
-    Ok(report(&daemon, &sdk, &budget, xcode))
+    // Only a server daemon answers it on its own machine (D57): `null` over
+    // `--host`, on a plain daemon, on Windows and on an older daemon.
+    let paired = c
+        .call("server.clients", json!({}))
+        .await
+        .ok()
+        .and_then(|v| v.as_array().map(Vec::len));
+    let mut r = report(&daemon, &sdk, &budget, xcode, paired);
+    // A server daemon that isn't accepting may still be trying the address
+    // in its `listen.json` (D57), as `jidr server listen` shows.
+    r["listen_trying"] = if daemon["server"] == true && daemon["listen"].is_null() {
+        c.call("server.listen", json!({}))
+            .await
+            .ok()
+            .filter(|v| v["listening"] == false)
+            .map_or(Value::Null, |v| v["addr"].clone())
+    } else {
+        Value::Null
+    };
+    Ok(r)
 }
 
 /// Puts the daemon's answers into the report. `xcode` is `None` off macOS,
 /// else the result of `simulator.runtimes` or its error message.
+/// `paired_clients` is how many TLS clients are paired, when known.
 pub fn report(
     daemon: &Value,
     sdk: &Value,
     budget: &Value,
     xcode: Option<Result<Value, String>>,
+    paired_clients: Option<usize>,
 ) -> Value {
     // A daemon from before D53 lacks `os` and `server`: both are unknown then.
     let older = daemon.get("os").is_none() || daemon.get("server").is_none();
@@ -80,6 +103,8 @@ pub fn report(
         },
         "budget": budget,
         "remote_connections": daemon["remote_connections"],
+        "listen": daemon["listen"],
+        "paired_clients": paired_clients,
         "transfers": daemon["transfers"],
         "gui_session": daemon["gui_session"],
     });
@@ -212,6 +237,22 @@ pub fn text(r: &Value) -> String {
             .to_owned(),
     );
     lines.push(format!("Remote connections: {}", r["remote_connections"]));
+    // An older daemon's status has no `listen`, a plain daemon's no clients.
+    if r["server"] == true {
+        lines.push(match r["listen"]["addr"].as_str() {
+            Some(addr) => format!(
+                "TLS listener: {addr} (key {})",
+                r["listen"]["pin"].as_str().unwrap_or("?")
+            ),
+            None => match r["listen_trying"].as_str() {
+                Some(addr) => format!("TLS listener: not accepting yet (retrying {addr})"),
+                None => "TLS listener: off".to_owned(),
+            },
+        });
+    }
+    if let Some(n) = r["paired_clients"].as_u64() {
+        lines.push(format!("Paired clients: {n}"));
+    }
     lines.push(format!(
         "Transfers folder: {} of {}",
         mb(&r["transfers"]["bytes"]),
@@ -229,6 +270,132 @@ pub fn text(r: &Value) -> String {
         lines.push(format!("Warning: {w}"));
     }
     lines.join("\n")
+}
+
+// ---- `jidr server listen`, `pair` and `clients` (D57) -----------------
+
+/// `--addr` as `server.listen` takes it: an IP alone gets the default port.
+pub fn listen_addr(addr: &str) -> String {
+    let addr = addr.trim();
+    match addr.parse::<IpAddr>() {
+        Ok(ip) => SocketAddr::new(ip, DEFAULT_TLS_PORT).to_string(),
+        Err(_) => addr.to_owned(),
+    }
+}
+
+/// The warning for a listener on every interface (`0.0.0.0`, `::`).
+pub fn wildcard_warning(addr: &str) -> Option<String> {
+    let addr: SocketAddr = addr.parse().ok()?;
+    addr.ip().is_unspecified().then(|| {
+        format!(
+            "warning: the TLS listener on {addr} accepts connections on every network interface. Prefer a Tailscale or VPN address, and never open its port to the internet"
+        )
+    })
+}
+
+/// `jidr server listen [--addr <ip:port> | --off]`.
+pub async fn listen(c: &Client, out: Out, addr: Option<&str>, off: bool) -> JidrResult<()> {
+    let mut params = json!({});
+    if let Some(addr) = addr {
+        params["addr"] = json!(listen_addr(addr));
+    }
+    if off {
+        params["off"] = json!(true);
+    }
+    let v = c.call("server.listen", params).await?;
+    if v["listening"] == true
+        && let Some(w) = v["addr"].as_str().and_then(wildcard_warning)
+    {
+        eprintln!("{w}");
+    }
+    out.ok(&v, listen_text);
+    Ok(())
+}
+
+fn listen_text(v: &Value) -> String {
+    match (v["listening"] == true, v["addr"].as_str()) {
+        (true, Some(addr)) => format!(
+            "Listening on {addr} (key {}).\nPair a client with `jidr server pair`.",
+            v["pin"].as_str().unwrap_or("?")
+        ),
+        (false, Some(addr)) => format!(
+            "The TLS listener isn't accepting yet: the daemon keeps trying {addr} every 30 s (see its log)."
+        ),
+        _ => "The TLS listener is off. Start it with `jidr server listen --addr <ip:port>`."
+            .to_owned(),
+    }
+}
+
+/// `jidr server pair`: a one-time token and the line to run on the client.
+pub async fn pair(
+    c: &Client,
+    out: Out,
+    name: Option<&str>,
+    ttl_s: Option<u64>,
+    address: Option<&str>,
+) -> JidrResult<()> {
+    let mut params = json!({});
+    if let Some(name) = name {
+        params["name"] = json!(name);
+    }
+    if let Some(ttl_s) = ttl_s {
+        params["ttl_s"] = json!(ttl_s);
+    }
+    if let Some(address) = address {
+        params["address"] = json!(address);
+    }
+    let v = c.call("server.pair", params).await?;
+    out.ok(&v, pair_text);
+    Ok(())
+}
+
+fn pair_text(v: &Value) -> String {
+    format!(
+        "On the client, run:\n\n  {}\n\nThe token works once, until {}. Keep it private: whoever has it can pair with this server.",
+        v["command"].as_str().unwrap_or("?"),
+        v["expires_at"].as_str().unwrap_or("?"),
+    )
+}
+
+/// `jidr server clients`: the paired TLS clients.
+pub async fn clients(c: &Client, out: Out) -> JidrResult<()> {
+    let v = c.call("server.clients", json!({})).await?;
+    out.ok(&v, clients_text);
+    Ok(())
+}
+
+fn clients_text(v: &Value) -> String {
+    let s = |v: &Value| v.as_str().unwrap_or("-").to_owned();
+    let rows: Vec<Vec<String>> = v
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| {
+            vec![
+                s(&c["name"]),
+                s(&c["pin"]),
+                s(&c["paired_at"]),
+                s(&c["last_seen"]),
+                yes_no(c["connected"] == true).to_owned(),
+            ]
+        })
+        .collect();
+    if rows.is_empty() {
+        return "No paired clients. Pair one with `jidr server pair`.".into();
+    }
+    output::table(&["NAME", "KEY", "PAIRED", "LAST SEEN", "CONNECTED"], rows)
+}
+
+/// `jidr server clients rm <name>`: unpairs a client and closes its connections.
+pub async fn remove_client(c: &Client, out: Out, name: &str) -> JidrResult<()> {
+    let v = c.call("server.revoke", json!({ "name": name })).await?;
+    out.ok(&v, |v| {
+        format!(
+            "Removed client {name}; closed {} open connections.",
+            v["closed"]
+        )
+    });
+    Ok(())
 }
 
 // ---- `jidr server install` and `uninstall` (D53) ----------------------
@@ -839,6 +1006,7 @@ mod tests {
             &sdk(true),
             &budget,
             None,
+            None,
         );
         assert_eq!(r["warnings"], json!([]), "{r}");
         assert_eq!(r["hypervisor"]["kind"], "kvm");
@@ -846,14 +1014,91 @@ mod tests {
         let t = text(&r);
         assert!(t.contains("Server mode: yes"), "{t}");
         assert!(t.contains("Remote connections: 2"), "{t}");
+        assert!(t.contains("TLS listener: off"), "{t}");
+        assert!(!t.contains("Paired clients"), "{t}");
         assert!(t.contains("Transfers folder: 3 MB of 8192 MB"), "{t}");
         assert!(!t.contains("GUI session"), "{t}");
     }
 
     #[test]
+    fn status_shows_the_listener_and_the_paired_clients() {
+        let mut d = daemon("linux", true, Value::Null);
+        d["listen"] = json!({ "addr": "100.64.0.5:7444", "pin": "sha256:ab" });
+        let r = report(&d, &sdk(true), &json!({}), None, Some(3));
+        assert_eq!(r["listen"]["addr"], "100.64.0.5:7444");
+        assert_eq!(r["paired_clients"], 3);
+        let t = text(&r);
+        assert!(
+            t.contains("TLS listener: 100.64.0.5:7444 (key sha256:ab)"),
+            "{t}"
+        );
+        assert!(t.contains("Paired clients: 3"), "{t}");
+    }
+
+    #[test]
+    fn status_shows_an_address_the_daemon_keeps_trying() {
+        let mut r = report(
+            &daemon("linux", true, Value::Null),
+            &sdk(true),
+            &json!({}),
+            None,
+            None,
+        );
+        r["listen_trying"] = json!("100.64.0.5:7444");
+        let t = text(&r);
+        assert!(
+            t.contains("TLS listener: not accepting yet (retrying 100.64.0.5:7444)"),
+            "{t}"
+        );
+    }
+
+    #[test]
+    fn a_bare_ip_listens_on_the_default_port() {
+        assert_eq!(listen_addr("100.64.0.5"), "100.64.0.5:7444");
+        assert_eq!(listen_addr("::1"), "[::1]:7444");
+        assert_eq!(listen_addr("127.0.0.1:0"), "127.0.0.1:0");
+        // Anything else goes to the daemon as it is, which says what's wrong.
+        assert_eq!(listen_addr("mini:7444"), "mini:7444");
+    }
+
+    #[test]
+    fn only_a_wildcard_listener_is_warned_about() {
+        for addr in ["0.0.0.0:7444", "[::]:7444"] {
+            let w = wildcard_warning(addr).unwrap();
+            assert!(w.contains("every network interface"), "{w}");
+        }
+        assert!(wildcard_warning("100.64.0.5:7444").is_none());
+        assert!(wildcard_warning("127.0.0.1:7444").is_none());
+    }
+
+    #[test]
+    fn pair_and_clients_text() {
+        let t = pair_text(&json!({
+            "command": "jidr remote add mini jidr://100.64.0.5:7444 --pair jidr-pair-1.x.y",
+            "expires_at": "2026-12-08T12:00:00Z",
+        }));
+        assert!(
+            t.contains("  jidr remote add mini jidr://100.64.0.5:7444 --pair"),
+            "{t}"
+        );
+        assert!(t.contains("2026-12-08T12:00:00Z"), "{t}");
+        assert!(clients_text(&json!([])).contains("No paired clients"));
+        let t = clients_text(&json!([{
+            "name": "laptop", "pin": "sha256:ab", "paired_at": "2026-12-08T11:00:00Z",
+            "last_seen": null, "connected": true,
+        }]));
+        assert!(t.starts_with("NAME"), "{t}");
+        assert!(t.contains("laptop") && t.contains("yes"), "{t}");
+        assert!(
+            listen_text(&json!({ "listening": false, "addr": null, "pin": null }))
+                .contains("is off")
+        );
+    }
+
+    #[test]
     fn an_older_daemon_status_is_unknown_not_a_plain_linux_daemon() {
         let old = json!({ "version": "0.9.0", "pid": 7, "uptime_s": 3, "socket": "/s" });
-        let r = report(&old, &sdk(true), &json!({}), None);
+        let r = report(&old, &sdk(true), &json!({}), None, None);
         assert!(r["server"].is_null(), "{r}");
         assert_eq!(r["hypervisor"]["kind"], "unknown");
         let w = r["warnings"].to_string();
@@ -922,6 +1167,7 @@ mod tests {
             &sdk(false),
             &json!({}),
             Some(Err("no simctl".into())),
+            None,
         );
         let w = r["warnings"].to_string();
         for needle in ["server mode", "hvf", "Xcode", "GUI session"] {
