@@ -1,7 +1,8 @@
 //! `stream.open` (D53): a connection that turns into binary frames after its
 //! answer ([`jidr_core::stream`]). The `pipe` kind has the `adb` target
 //! (frames in, bytes to the emulator's adb port, and back) and the `shell`
-//! and `physical.shell` targets (an `adb shell`, in `shell`).
+//! and `physical.shell` targets (an `adb shell`, in `shell`). The `screen`
+//! kind sends a device's screen as JPEG frames (#140, in `screen`).
 
 use std::io;
 use std::pin::pin;
@@ -23,6 +24,7 @@ use crate::audit::RemoteConn;
 use crate::idle::OpenStream;
 use crate::transport::Writer;
 
+mod screen;
 #[cfg(unix)]
 mod shell;
 
@@ -51,6 +53,8 @@ enum Run {
     /// A running `adb shell` (Linux and macOS daemons only).
     #[cfg(unix)]
     Shell(Box<shell::Shell>),
+    /// A device's screen as JPEG frames.
+    Screen(Box<screen::Screen>),
 }
 
 /// How a running stream ended.
@@ -62,6 +66,8 @@ enum End {
     /// The target closed or failed: the client is told with a `close` frame,
     /// carrying a shell's exit code.
     Target(Option<i32>),
+    /// The target failed: the client is told why with a `close` frame.
+    Failed(String),
     /// Writing to the client failed: nobody to tell.
     ClientGone,
     /// The daemon is stopping.
@@ -78,20 +84,49 @@ impl Daemon {
         params: Value,
     ) -> JidrResult<(StreamOpenResult, Prepared)> {
         let p: StreamOpenParams = parse_params(params)?;
-        match p.kind.as_str() {
-            "pipe" => {}
+        let (run, device, screen) = match p.kind.as_str() {
+            "pipe" => {
+                let (run, device) = self.pipe_prepare(&p).await?;
+                (run, device, None)
+            }
             "screen" => {
-                return Err(JidrError::usage(
-                    "stream kind \"screen\" is not available yet",
-                ));
+                let (screen, info) = self.screen_prepare(&p).await?;
+                (Run::Screen(Box::new(screen)), Some(info.device), Some(info))
             }
             other => {
                 return Err(JidrError::usage(format!(
-                    "unknown stream kind \"{other}\"; use \"pipe\""
+                    "unknown stream kind \"{other}\"; use \"pipe\" or \"screen\""
                 )));
             }
+        };
+        if let Some(r) = remote {
+            self.audit.stream(conn, r, &p.kind, &p.target, &p.device);
         }
-        let (run, device) = match p.target.as_str() {
+        Ok((
+            StreamOpenResult {
+                stream: Uuid::new_v4().to_string(),
+                kind: p.kind,
+                target: p.target,
+                codec: screen.as_ref().map(|s| s.codec.to_string()),
+                width: screen.as_ref().map(|s| s.width),
+                height: screen.as_ref().map(|s| s.height),
+            },
+            Prepared {
+                run,
+                _open: device.map(|id| OpenStream::new(self.state.clone(), id)),
+            },
+        ))
+    }
+
+    /// Checks a pipe's params and connects its target.
+    async fn pipe_prepare(&self, p: &StreamOpenParams) -> JidrResult<(Run, Option<Uuid>)> {
+        if p.codecs.is_some() || p.max_width.is_some() || p.max_height.is_some() || p.fps.is_some()
+        {
+            return Err(JidrError::usage(
+                "codecs, max_width, max_height and fps are for screen streams, not pipes",
+            ));
+        }
+        Ok(match p.target.as_str() {
             "adb" => {
                 if p.command.is_some() || p.tty.is_some() || p.rows.is_some() || p.cols.is_some() {
                     return Err(JidrError::usage(
@@ -103,7 +138,7 @@ impl Daemon {
             }
             #[cfg(unix)]
             "shell" | "physical.shell" => {
-                let (shell, id) = self.shell_prepare(&p).await?;
+                let (shell, id) = self.shell_prepare(p).await?;
                 (Run::Shell(Box::new(shell)), id)
             }
             #[cfg(not(unix))]
@@ -115,22 +150,7 @@ impl Daemon {
                     "unknown stream target \"{other}\"; use \"adb\", \"shell\" or \"physical.shell\""
                 )));
             }
-        };
-        if let Some(r) = remote {
-            self.audit.stream(conn, r, &p.target, &p.device);
-        }
-        Ok((
-            StreamOpenResult {
-                stream: Uuid::new_v4().to_string(),
-                kind: p.kind,
-                target: p.target,
-                ..Default::default()
-            },
-            Prepared {
-                run,
-                _open: device.map(|id| OpenStream::new(self.state.clone(), id)),
-            },
-        ))
+        })
     }
 
     /// Connects to the adb port of a running emulator: the one its instance
@@ -167,6 +187,7 @@ pub(crate) async fn serve<R: AsyncRead + Unpin>(
         Run::Adb(tcp) => adb_pipe(tcp, reader, writer, closing).await,
         #[cfg(unix)]
         Run::Shell(shell) => shell::serve(*shell, reader, writer, closing).await,
+        Run::Screen(screen) => screen::serve(*screen, reader, writer, closing).await,
     }
 }
 
@@ -271,7 +292,7 @@ async fn finish(end: End, writer: &mut Writer) {
             exit_code,
             ..ClosePayload::default()
         },
-        End::Invalid(error) => ClosePayload {
+        End::Invalid(error) | End::Failed(error) => ClosePayload {
             error: Some(error),
             ..ClosePayload::default()
         },

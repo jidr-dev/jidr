@@ -115,10 +115,18 @@ impl AuditLog {
     }
 
     /// A remote connection opened a stream (a shell pipe runs any command
-    /// on the device).
-    pub(crate) fn stream(&self, conn: u64, remote: &RemoteConn, target: &str, device: &str) {
+    /// on the device; a screen stream shows it).
+    pub(crate) fn stream(
+        &self,
+        conn: u64,
+        remote: &RemoteConn,
+        kind: &str,
+        target: &str,
+        device: &str,
+    ) {
         let mut entry = remote.entry("stream", conn);
         if let Some(obj) = entry.as_object_mut() {
+            obj.insert("kind".into(), json!(kind));
             obj.insert("target".into(), json!(target));
             obj.insert("device".into(), json!(device));
         }

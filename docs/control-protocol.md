@@ -85,20 +85,20 @@ On a local connection `local` is required (`usage` without it). A remote connect
 
 `stream.open` turns a connection into a stream of binary frames (D53). A client opens a fresh connection (a remote one is one more `ssh … jidr daemon dial`), says `hello`, then sends `stream.open {kind, target, device, …}` as its **only** request. It must be the first request after `hello`: before `hello` it fails with "call hello first" (`-32600`); after any other request, or a second time (a failed attempt counts), it is `usage`. A failed `stream.open` (`usage`, `not_found`, …) leaves the connection in NDJSON mode, so the client reads the answer before it sends a frame. It isn't in `commands.list`.
 
-On success the answer is an ordinary JSON-RPC result, `{stream, kind, target}` (`stream` is an id), and after its newline the connection carries only frames, both ways, until either side sends `close` or hangs up. The daemon counts the connection (`daemon.status` `clients`, and `remote_connections` after `dial`) until the stream ends. It also ends the stream when it stops, with a `close` frame carrying `error` first.
+On success the answer is an ordinary JSON-RPC result, `{stream, kind, target}` (`stream` is an id; a screen stream's also has `codec`, `width` and `height`), and after its newline the connection carries only frames, both ways, until either side sends `close` or hangs up. The daemon counts the connection (`daemon.status` `clients`, and `remote_connections` after `dial`) until the stream ends. It also ends the stream when it stops, with a `close` frame carrying `error` first.
 
 **Frame.** A 4-byte big-endian length of what follows (the type byte plus the payload), a 1-byte type, then the payload of at most 1 MiB (1048576 bytes). The header is the same for every stream kind.
 
 | Type | Name | Direction | Payload |
 |---|---|---|---|
-| `1` | data | both ways | the bytes of the stream |
-| `2` | input | client to daemon | input events of a screen stream (not used by pipes) |
-| `3` | resize | client to daemon | `{rows, cols}` as JSON (a shell's terminal size; ignored by an `adb` pipe) |
+| `1` | data | both ways | the bytes of the stream (a screen stream's: a 16-byte prefix and a JPEG, daemon to client) |
+| `2` | input | client to daemon | one input event of a screen stream as JSON (not used by pipes) |
+| `3` | resize | client to daemon | `{rows, cols}` as JSON (a shell's terminal size; ignored by an `adb` pipe); a screen stream's is `{width, height}` |
 | `4` | close | both ways | JSON `{exit_code?, error?}`, or empty |
 
 A frame with a length of 0, a payload over 1 MiB or an unknown type closes the stream: the daemon sends a `close` frame with `error` and ends the connection. A pipe never drops bytes: TCP's backpressure applies on each leg.
 
-**Params.** `kind` is `pipe`; `kind: "screen"` is `usage` ("not available yet") until the screen stream lands. `target` is `adb`, `shell` or `physical.shell`; an unknown kind or target is `usage`, and on a Windows daemon so are both shell targets ("shell streams need a Linux or macOS host"). `device` names a running emulator (a USB phone's serial for `physical.shell`). `command`, `tty`, `rows` and `cols` are for shell targets; `adb` refuses them with `usage`.
+**Params.** `kind` is `pipe` or `screen` (see [Screen streams](#screen-streams)); an unknown kind is `usage`. A pipe's `target` is `adb`, `shell` or `physical.shell`; an unknown target is `usage`, and on a Windows daemon so are both shell targets ("shell streams need a Linux or macOS host"). `device` names a running emulator (a USB phone's serial for `physical.shell`). `command`, `tty`, `rows` and `cols` are for shell targets; `adb` refuses them with `usage`. `codecs`, `max_width`, `max_height` and `fps` are for screen streams; a pipe refuses them with `usage`.
 
 **The `adb` target.** `device` must be a running emulator (`not_found` when it doesn't exist or isn't running). The daemon connects to `127.0.0.1:<the instance's adb port>` (the port the emulator reports, not an assumed console port plus one) and copies data frames to the socket as bytes, and bytes from it as data frames. Resize and input frames are ignored. When the emulator's side closes, the daemon sends a `close` frame with the payload `{}` and ends the connection; a `close` frame or a hang-up from the client closes the socket. What the client sends is plain adb server protocol, so a laptop's adb can talk to the emulator through it.
 
@@ -108,9 +108,45 @@ A frame with a length of 0, a payload over 1 MiB or an unknown type closes the s
 - With `tty: false`, or with a `command` and no `tty`, adb runs on plain pipes: its stdout and stderr both come back as data frames, and resize frames are ignored. A **command gets no stdin** (a stream has no half-close, so a client couldn't end it): adb's stdin is empty, a command that reads it sees the end at once, and the client's data frames are ignored. A `tty: false` shell with no command keeps its stdin: data frames are its input.
 - When adb exits, the daemon sends everything it printed, then a `close` frame `{exit_code}` (a process ended by a signal is `128` plus the signal), and ends the connection. A `close` frame or a hang-up from the client kills adb and sends nothing back.
 
+### Screen streams
+
+`kind: "screen"` streams a device's screen as JPEG frames (#140, D53). Its `target` is `emulator` (a Jidr device); `physical` (a USB phone's serial) and `simulator` (an iOS simulator's UDID) are `usage` ("not available yet") until their phases land, and any other target is `usage`. `device` must be a running emulator: `not_found` when it doesn't exist or isn't running. The other params, all optional:
+
+| Param | Meaning |
+|---|---|
+| `codecs` | What the client decodes, in order of preference; default `["jpeg"]`. The daemon takes the first one it produces (only `jpeg` so far): a list without `jpeg`, or an empty one, is `usage` |
+| `max_width`, `max_height` | The largest frame the client wants, in pixels, as shown (after rotation). The daemon keeps the aspect ratio and never goes above the device's size. Without either, frames are the device's size; a side left out doesn't limit. 0 is `usage` |
+| `fps` | The client's frame-rate cap; the daemon's own cap is 30, and a higher value is taken as 30. 0 is `usage` |
+
+`command`, `tty`, `rows` and `cols` are a pipe's and are `usage` on a screen stream. Everything is checked and the capture started before the answer, so a missing device is an ordinary error.
+
+The result is `{stream, kind, target, codec, width, height}`: `codec` is `"jpeg"`, and `width` x `height` is the device's own size in its natural orientation (`hw.lcd.width` x `hw.lcd.height` in its `config.ini`, else its hardware profile's), not the size of the frames.
+
+**Data frames** (daemon to client) are a 16-byte prefix, all big-endian, then one whole JPEG; the whole payload is at most 1 MiB:
+
+| Bytes | Field |
+|---|---|
+| 0 | `version`: 1 |
+| 1 | `flags`: bit 0 keyframe (always set for JPEG); bit 1 reserved for a frame split over several data frames (a later codec, only when the client asked for it); clients ignore other bits |
+| 2 | rotation in quarter turns, 0 to 3, the way the frame is shown (the emulator's skin rotation) |
+| 3 | reserved, 0 |
+| 4–5, 6–7 | width and height of this image: even numbers (an odd side loses its last row or column) |
+| 8–11 | `seq`: 1 for the first frame, +1 per frame sent |
+| 12–15 | `captured_ms`: when the daemon got the frame from the device, in milliseconds since the stream opened (the daemon's clock) |
+
+The JPEG's quality is 70; a frame that would be over 1 MiB with its prefix is encoded again at lower quality, down to 40, and skipped after that (it uses no `seq`).
+
+**Acks and the newest frame.** The daemon sends a frame only while fewer than **two** frames are unacknowledged, and at most `fps` frames a second. A client acknowledges a frame with the input event `{"type": "ack", "seq": n}` once it has shown it: that acknowledges frame `n` and every frame before it. While it waits, the daemon keeps only the newest frame from the device and encodes it when it sends it, so a client that acks late gets a recent frame, never a backlog: a slow link lowers the frame rate instead of adding latency.
+
+**Input frames** (client to daemon) are one JSON event each, `type` deciding the rest. Unknown types and unknown fields are ignored, so later clients can add events. Malformed JSON, a `touch` with `x` or `y` outside 0 to 1 (fractions of the frame as shown) or a `pointer` above 9 close the stream with a `close` frame carrying `error`. The events: `touch {action: "down"|"move"|"up", pointer, x, y}`, `key {key, action: "down"|"up"|"press"}` (`key` a W3C `KeyboardEvent.key` value), `text {text}`, `wheel {dx, dy}`, `ack {seq}` and `keyframe {}` (reserved for a later codec, ignored on JPEG). So far only `ack` does anything: touches, keys, text and the wheel are checked and dropped (they will reach the device in a later row). Android's hardware buttons are the `key.press` command, not stream input. Data frames from the client are ignored.
+
+**Resize frames** (client to daemon) are `{width, height}`: a new `max_width` and `max_height`. Unknown fields are ignored; a resize without both, or with one of them 0, closes the stream with an `error`. The daemon restarts the capture at the new size: the next frames have it (a frame already on its way may still have the old one).
+
+**The end.** When the device stops, the daemon sends a `close` frame with the payload `{}` and ends the connection; when the capture fails, a `close` frame with `error`. A `close` frame or a hang-up from the client stops the capture.
+
 While a stream is open its device counts as in use: auto-hibernate (D42) doesn't stop it, and its idle time restarts when the stream ends. A `physical.shell` stream has no Jidr device to protect.
 
-On a remote connection (after `dial`, or over TLS) every successful `stream.open` writes one `{"event": "stream", "target", "device", …}` line to the audit log, next to the `connection` and destructive `command` lines.
+On a remote connection (after `dial`, or over TLS) every successful `stream.open` writes one `{"event": "stream", "kind", "target", "device", …}` line to the audit log, next to the `connection` and destructive `command` lines.
 
 ## Transfers
 
@@ -200,7 +236,7 @@ These act on the calling connection and aren't in `commands.list`:
 | `events.subscribe` | `{topics?: string[]}` | Push matching events to this connection |
 | `logcat.follow` | `{device, filter?: string[]}` | Push `logcat` events for a running device, or a ready phone by serial, until the connection closes |
 | `daemon.shutdown` | — | Stop the daemon (allowed before `hello`; `usage` on a remote connection) |
-| `stream.open` | `{kind, target, device, command?, tty?, rows?, cols?}` | Turns the connection into a binary stream after its answer (see [Streams](#streams)); allowed only as the first request after `hello`, on local and remote connections |
+| `stream.open` | `{kind, target, device, command?, tty?, rows?, cols?, codecs?, max_width?, max_height?, fps?}` | Turns the connection into a binary stream after its answer (see [Streams](#streams)): a pipe, or a device's screen as JPEG frames (`kind: "screen"`, [Screen streams](#screen-streams)); allowed only as the first request after `hello`, on local and remote connections |
 
 ## Commands
 
@@ -2151,3 +2187,4 @@ The UI hierarchy as uiautomator XML
 | 0.1 (additive) | #136 (D53): review fixes to remote syncs. `transfer.put`'s result gains `placed` (bool): `true` when the file was placed at once (known content, and now every empty file, `size` 0, whose `sha256` must then be the empty file's, else `usage` with `details.reason: "hash_mismatch"`); such a put opens nothing, so its `id` names no upload and `transfer.finish` on it is `not_found` (before, `finish` answered `{path, size}`, and an empty file stayed open until `write`/`finish`). `placed: false`: an open put, to `write` and `finish` as before. `transfer.write` and `transfer.finish` on a put's `id` are `usage` on a connection other than the one that opened it (`transfer.upload` ids unchanged). When a remote sync ends, for any reason, its open puts' `.part` files and entries are deleted at once (before, they stayed until `write`/`finish` or the 24-hour expiry). `file.sync.start` with `replace` naming a remote sync moves that sync's staging folder to the new sync's (before, it was deleted and the new one started empty). The `not_found` message for an unknown upload id names `transfer.put` too. `sync/` is recognised in any letter case (reserved outputs, expiry, `transfer.list`, `transfer.delete` ownership). The `transfers_max_mb` check uses a byte count at most 5 seconds old plus the writes and deletes since. A remote sync's staging folder is deleted after its watcher has stopped, still before `file.sync.stopped`. |
 | 0.1 (additive) | #136 (D53): `file.sync.start` with `replace` naming a remote sync that another client started, or one on another device than `device`, is now `usage` and leaves that sync running (before, any remote connection could replace any remote sync and adopt its staging folder). A client is the same on each of its connections (a TLS client by its key's pin, a `dial` client by the address in `ssh_connection` or `ssh_client`), so a client that reconnects still replaces its own sync; one that reconnects over ssh from another address can't. The message names no other client. |
 | 0.1 (additive) | #163 (D57): `pair` on a TLS connection whose key is already paired now spends the pending token whose secret it sends, as a successful `pair` does (before, that token stayed usable until it expired). The answer is still `usage` with `details.reason: "already_paired"`, whether or not the secret named a token, and the connection stays open; `jidr_client::pair_host` still takes it as success. |
+| 0.1 (additive) | #140 (D53): `stream.open` gains `kind: "screen"` with `target: "emulator"` (`physical` and `simulator` are `usage`, "not available yet") and the optional params `codecs` (default `["jpeg"]`; none the daemon produces is `usage`), `max_width`, `max_height` and `fps` (capped at 30; 0 is `usage`), which a pipe refuses with `usage`; a screen stream refuses `command`, `tty`, `rows` and `cols` with `usage`. Its result gains `codec` (`"jpeg"`), `width` and `height` (the device's own size), absent from a pipe's result. Data frames carry a 16-byte prefix (version 1, flags, rotation, width and height (even), `seq`, `captured_ms`) and a JPEG; the daemon sends while fewer than two frames are unacknowledged (input event `ack {seq}` acknowledges `seq` and every earlier frame), at most `fps` a second, always the newest frame. A resize frame `{width, height}` restarts the capture at that size. Input events are JSON; unknown types and fields are ignored, malformed JSON, an out-of-range touch or a bad resize close the stream with `error`; touches, keys, text and the wheel are checked and dropped for now. The device stopping closes it with `{}`. The unknown-kind message says `use "pipe" or "screen"`. The audit log's `stream` line gains `kind`. See Streams, "Screen streams". |

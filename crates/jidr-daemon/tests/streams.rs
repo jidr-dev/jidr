@@ -1,5 +1,6 @@
 //! `stream.open` (D53): the handshake and the `adb` pipe, on the fake backend
-//! with a listener of the test standing in for the emulator's adb port.
+//! with a listener of the test standing in for the emulator's adb port, and
+//! screen streams of the fake backend's test pattern (#140).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
@@ -257,8 +258,14 @@ async fn bad_stream_params_are_usage_or_not_found() {
         .await;
 
     let cases = [
+        // `adb` isn't a screen target (screen streams have their own tests).
         (
             json!({ "kind": "screen", "target": "adb", "device": "E" }),
+            "usage",
+        ),
+        // A screen stream's params on a pipe.
+        (
+            json!({ "kind": "pipe", "target": "adb", "device": "E", "codecs": ["jpeg"] }),
             "usage",
         ),
         (
@@ -356,6 +363,7 @@ async fn a_remote_stream_open_is_audited_and_a_local_one_is_not() {
     assert_eq!(lines.len(), 2, "{text}");
     assert_eq!(lines[0]["event"], "connection");
     assert_eq!(lines[1]["event"], "stream");
+    assert_eq!(lines[1]["kind"], "pipe");
     assert_eq!(lines[1]["target"], "adb");
     assert_eq!(lines[1]["device"], "E");
     h.stop().await;
@@ -394,6 +402,329 @@ async fn an_open_stream_keeps_its_device_from_auto_hibernating() {
     );
     assert_eq!(state.auto_hibernate(later(11)).await.len(), 1);
     h.stop().await;
+}
+
+/// Screen streams (#140, D53): the fake backend's test pattern as JPEG.
+mod screen {
+    use jidr_core::stream::{FLAG_KEYFRAME, ScreenFrameHeader};
+    use zune_jpeg::JpegDecoder;
+    use zune_jpeg::zune_core::bytestream::ZCursor;
+
+    use super::*;
+
+    /// The `small-phone-5` profile's panel: the device's own size.
+    const PANEL: (u32, u32) = (720, 1280);
+
+    fn screen_params(extra: Value) -> Value {
+        let mut p = json!({ "kind": "screen", "target": "emulator", "device": "P" });
+        if let (Some(p), Some(extra)) = (p.as_object_mut(), extra.as_object()) {
+            p.extend(extra.clone());
+        }
+        p
+    }
+
+    /// A running emulator `P` on the small profile, the fake's screen its size.
+    async fn running(h: &Harness) {
+        h.backend.set_screen(PANEL.0, PANEL.1);
+        let base = h.daemon.client_count();
+        let mut c = h.client().await;
+        c.ok(
+            "device.create",
+            json!({ "name": "P", "image": "35", "profile": "small-phone-5" }),
+        )
+        .await;
+        c.run("device.start", json!({ "device": "P" })).await;
+        drop(c);
+        wait_for_clients(h, base).await;
+    }
+
+    async fn open(h: &Harness, extra: Value) -> Raw {
+        let mut c = Raw::hello(h).await;
+        let r = c.call("stream.open", screen_params(extra)).await;
+        assert!(r.get("result").is_some(), "{r}");
+        c
+    }
+
+    impl Raw {
+        /// The next data frame's prefix, and the size its JPEG decodes to.
+        async fn screen(&mut self) -> (ScreenFrameHeader, (usize, usize)) {
+            let f = self.frame().await.expect("a frame");
+            assert_eq!(
+                f.ty,
+                FrameType::Data,
+                "{:?}",
+                ClosePayload::parse(&f.payload)
+            );
+            let (header, jpeg) = ScreenFrameHeader::decode(&f.payload).unwrap();
+            let mut d = JpegDecoder::new(ZCursor::new(jpeg));
+            d.decode().unwrap();
+            (header, d.dimensions().unwrap())
+        }
+
+        async fn input(&mut self, event: Value) {
+            self.send(FrameType::Input, event.to_string().as_bytes())
+                .await;
+        }
+
+        async fn ack(&mut self, seq: u32) {
+            self.input(json!({ "type": "ack", "seq": seq })).await;
+        }
+
+        /// True when no frame comes within `ms`.
+        async fn quiet(&mut self, ms: u64) -> bool {
+            tokio::time::timeout(Duration::from_millis(ms), read_frame(&mut self.reader))
+                .await
+                .is_err()
+        }
+
+        /// The error of the `close` frame that ends the stream.
+        async fn closed_with_error(&mut self) -> String {
+            for _ in 0..10 {
+                let f = self.frame().await.expect("a close frame");
+                if f.ty == FrameType::Close {
+                    return ClosePayload::parse(&f.payload).unwrap().error.unwrap();
+                }
+            }
+            panic!("no close frame");
+        }
+    }
+
+    #[tokio::test]
+    async fn screen_frames_are_jpeg_at_the_asked_size_and_the_result_is_the_device() {
+        let h = Harness::start().await;
+        running(&h).await;
+        let mut c = Raw::hello(&h).await;
+        let r = c
+            .call(
+                "stream.open",
+                screen_params(
+                    json!({ "max_width": 201, "max_height": 2000, "codecs": ["h264", "jpeg"] }),
+                ),
+            )
+            .await;
+        let res = &r["result"];
+        assert_eq!(res["kind"], "screen", "{r}");
+        assert_eq!(res["target"], "emulator");
+        assert_eq!(res["codec"], "jpeg");
+        assert_eq!(
+            (res["width"].as_u64(), res["height"].as_u64()),
+            (Some(u64::from(PANEL.0)), Some(u64::from(PANEL.1)))
+        );
+        // 720×1280 fitted 201 wide is 201×357, cut to even sides.
+        let mut last = 0;
+        for _ in 0..3 {
+            let (header, size) = c.screen().await;
+            assert_eq!((header.width, header.height), (200, 356));
+            assert_eq!(size, (200, 356));
+            assert_eq!(header.version, 1);
+            assert_ne!(header.flags & FLAG_KEYFRAME, 0);
+            assert_eq!(header.quarter, 0);
+            assert_eq!(header.seq, last + 1);
+            last = header.seq;
+            c.ack(header.seq).await;
+        }
+        h.stop().await;
+    }
+
+    #[tokio::test]
+    async fn screen_resize_restarts_the_capture_at_the_new_size() {
+        let h = Harness::start().await;
+        running(&h).await;
+        // One side only: 100 wide, 1280 × 100 / 720 = 177 tall, cut to 176.
+        let mut c = open(&h, json!({ "max_width": 100 })).await;
+        let (first, size) = c.screen().await;
+        assert_eq!((first.width, first.height, size), (100, 176, (100, 176)));
+        c.ack(first.seq).await;
+
+        c.send(
+            FrameType::Resize,
+            br#"{"width":360,"height":640,"later":1}"#,
+        )
+        .await;
+        for _ in 0..10 {
+            let (header, size) = c.screen().await;
+            c.ack(header.seq).await;
+            if header.width == 360 {
+                assert_eq!((header.height, size), (640, (360, 640)));
+                h.stop().await;
+                return;
+            }
+            assert_eq!(header.width, 100, "only the old size or the new one");
+        }
+        panic!("no frame at the new size");
+    }
+
+    #[tokio::test]
+    async fn screen_frames_wait_for_acks_and_the_next_one_is_the_newest() {
+        let h = Harness::start().await;
+        running(&h).await;
+        let mut c = open(&h, json!({ "max_width": 90, "max_height": 160 })).await;
+        let (first, _) = c.screen().await;
+        let since_first = Instant::now();
+        let (second, _) = c.screen().await;
+        assert_eq!((first.seq, second.seq), (1, 2));
+
+        // Two frames unacknowledged: nothing more, however long the client takes.
+        assert!(c.quiet(1000).await, "a third frame before an ack");
+        let waited = since_first.elapsed().as_millis() as u32;
+        c.ack(1).await;
+        let (third, _) = c.screen().await;
+        assert_eq!(third.seq, 3);
+        // Captured after the pause, not kept from before it.
+        assert!(
+            third.captured_ms + 100 >= first.captured_ms + waited,
+            "frame 3 captured at {} ms, frame 1 at {} ms, {waited} ms apart on the client",
+            third.captured_ms,
+            first.captured_ms
+        );
+
+        // Frames 2 and 3 are out; acking 3 acks both.
+        assert!(c.quiet(300).await, "a fourth frame before an ack");
+        c.ack(3).await;
+        let (fourth, _) = c.screen().await;
+        let (fifth, _) = c.screen().await;
+        assert_eq!((fourth.seq, fifth.seq), (4, 5));
+        assert!(c.quiet(300).await, "a sixth frame before an ack");
+        h.stop().await;
+    }
+
+    #[tokio::test]
+    async fn screen_open_refuses_bad_params_and_devices_that_are_not_running() {
+        let h = Harness::start().await;
+        running(&h).await;
+        let mut c = h.client().await;
+        c.ok(
+            "device.create",
+            json!({ "name": "S", "image": "35", "profile": "small-phone-5" }),
+        )
+        .await;
+
+        let cases = [
+            (screen_params(json!({ "codecs": ["h264"] })), "usage"),
+            (screen_params(json!({ "codecs": [] })), "usage"),
+            // A pipe's params on a screen.
+            (screen_params(json!({ "command": "ls" })), "usage"),
+            (screen_params(json!({ "tty": true })), "usage"),
+            (screen_params(json!({ "rows": 24, "cols": 80 })), "usage"),
+            (screen_params(json!({ "fps": 0 })), "usage"),
+            (screen_params(json!({ "max_width": 0 })), "usage"),
+            (screen_params(json!({ "max_height": 0 })), "usage"),
+            (screen_params(json!({ "extra": 1 })), "usage"),
+            // Phones and simulators come later; `adb` is a pipe's target.
+            (screen_params(json!({ "target": "physical" })), "usage"),
+            (screen_params(json!({ "target": "simulator" })), "usage"),
+            (screen_params(json!({ "target": "adb" })), "usage"),
+            // A device that isn't running, and one that doesn't exist.
+            (screen_params(json!({ "device": "S" })), "not_found"),
+            (screen_params(json!({ "device": "missing" })), "not_found"),
+            // A screen's params on a pipe.
+            (
+                json!({ "kind": "pipe", "target": "adb", "device": "P", "max_width": 100 }),
+                "usage",
+            ),
+            (
+                json!({ "kind": "pipe", "target": "shell", "device": "P", "fps": 5 }),
+                "usage",
+            ),
+        ];
+        for (params, code) in cases {
+            let mut raw = Raw::hello(&h).await;
+            let r = raw.call("stream.open", params.clone()).await;
+            assert_eq!(r["error"]["data"]["code"], code, "{params}: {r}");
+        }
+        let mut raw = Raw::hello(&h).await;
+        let r = raw
+            .call(
+                "stream.open",
+                json!({ "kind": "tunnel", "target": "emulator", "device": "P" }),
+            )
+            .await;
+        let message = r["error"]["message"].as_str().unwrap();
+        assert!(message.contains(r#"use "pipe" or "screen""#), "{r}");
+        h.stop().await;
+    }
+
+    #[tokio::test]
+    async fn screen_input_is_ignored_unless_it_is_invalid() {
+        let h = Harness::start().await;
+        running(&h).await;
+        let small = json!({ "max_width": 90, "max_height": 160 });
+
+        // Unknown types and fields, and events that don't reach the device yet.
+        let mut c = open(&h, small.clone()).await;
+        let (first, _) = c.screen().await;
+        c.input(json!({ "type": "wobble", "x": 2 })).await;
+        c.input(json!({ "type": "keyframe", "extra": 1 })).await;
+        c.input(json!({ "type": "touch", "action": "down", "pointer": 0, "x": 0.5, "y": 0.5, "later": true }))
+            .await;
+        c.send(FrameType::Data, b"ignored").await;
+        c.ack(first.seq).await;
+        c.screen().await;
+
+        // Not JSON, a point off the frame, and a resize without a size.
+        let mut c = open(&h, small.clone()).await;
+        c.send(FrameType::Input, b"{not json").await;
+        assert!(c.closed_with_error().await.contains("input"));
+        let mut c = open(&h, small.clone()).await;
+        c.input(json!({ "type": "touch", "action": "down", "pointer": 0, "x": 1.5, "y": 0.5 }))
+            .await;
+        assert!(c.closed_with_error().await.contains("x"));
+        let mut c = open(&h, small).await;
+        c.send(FrameType::Resize, br#"{"width":0,"height":10}"#)
+            .await;
+        assert!(c.closed_with_error().await.contains("resize"));
+        h.stop().await;
+    }
+
+    #[tokio::test]
+    async fn screen_stream_ends_when_the_device_stops() {
+        let h = Harness::start().await;
+        running(&h).await;
+        let mut c = open(&h, json!({ "max_width": 90, "max_height": 160 })).await;
+        let (first, _) = c.screen().await;
+        c.ack(first.seq).await;
+        let mut other = h.client().await;
+        other.ok("device.stop", json!({ "device": "P" })).await;
+        for _ in 0..100 {
+            let f = c.frame().await.expect("a frame");
+            match f.ty {
+                FrameType::Close => {
+                    assert_eq!(
+                        ClosePayload::parse(&f.payload).unwrap(),
+                        ClosePayload::default()
+                    );
+                    assert!(c.frame().await.is_none());
+                    h.stop().await;
+                    return;
+                }
+                _ => {
+                    let (header, _) = ScreenFrameHeader::decode(&f.payload).unwrap();
+                    c.ack(header.seq).await;
+                }
+            }
+        }
+        panic!("the stream outlived its device");
+    }
+
+    #[tokio::test]
+    async fn screen_stream_keeps_its_device_from_auto_hibernating() {
+        let h = Harness::start().await;
+        running(&h).await;
+        let mut c = h.client().await;
+        c.ok("settings.set", json!({ "auto_hibernate_minutes": 10 }))
+            .await;
+        let state = h.daemon.state().clone();
+        let later = Instant::now() + Duration::from_secs(30 * 60);
+
+        let mut s = open(&h, json!({ "max_width": 90, "max_height": 160 })).await;
+        s.screen().await;
+        assert!(
+            state.auto_hibernate(later).await.is_empty(),
+            "a watched device is not idle"
+        );
+        drop(s);
+        h.stop().await;
+    }
 }
 
 /// The `shell` and `physical.shell` targets: adb is a fake that prints and
