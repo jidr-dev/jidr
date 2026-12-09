@@ -1341,7 +1341,8 @@ pub enum GamepadCmd {
 pub enum SyncCmd {
     /// Sync a folder to the device (default destination
     /// /sdcard/Download/<folder name>); waits for the first copy. Deleting
-    /// on this machine deletes on the device.
+    /// on this machine deletes on the device. On a remote host it keeps
+    /// running, sending each change, until Ctrl-C stops the sync.
     Start {
         device: String,
         local: PathBuf,
@@ -1355,7 +1356,8 @@ pub enum SyncCmd {
         /// Refuse a folder with more files than this (default 10000).
         #[arg(long, value_name = "N")]
         max_files: Option<u64>,
-        /// Return as soon as the sync starts, before the first copy ends.
+        /// Return as soon as the sync starts, before the first copy ends
+        /// (not on a remote host, where the sync runs while this command runs).
         #[arg(long)]
         no_wait: bool,
     },

@@ -441,8 +441,28 @@ impl Client {
             let _ = self.files.dir.set(dir);
         }
         let chunk = field("chunk_size").as_u64().unwrap_or(1 << 20).max(1);
-        let mut offset = field("offset").as_u64().unwrap_or(0);
+        let offset = field("offset").as_u64().unwrap_or(0);
         let held = offset >= size;
+        self.write_upload(file, &id, size, offset, chunk).await?;
+        let done = self.call("transfer.finish", json!({ "id": id })).await?;
+        Ok(Uploaded {
+            path: done["path"].as_str().unwrap_or(path).to_owned(),
+            held,
+        })
+    }
+
+    /// `transfer.write`s `file` to upload `id` from `offset` until `size`, in
+    /// chunks of `chunk` bytes (`transfer.upload` and `transfer.put` alike).
+    /// When the server holds another amount than this client thinks, it goes
+    /// on from there. Returns the offset reached.
+    pub(crate) async fn write_upload(
+        &self,
+        file: &Path,
+        id: &str,
+        size: u64,
+        mut offset: u64,
+        chunk: u64,
+    ) -> JidrResult<u64> {
         // Nothing to read (and no file) when the server already has it all.
         let mut open = None;
         if offset < size {
@@ -483,11 +503,7 @@ impl Client {
                 Err(e) => return Err(e),
             };
         }
-        let done = self.call("transfer.finish", json!({ "id": id })).await?;
-        Ok(Uploaded {
-            path: done["path"].as_str().unwrap_or(path).to_owned(),
-            held,
-        })
+        Ok(offset)
     }
 
     /// The server's transfers folder: from an upload's path, else found with
@@ -693,7 +709,7 @@ fn upload_name(file: &Path) -> String {
 }
 
 /// The size and SHA-256 of a file.
-fn hash_file(path: &Path) -> JidrResult<(u64, String)> {
+pub(crate) fn hash_file(path: &Path) -> JidrResult<(u64, String)> {
     let mut f = std::fs::File::open(path).map_err(|e| open_error(path, &e))?;
     let mut hash = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];

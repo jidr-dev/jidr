@@ -159,8 +159,16 @@ impl DaemonBuilder {
         registry.register(Arc::new(pool::PoolProvider::new(state.clone())))?;
         registry.register(Arc::new(physical::PhysicalProvider::new()))?;
         registry.register(Arc::new(simulator::SimulatorProvider::new(state.clone())))?;
-        registry.register(Arc::new(sync::SyncProvider::new(state.clone())))?;
-        registry.register(Arc::new(transfers::TransfersProvider::new(state.clone())))?;
+        // Remote syncs' staging folders, shared by both providers (D53).
+        let staging = Arc::new(sync::Staging::default());
+        registry.register(Arc::new(sync::SyncProvider::new(
+            state.clone(),
+            staging.clone(),
+        )))?;
+        registry.register(Arc::new(transfers::TransfersProvider::new(
+            state.clone(),
+            staging,
+        )))?;
         registry.register(Arc::new(server_provider::ServerProvider::new(
             tls.clone(),
             audit.clone(),
@@ -222,10 +230,12 @@ impl Daemon {
         self.next_conn.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    /// The connection's pool leases start their grace period (D42).
+    /// The connection's pool leases start their grace period (D42), and what
+    /// providers tie to it ends (its remote syncs, D53).
     pub(crate) fn client_disconnected(&self, conn: u64) {
         self.clients.fetch_sub(1, Ordering::Relaxed);
         self.state.connection_closed(conn);
+        self.registry.connection_closed(conn);
     }
 
     /// A connection sent `dial`; counted until it closes.
@@ -265,6 +275,11 @@ impl Daemon {
     pub async fn serve(self: Arc<Self>, shutdown: impl Future<Output = ()>) -> JidrResult<()> {
         let endpoint = self.state.paths.endpoint();
         let mut listener = server::bind(&endpoint)?;
+        // No sync outlives the daemon: staging folders the last one left go
+        // (D53). Only once bound, so a second daemon can't touch a live one's.
+        let transfers_dir = self.state.paths.transfers_dir();
+        let _ =
+            tokio::task::spawn_blocking(move || transfers::remove_staging(&transfers_dir)).await;
         self.state.adopt_running().await;
         tracing::info!(socket = %endpoint, version = %self.version, "daemon listening");
         if self.server {

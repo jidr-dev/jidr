@@ -8,28 +8,10 @@
 //! folder itself.
 
 use std::collections::BTreeSet;
-use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, Instant};
 
+use jidr_core::sync::{Ignore, too_many_files};
 use jidr_core::{JidrError, JidrResult};
-use serde_json::json;
-
-/// Skipped at any depth unless a sync opts out: version control and
-/// dependency folders are big, rarely wanted on a device, and the cause of
-/// most accidental huge syncs. `.DS_Store` is Finder's clutter.
-pub const DEFAULT_IGNORE: [&str; 3] = [".git", "node_modules", ".DS_Store"];
-
-/// A folder with more files than this (after skips) is refused unless the
-/// caller raises `max_files`.
-pub const DEFAULT_MAX_FILES: u64 = 10_000;
-
-/// How long the folder must be quiet before a batch of changes goes out.
-pub const QUIET: Duration = Duration::from_millis(300);
-
-/// The longest a change waits while the folder keeps changing (a build
-/// writing for minutes still reaches the device every 2 s).
-pub const MAX_WAIT: Duration = Duration::from_secs(2);
 
 /// Source paths per `adb push`, so a command line stays well under the
 /// host's argument limit.
@@ -38,41 +20,6 @@ pub const PUSH_CHUNK: usize = 200;
 /// Bytes per device shell script; old adb shell protocols cap a command at
 /// 4 KiB.
 pub const SCRIPT_LIMIT: usize = 4000;
-
-/// File and folder names a sync skips.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Ignore {
-    names: BTreeSet<String>,
-}
-
-impl Ignore {
-    /// `defaults` adds [`DEFAULT_IGNORE`]; `extra` are more exact names.
-    pub fn new(defaults: bool, extra: &[String]) -> Self {
-        let mut names: BTreeSet<String> = extra
-            .iter()
-            .map(|n| n.trim().to_string())
-            .filter(|n| !n.is_empty())
-            .collect();
-        if defaults {
-            names.extend(DEFAULT_IGNORE.iter().map(|n| n.to_string()));
-        }
-        Self { names }
-    }
-
-    pub fn names(&self) -> Vec<String> {
-        self.names.iter().cloned().collect()
-    }
-
-    pub fn skips_name(&self, name: &OsStr) -> bool {
-        name.to_str().is_some_and(|n| self.names.contains(n))
-    }
-
-    /// True when any part of `rel` is a skipped name.
-    pub fn skips(&self, rel: &Path) -> bool {
-        rel.components()
-            .any(|c| matches!(c, Component::Normal(n) if self.skips_name(n)))
-    }
-}
 
 /// One `adb push` (in [`PUSH_CHUNK`]s): `sources` (absolute host paths,
 /// files or whole folders) into the device folder `dir`.
@@ -140,13 +87,7 @@ impl Walk<'_> {
         self.files += 1;
         self.bytes += len;
         if self.files > self.max_files {
-            return Err(JidrError::usage(format!(
-                "{} has more than {} files (not counting {}); pick a smaller folder, skip more names, or raise max_files",
-                self.root.display(),
-                self.max_files,
-                self.ignore.names().join(", ")
-            ))
-            .with_data(json!({ "max_files": self.max_files })));
+            return Err(too_many_files(self.root, self.max_files, self.ignore));
         }
         Ok(())
     }
@@ -226,42 +167,6 @@ impl Walk<'_> {
             mkdirs,
             batches,
         })
-    }
-}
-
-/// Coalesces watcher events: a batch is due once the folder has been quiet
-/// for [`QUIET`], or [`MAX_WAIT`] after its first change.
-#[derive(Debug, Default)]
-pub struct Debouncer {
-    paths: BTreeSet<PathBuf>,
-    first: Option<Instant>,
-    last: Option<Instant>,
-}
-
-impl Debouncer {
-    pub fn add(&mut self, rel: PathBuf, now: Instant) {
-        self.paths.insert(rel);
-        self.first.get_or_insert(now);
-        self.last = Some(now);
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.paths.is_empty()
-    }
-
-    /// When the pending batch is due; `None` when nothing is pending.
-    pub fn deadline(&self) -> Option<Instant> {
-        Some((self.last? + QUIET).min(self.first? + MAX_WAIT))
-    }
-
-    /// The pending paths, if they are due at `now`.
-    pub fn take(&mut self, now: Instant) -> Option<BTreeSet<PathBuf>> {
-        if self.deadline()? > now {
-            return None;
-        }
-        self.first = None;
-        self.last = None;
-        Some(std::mem::take(&mut self.paths))
     }
 }
 
@@ -458,21 +363,6 @@ mod tests {
     }
 
     #[test]
-    fn ignore_matches_any_component() {
-        let i = Ignore::new(true, &["build".into(), " ".into()]);
-        assert!(i.skips(&p("node_modules/x/y.js")));
-        assert!(i.skips(&p("app/build/out.apk")));
-        assert!(i.skips(&p("a/.git")));
-        assert!(!i.skips(&p("src/git.rs")));
-        assert!(!i.skips(&p("")));
-        assert_eq!(
-            i.names(),
-            vec![".DS_Store", ".git", "build", "node_modules"]
-        );
-        assert!(!Ignore::new(false, &[]).skips(&p(".git/HEAD")));
-    }
-
-    #[test]
     fn a_clean_tree_is_one_push() {
         let t = tree(&["a.txt", "img/b.png", "img/deep/c.png", "empty/"]);
         let m = scan(t.path(), Path::new(""), &Ignore::new(true, &[]), 100).unwrap();
@@ -554,29 +444,6 @@ mod tests {
         assert_eq!(m.batches[0].dir, p("a/b"));
         assert_eq!(m.batches[0].sources, vec![t.path().join("a/b/c.txt")]);
         assert!(scan(t.path(), Path::new("nope"), &Ignore::new(true, &[]), 10).is_err());
-    }
-
-    #[test]
-    fn debouncer_waits_for_quiet_but_not_forever() {
-        let t0 = Instant::now();
-        let ms = |n| t0 + Duration::from_millis(n);
-        let mut d = Debouncer::default();
-        assert_eq!(d.deadline(), None);
-        assert_eq!(d.take(ms(10_000)), None);
-        d.add(p("a"), ms(0));
-        d.add(p("a"), ms(100));
-        d.add(p("b"), ms(200));
-        assert_eq!(d.deadline(), Some(ms(500)));
-        assert_eq!(d.take(ms(499)), None);
-        assert_eq!(d.take(ms(500)).unwrap(), BTreeSet::from([p("a"), p("b")]));
-        assert!(d.is_empty());
-        assert_eq!(d.deadline(), None);
-        // A folder that never goes quiet still flushes after MAX_WAIT.
-        for i in 0..30 {
-            d.add(p("log"), ms(1_000 + i * 100));
-        }
-        assert_eq!(d.deadline(), Some(ms(3_000)));
-        assert!(d.take(ms(3_000)).is_some());
     }
 
     #[test]

@@ -278,6 +278,10 @@ pub trait CommandProvider: Send + Sync {
     async fn on_booted(&self, _ctx: &CallCtx, _device: &Device) -> JidrResult<()> {
         Ok(())
     }
+
+    /// Called when client connection `conn` closes, for every provider, so
+    /// what belongs to that connection can end (D53).
+    fn connection_closed(&self, _conn: u64) {}
 }
 
 /// `{ "device": "<name or id>" }`, the most common params shape.

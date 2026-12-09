@@ -530,25 +530,4 @@ fn a_file_a_command_writes_on_a_host_is_downloaded_to_the_local_path() {
     );
 }
 
-#[test]
-fn sync_is_not_available_on_a_host() {
-    let h = hosted_with_mini();
-    let dir = tempfile::tempdir().unwrap();
-    for args in [
-        vec!["sync", "start", "Pixel", dir.path().to_str().unwrap()],
-        vec!["sync", "list"],
-        vec!["sync", "stop", "abc"],
-    ] {
-        let mut all = vec!["--host", "mini"];
-        all.extend(args);
-        let err = h.client.fail(&all, 2);
-        assert_eq!(err["code"], "usage", "{all:?}: {err}");
-        assert!(
-            err["message"]
-                .as_str()
-                .unwrap()
-                .contains("not available on remote hosts yet"),
-            "{all:?}: {err}"
-        );
-    }
-}
+// `jidr sync` on a host (start, list, stop, `--no-wait`) is in `remote_sync.rs`.
