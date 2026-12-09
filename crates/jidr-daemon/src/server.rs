@@ -554,6 +554,7 @@ impl Daemon {
             self.audit.command(conn, r, &method);
         }
         let is_remote = remote.is_some();
+        let client = remote.as_deref().map(RemoteConn::identity);
         // A confined connection's outputs with no `path` land in the
         // transfers folder (D53).
         let capture = (is_remote && self.state.settings().remote_paths == RemotePaths::Confined)
@@ -593,6 +594,7 @@ impl Daemon {
                         &CallCtx::new(daemon)
                             .on_connection(conn)
                             .remote(is_remote)
+                            .from_client(client)
                             .capture_folder(capture),
                         &method,
                         params,
@@ -632,6 +634,7 @@ impl Daemon {
                 cancel,
                 connection: Some(conn),
                 remote: is_remote,
+                client,
                 capture_folder: capture,
             };
             let jobs = self.jobs.clone();

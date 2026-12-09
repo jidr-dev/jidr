@@ -17,12 +17,23 @@ use jidr_testkit::install_fake;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-const DIAL: &str = r#"{"jsonrpc":"2.0","method":"dial","params":{"ssh_client":"10.0.0.2 5000 22","ssh_connection":"10.0.0.2 5000 10.0.0.1 22"}}"#;
-
-/// A connection that sent `dial` and then `hello`.
+/// A connection that sent `dial` and then `hello`, from ssh client 10.0.0.2.
 async fn remote(h: &Harness) -> Conn {
+    remote_from(h, "10.0.0.2").await
+}
+
+/// A connection that sent `dial` from ssh client `address`, then `hello`.
+async fn remote_from(h: &Harness, address: &str) -> Conn {
+    let dial = json!({
+        "jsonrpc": "2.0",
+        "method": "dial",
+        "params": {
+            "ssh_client": format!("{address} 5000 22"),
+            "ssh_connection": format!("{address} 5000 10.0.0.1 22"),
+        },
+    });
     let mut c = h.conn().await;
-    c.send_raw(DIAL).await;
+    c.send_raw(&dial.to_string()).await;
     let r = c
         .call(
             "hello",
@@ -219,6 +230,54 @@ async fn stop_and_replace_end_a_remote_sync_and_delete_its_staging() {
         e["message"].as_str().unwrap().contains("not a remote sync"),
         "{e}"
     );
+    h.stop().await;
+}
+
+/// ST-22: only the client that started a remote sync (the same ssh address
+/// or TLS key, on any of its connections) replaces it, and only on the same
+/// device. Anything else is `usage`, says nothing of whose sync it is, and
+/// leaves the sync and its staging folder alone.
+#[tokio::test]
+async fn only_the_same_client_replaces_a_remote_sync_on_its_device() {
+    let h = Harness::start().await;
+    logging_adb(&h);
+    let mut local = h.client().await;
+    running_device(&mut local, "P").await;
+    running_device(&mut local, "Q").await;
+    let mut owner = remote_from(&h, "10.0.0.2").await;
+    let params = json!({ "device": "P", "remote": "/sdcard/Download/site" });
+    let s = owner.ok("file.sync.start", params.clone()).await;
+    let staging = staging_of(&h, &s);
+    std::fs::write(staging.join("mine.txt"), "mine").unwrap();
+
+    let mut stranger = remote_from(&h, "10.0.0.3").await;
+    let mut taking = params.clone();
+    taking["replace"] = s["id"].clone();
+    let mut same_client = remote_from(&h, "10.0.0.2").await;
+    let mut other_device = taking.clone();
+    other_device["device"] = json!("Q");
+    for (conn, params) in [(&mut stranger, &taking), (&mut same_client, &other_device)] {
+        let e = conn.err("file.sync.start", params.clone()).await;
+        assert_eq!(e["data"]["code"], "usage", "{e}");
+        let message = e["message"].as_str().unwrap();
+        assert!(message.contains("only the client that started it"), "{e}");
+        assert!(!e.to_string().contains("10.0.0.2"), "{e}");
+        assert!(!e.to_string().contains(&*staging.to_string_lossy()), "{e}");
+    }
+    let list = local.ok("file.sync.list", json!({})).await;
+    assert_eq!(list.as_array().unwrap().len(), 1, "{list}");
+    assert_eq!(list[0]["id"], s["id"], "{list}");
+    assert_eq!(std::fs::read(staging.join("mine.txt")).unwrap(), b"mine");
+
+    // The same client, reconnected, on the same device: replaced, files kept.
+    let new = same_client.ok("file.sync.start", taking).await;
+    let new_staging = staging_of(&h, &new);
+    assert_eq!(
+        std::fs::read(new_staging.join("mine.txt")).unwrap(),
+        b"mine"
+    );
+    assert!(!staging.exists());
+    drop(owner);
     h.stop().await;
 }
 

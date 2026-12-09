@@ -152,6 +152,12 @@ It listens on `127.0.0.1` only, on a free port outside 5555-5585 unless you give
 
 Files you name move for you: an input file is uploaded and removed after the command, and an output file is downloaded to the path you gave. Which commands do this, and the limits (a file is sent again each time; a folder is refused except for `sim install`), are in [cli.md](cli.md#remote-hosts).
 
+### Several clients on one server
+
+A synced folder (`jidr --host mini sync start …`) belongs to the client that started it. After a dropped connection only that client can start it again in place of the old one (keeping the server's copy), and only on the same device; any other client gets an error that names nobody, and the sync runs on. The server knows a client the same way on each of its connections: a TLS client by its key, an `ssh` client by its address as `ssh` reports it. Every `ssh` key logs in as the same user on the server, and the server can't see which key was used, so `ssh` clients behind one address count as one client, and a laptop that reconnects from another address can't take its sync back: stop the old one (`jidr --host mini sync list`, then `sync stop <id>`) and start again.
+
+A plain upload (an input file, `transfer.upload`) isn't tied to a client: it is named by its content's hash, a client that sends the same bytes resumes or reuses it (even after the server's daemon restarts), and its hash is checked before it is used, so another client can't change what you uploaded.
+
 ## Using a server from an AI agent
 
 `jidr mcp` serves this machine and every saved host: an agent passes `mini/<device>` (a device name, a phone's serial or a simulator's UDID) to `screenshot`, `tap`, `ui_dump` and the other device tools, and MCP connects to `mini` the first time a call names it. So an agent that runs `jidr mcp` can reach every host in your `hosts.json`. A host you add while it runs works without a restart. `jidr mcp --host mini` serves the server's devices alone: add it to Claude Code with `claude mcp add jidr-mini -- jidr mcp --host mini`. `pool_get {base, host: "mini"}` and `simulator_lease {host: "mini"}` lease a device on `mini` and return its `device_ref` (`mini/<name>`) for the other tools; leases on a host survive a dropped connection either way. Screenshots come back inline either way. The routing, file handling and lease rules are in [mcp.md](mcp.md#remote-hosts).

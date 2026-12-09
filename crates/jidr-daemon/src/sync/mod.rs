@@ -19,7 +19,9 @@
 //! mirrors its own folder into it. Such a sync belongs to its connection: it
 //! ends with `client_gone` when the connection closes, and its staging
 //! folder is deleted whenever it ends, once its watcher has stopped, except
-//! that a `replace` moves it to the new sync instead.
+//! that a `replace` moves it to the new sync instead. Only the client that
+//! started a remote sync (the same TLS key or ssh address, on any of its
+//! connections) may replace it, and only with a sync on the same device.
 
 pub mod plan;
 
@@ -78,8 +80,9 @@ pub struct StartParams {
     #[serde(default)]
     pub max_files: Option<u64>,
     /// A remote sync (one with a staging folder) to stop first, such as the
-    /// one this client started before it reconnected. An id that names no
-    /// sync is ignored.
+    /// one this client started before it reconnected. It must be this
+    /// client's (the same TLS key or ssh address) and on the same device.
+    /// An id that names no sync is ignored.
     #[serde(default)]
     pub replace: Option<Uuid>,
 }
@@ -160,11 +163,15 @@ pub enum StopReason {
 /// The folder under the transfers folder that holds staging folders.
 pub const STAGING_DIR: &str = "sync";
 
-/// A remote sync's staging folder and the connection it belongs to.
+/// A remote sync's staging folder, the connection it belongs to, and who
+/// may replace it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StagedSync {
     pub connection: u64,
     pub folder: PathBuf,
+    /// The client that started it (`CallCtx::client`).
+    pub client: Option<String>,
+    pub device: Uuid,
 }
 
 /// What a sync's end runs when its staging entry goes: `transfers` drops
@@ -383,7 +390,7 @@ impl SyncProvider {
         let d = self.state.device(&p.device).await?;
         let info = self.state.connect_info(d.id).await?;
         let adopted = match p.replace {
-            Some(old) => self.replace(old).await?,
+            Some(old) => self.replace(old, ctx.client.as_deref(), d.id).await?,
             None => None,
         };
         let id = Uuid::new_v4();
@@ -396,7 +403,13 @@ impl SyncProvider {
             }
             None => {
                 // Staged first, so a failure below deletes an adopted folder too.
-                let (folder, guard) = self.stage(id, conn, adopted)?;
+                let owner = StagedSync {
+                    connection: conn,
+                    folder: PathBuf::new(),
+                    client: ctx.client.clone(),
+                    device: d.id,
+                };
+                let (folder, guard) = self.stage(id, owner, adopted)?;
                 let remote = device_folder(p.remote.as_deref(), Path::new(""))?;
                 taken(&lock(&self.syncs), d.id, &d.name, &remote)?;
                 (folder, remote, Some(guard))
@@ -491,15 +504,16 @@ impl SyncProvider {
         to_value(&sync)
     }
 
-    /// Creates sync `id`'s staging folder, `<transfers>/sync/<id>`, owned by
-    /// connection `conn`: its canonical path, and the entry to keep. With
-    /// `adopted` (a replaced sync's staging folder) that folder is renamed
-    /// to it, files and all; if the rename fails it is deleted instead and
-    /// the new folder starts empty.
+    /// Creates sync `id`'s staging folder, `<transfers>/sync/<id>`, and
+    /// registers it with `owner`'s connection, client and device: its
+    /// canonical path, and the entry to keep. With `adopted` (a replaced
+    /// sync's staging folder) that folder is renamed to it, files and all;
+    /// if the rename fails it is deleted instead and the new folder starts
+    /// empty.
     fn stage(
         &self,
         id: Uuid,
-        conn: u64,
+        owner: StagedSync,
         adopted: Option<PathBuf>,
     ) -> JidrResult<(PathBuf, Staged<'_>)> {
         let transfers = self.state.paths.transfers_dir();
@@ -526,8 +540,8 @@ impl SyncProvider {
             }
         };
         let staged = StagedSync {
-            connection: conn,
             folder: folder.clone(),
+            ..owner
         };
         if let Err(e) = self.staging.insert(id, staged) {
             delete_folder(id, &folder);
@@ -544,16 +558,28 @@ impl SyncProvider {
     /// `replace`: ends remote sync `old` (its connection may stay open a
     /// while after the client reconnected) and returns its staging folder,
     /// which the new sync adopts: the old end leaves it in place, after its
-    /// watcher stopped. An unknown id is ignored; a sync of a local folder
-    /// is `usage`.
-    async fn replace(&self, old: Uuid) -> JidrResult<Option<PathBuf>> {
-        if self.staging.get(old).is_none() {
+    /// watcher stopped. An unknown id is ignored; a sync of a local folder,
+    /// another client's sync (ST-22: `client` differs) and a sync on
+    /// another device than `device` are `usage`, which says nothing about
+    /// whose it is.
+    async fn replace(
+        &self,
+        old: Uuid,
+        client: Option<&str>,
+        device: Uuid,
+    ) -> JidrResult<Option<PathBuf>> {
+        let Some(staged) = self.staging.get(old) else {
             if lock(&self.syncs).contains_key(&old) {
                 return Err(JidrError::usage(format!(
                     "sync {old} is not a remote sync; stop it with file.sync.stop"
                 )));
             }
             return Ok(None);
+        };
+        if staged.client.as_deref() != client || staged.device != device {
+            return Err(JidrError::usage(format!(
+                "sync {old} can't be replaced: only the client that started it can replace it, with a sync on the same device"
+            )));
         }
         let mut ending = detach(&self.syncs, &self.staging, old);
         let folder = ending.staged.take().map(|s| s.folder);
@@ -1066,6 +1092,8 @@ mod tests {
         StagedSync {
             connection: conn,
             folder: PathBuf::from("/nowhere"),
+            client: Some("ssh:10.0.0.2".into()),
+            device: Uuid::nil(),
         }
     }
 
