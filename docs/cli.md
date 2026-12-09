@@ -403,8 +403,8 @@ Every command prints exactly one JSON line (`logcat -f` prints one per log line;
 |---|---|
 | `JIDR_HOME` | Put all Jidr data under this directory (tests, portable setups) |
 | `JIDR_LOG` | Daemon log filter, e.g. `debug` |
-| `JIDR_DAEMON_BIN` | The `jidr` binary used to auto-start the daemon |
-| `JIDR_LAUNCHCTL` | The `launchctl` program `server install` and `uninstall` and `daemon dial` run on a Mac with the `ly.jidr.daemon` LaunchAgent, and the daemon runs to find its GUI session for `daemon.status` (tests point it at a fake) |
+| `JIDR_DAEMON_BIN` | The `jidr` binary used to auto-start the daemon. `jidr daemon dial` ignores it in an ssh session and starts its own `jidr`, which then gets no `JIDR_*` but `JIDR_HOME` (see [remote.md](remote.md#the-authorized_keys-line)) |
+| `JIDR_LAUNCHCTL` | The `launchctl` program `server install` and `uninstall` and `daemon dial` run on a Mac with the `ly.jidr.daemon` LaunchAgent, and the daemon runs to find its GUI session for `daemon.status` (tests point it at a fake). Ignored by `daemon dial` in an ssh session |
 | `JIDR_SYSTEMCTL`, `JIDR_LOGINCTL` | The `systemctl` and `loginctl` programs `server install` and `uninstall` run on Linux (tests point them at fakes) |
 | `JIDR_FDESETUP`, `JIDR_DEFAULTS`, `JIDR_ID`, `JIDR_KVM_DEVICE` | The probes behind `server install`'s warnings: `fdesetup status` (FileVault) and `defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser` (automatic login) on a Mac, `id -nG` (the `kvm` group) and the permissions of `/dev/kvm` (`JIDR_KVM_DEVICE`) on Linux. A probe that can't run gives no warning, except that automatic login counts as off |
 | `JIDR_SERVER_OS` | `linux` or `macos`: set up for that service manager instead of this machine's (anything else, `windows` included, is a usage error). For tests |

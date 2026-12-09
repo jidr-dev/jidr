@@ -3,6 +3,15 @@
 //! local daemon's endpoint, starting the daemon when none answers. Nothing is
 //! parsed after the first line, and nothing but the daemon's bytes goes to
 //! stdout: errors go to stderr, even with `--json`.
+//!
+//! Run from an `ssh` session (`SSH_CONNECTION` or `SSH_CLIENT` is set), the
+//! environment may hold the client's own variables: an sshd with `AcceptEnv
+//! JIDR_*` lets them through. So there `dial` honours no program override
+//! (`JIDR_DAEMON_BIN`, `JIDR_LAUNCHCTL`): the daemon it starts is this very
+//! `jidr`, and that daemon gets no `JIDR_*` variable but `JIDR_HOME`
+//! (GAPS RF29). The variables can't say where they came from, so an
+//! override a server's own forced command sets is ignored there too; tests
+//! need none, since their daemon is already running when `dial` connects.
 
 use std::io::{Read, Write};
 use std::time::Duration;
@@ -124,14 +133,33 @@ fn spawn_stdin() -> mpsc::Receiver<Vec<u8>> {
     rx
 }
 
+/// Whether `dial` runs from an `ssh` session, whose environment a client
+/// may have set.
+fn in_ssh_session() -> bool {
+    std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_CLIENT").is_some()
+}
+
 /// Starts the daemon: through launchd when this Mac has the server's service
-/// installed, else detached, as the client does.
+/// installed, else detached, as the client does. In an `ssh` session the
+/// daemon is this `jidr`, with no `JIDR_*` overrides (RF29).
 fn start_daemon(paths: &JidrPaths) -> JidrResult<()> {
+    let ssh = in_ssh_session();
     #[cfg(target_os = "macos")]
     if let Some(home) = launch_agent() {
-        return kickstart(&home);
+        return kickstart(&home, ssh);
     }
-    spawn_daemon(paths, &SpawnOptions::default())
+    let opts = if ssh {
+        let program = std::env::current_exe()
+            .map_err(|e| JidrError::unexpected(format!("finding this jidr's path: {e}")))?;
+        SpawnOptions {
+            program: Some(program),
+            ssh_session: true,
+            ..SpawnOptions::default()
+        }
+    } else {
+        SpawnOptions::default()
+    };
+    spawn_daemon(paths, &opts)
 }
 
 /// The home directory, when it holds the server's LaunchAgent plist.
@@ -146,11 +174,14 @@ fn launch_agent() -> Option<std::path::PathBuf> {
 }
 
 /// `launchctl kickstart gui/<uid>/ly.jidr.daemon`, the uid being the home
-/// directory's owner.
+/// directory's owner. `JIDR_LAUNCHCTL` names the program, except in an `ssh`
+/// session (RF29).
 #[cfg(target_os = "macos")]
-fn kickstart(home: &std::path::Path) -> JidrResult<()> {
+fn kickstart(home: &std::path::Path, ssh: bool) -> JidrResult<()> {
     let uid = home_uid(home)?;
-    let program = std::env::var_os(LAUNCHCTL_ENV).unwrap_or_else(|| "launchctl".into());
+    let program = std::env::var_os(LAUNCHCTL_ENV)
+        .filter(|_| !ssh)
+        .unwrap_or_else(|| "launchctl".into());
     let target = format!("gui/{uid}/{LAUNCHD_LABEL}");
     let out = std::process::Command::new(&program)
         .args(["kickstart", &target])

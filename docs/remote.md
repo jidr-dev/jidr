@@ -73,6 +73,8 @@ command="/opt/homebrew/bin/jidr daemon dial",restrict ssh-ed25519 AAAA… me@lap
 
 Use the absolute path of the `jidr` the service runs (here a Homebrew install on a Mac; `/usr/local/bin/jidr` on Linux). `restrict` turns off port, agent and X11 forwarding, a pty and `~/.ssh/rc`; `command=` makes every login run the bridge whatever the client asks for. The absolute path also avoids the ssh `PATH` problem above: over a non-interactive `ssh`, macOS's `PATH` is `/usr/bin:/bin:/usr/sbin:/sbin` and doesn't include `/opt/homebrew/bin`. The server confines a remote connection to its transfers folder, and this key is what makes that confinement hold: a full login could run `jidr` on the server without it.
 
+Don't let a client's environment through either: leave `JIDR_*` (and anything wider) out of sshd's `AcceptEnv`, and keep `PermitUserEnvironment` off. `jidr daemon dial` guards against it anyway: in an ssh session (`SSH_CONNECTION` or `SSH_CLIENT` set) it ignores the `JIDR_*` overrides that name a program (`JIDR_DAEMON_BIN`, `JIDR_LAUNCHCTL`), starts the daemon from its own `jidr`, and passes that daemon no `JIDR_*` variable but `JIDR_HOME`. A variable can't tell where it came from, so an override set in the `command=` itself is ignored the same way; `JIDR_HOME` there still works.
+
 ### Tailscale, not open ports
 
 Don't put `ssh` on the public internet for this. Put the server and your clients on a [Tailscale](https://tailscale.com) network (or another VPN) and save the host by its tailnet name: `jidr remote add mini ssh://me@mini`. Nothing then listens for strangers, and you don't forward any port.
