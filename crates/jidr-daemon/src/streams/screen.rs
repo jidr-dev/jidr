@@ -8,23 +8,33 @@
 //! second, so a slow link lowers the frame rate instead of building a
 //! backlog. A resize frame restarts the capture at the new size.
 //!
-//! Emulators only so far, through [`Backend::screen_frames`]. The seams for
-//! the other targets: [`Source`] says where frames come from (a phone's or a
-//! simulator's screenshot loop yields [`RawFrame`]s the same way), and `up`
-//! in [`serve`] is where input events go to the device.
+//! Input events go to the device as [`DeviceInput`]s ([`device_input`]): a
+//! touch's fractions of the frame as shown become panel pixels through the
+//! rotation of the newest frame sent ([`map_touch`]), keys and text pass as
+//! they are, and the wheel turns from the client's pixels into the
+//! emulator's units.
+//!
+//! Emulators only so far, through [`Backend::screen_frames`] and
+//! [`Backend::screen_input`]. The seams for the other targets: [`Source`]
+//! says where frames come from (a phone's or a simulator's screenshot loop
+//! yields [`RawFrame`]s the same way) and where input goes
+//! ([`Source::input`]: any [`InputSink`], such as one whose task turns
+//! gestures into commands).
 
 use std::borrow::Cow;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use jidr_backend::{Backend, FrameStream, InstanceInfo, RawFrame};
+use jidr_backend::{
+    Backend, DeviceInput, FrameStream, InputSink, InstanceInfo, RawFrame, map_touch,
+};
 use jidr_core::Device;
 use jidr_core::provider::DaemonContext;
 use jidr_core::stream::{
     CODEC_JPEG, FLAG_KEYFRAME, Frame, FrameType, InputEvent, MAX_PAYLOAD, SCREEN_ACK_WINDOW,
     SCREEN_HEADER_LEN, ScreenFrameHeader, ScreenResize, StreamOpenParams, TARGET_EMULATOR,
-    TARGET_PHYSICAL, TARGET_SIMULATOR, read_frame, write_frame,
+    TARGET_PHYSICAL, TARGET_SIMULATOR, TouchAction, read_frame, write_frame,
 };
 use jidr_core::{JidrError, JidrResult};
 use jpeg_encoder::{ColorType, Encoder};
@@ -48,6 +58,9 @@ pub(crate) const SCREEN_JPEG_QUALITY: u8 = 70;
 const SCREEN_JPEG_QUALITY_MIN: u8 = 40;
 /// How much lower each new try of a frame over the limit is.
 const SCREEN_JPEG_QUALITY_STEP: u8 = 10;
+/// Emulator wheel units per pixel of a client's `wheel` event: a notch is
+/// about 40 pixels of scroll and 120 units (GAPS RA-18).
+const WHEEL_UNITS_PER_PIXEL: f32 = 3.0;
 
 /// Where a screen stream's frames come from.
 enum Source {
@@ -67,12 +80,22 @@ impl Source {
             }
         }
     }
+
+    /// Where the stream's input goes: events in panel pixels.
+    async fn input(&self) -> JidrResult<InputSink> {
+        match self {
+            Self::Emulator { backend, instance } => backend.screen_input(instance).await,
+        }
+    }
 }
 
 /// A screen stream that passed `stream.open`'s checks, its capture started.
 pub(crate) struct Screen {
     source: Source,
     frames: FrameStream,
+    input: InputSink,
+    /// The device's own size, in its natural orientation: what touches map to.
+    device: (u32, u32),
     /// The box the frames are fitted into.
     size: (u32, u32),
     fps: u32,
@@ -150,10 +173,13 @@ impl Daemon {
         };
         let size = frame_box(p.max_width, p.max_height, (width, height));
         let frames = source.frames(size).await?;
+        let input = source.input().await?;
         Ok((
             Screen {
                 source,
                 frames,
+                input,
+                device: (width, height),
                 size,
                 fps,
                 opened: Instant::now(),
@@ -219,6 +245,8 @@ pub(super) async fn serve<R: AsyncRead + Unpin>(
     let Screen {
         source,
         mut frames,
+        input,
+        device,
         size,
         fps,
         opened,
@@ -226,6 +254,9 @@ pub(super) async fn serve<R: AsyncRead + Unpin>(
     // The newest frame the client has acknowledged (frames start at 1).
     let (acks, mut acked) = watch::channel(0u32);
     let (resize, mut resized) = watch::channel(size);
+    // The rotation of the newest frame sent: what the client's touches are
+    // fractions of. `None` until the first frame.
+    let (shown, shown_quarter) = watch::channel(None::<u8>);
     // Client to daemon: acks, resizes and input events.
     let up = async {
         loop {
@@ -241,9 +272,14 @@ pub(super) async fn serve<R: AsyncRead + Unpin>(
                                 newer
                             });
                         }
-                        // Touches, keys, text and the wheel don't reach the
-                        // device yet; `keyframe` and unknown types are ignored.
-                        Ok(_) => {}
+                        Ok(event) => {
+                            let quarter = *shown_quarter.borrow();
+                            if let Some(event) = device_input(event, quarter, device)
+                                && input.send(event).await.is_err()
+                            {
+                                return End::Failed("the device stopped taking input".into());
+                            }
+                        }
                         Err(e) => return End::Invalid(e),
                     },
                     FrameType::Resize => match frame.parse_json::<ScreenResize>() {
@@ -332,6 +368,9 @@ pub(super) async fn serve<R: AsyncRead + Unpin>(
                     let mut payload = Vec::with_capacity(SCREEN_HEADER_LEN + jpeg.bytes.len());
                     payload.extend_from_slice(&header.encode());
                     payload.extend_from_slice(&jpeg.bytes);
+                    // Before the write: a touch read while it is under way
+                    // is on this frame or a later one.
+                    shown.send_replace(Some(quarter));
                     if write_frame(writer, FrameType::Data, &payload).await.is_err() {
                         return End::ClientGone;
                     }
@@ -353,6 +392,46 @@ fn input_event(frame: &Frame) -> Result<InputEvent, String> {
         .map_err(|e| format!("bad input event: {e}"))?;
     event.check().map_err(|e| e.message)?;
     Ok(event)
+}
+
+/// What a checked input event does on the device, `None` for nothing.
+///
+/// A touch maps its fractions of the frame as shown to panel pixels of a
+/// `device`-sized panel turned `quarter` times (the newest frame sent); with
+/// no frame sent yet it is dropped, since the client had nothing to point
+/// at. `down` and `move` press, `up` lifts. Keys and text pass as they are
+/// (the emulator ignores a key it doesn't know). The wheel's pixels become
+/// emulator units. `ack` (handled by the caller), `keyframe` and unknown
+/// types do nothing.
+fn device_input(event: InputEvent, quarter: Option<u8>, device: (u32, u32)) -> Option<DeviceInput> {
+    match event {
+        InputEvent::Touch {
+            action,
+            pointer,
+            x,
+            y,
+        } => {
+            let (x, y) = map_touch(x, y, quarter?, device.0, device.1);
+            Some(DeviceInput::Touch {
+                pointer,
+                x,
+                y,
+                down: action != TouchAction::Up,
+            })
+        }
+        InputEvent::Key { key, action } => Some(DeviceInput::Key { key, action }),
+        InputEvent::Text { text } => Some(DeviceInput::Text(text)),
+        InputEvent::Wheel { dx, dy } => Some(DeviceInput::Wheel {
+            dx: wheel_units(dx),
+            dy: wheel_units(dy),
+        }),
+        InputEvent::Ack { .. } | InputEvent::Keyframe {} | InputEvent::Unknown => None,
+    }
+}
+
+/// A `wheel` event's pixels in emulator units, rounded (saturating; NaN 0).
+fn wheel_units(pixels: f32) -> i32 {
+    (pixels * WHEEL_UNITS_PER_PIXEL).round() as i32
 }
 
 /// Waits until fewer than [`SCREEN_ACK_WINDOW`] frames up to `sent` are
@@ -506,6 +585,90 @@ mod tests {
         assert_eq!(frame_box(Some(400), None, (720, 1280)), (400, 1280));
         assert_eq!(frame_box(None, Some(300), (1280, 720)), (1280, 300));
         assert_eq!(frame_box(Some(400), Some(300), (720, 1280)), (400, 300));
+    }
+
+    #[test]
+    fn screen_input_touches_map_through_the_newest_frame_and_wait_for_one() {
+        let touch = |action, x, y| InputEvent::Touch {
+            action,
+            pointer: 2,
+            x,
+            y,
+        };
+        let panel = (720, 1280);
+        // No frame sent yet: nothing to point at.
+        assert_eq!(
+            device_input(touch(TouchAction::Down, 0.5, 0.5), None, panel),
+            None
+        );
+        assert_eq!(
+            device_input(touch(TouchAction::Down, 0.25, 0.75), Some(0), panel),
+            Some(DeviceInput::Touch {
+                pointer: 2,
+                x: 180,
+                y: 960,
+                down: true
+            })
+        );
+        // A quarter turn: the frame's top-left is the panel's top-right.
+        assert_eq!(
+            device_input(touch(TouchAction::Move, 0.0, 0.0), Some(1), panel),
+            Some(DeviceInput::Touch {
+                pointer: 2,
+                x: 719,
+                y: 0,
+                down: true
+            })
+        );
+        assert_eq!(
+            device_input(touch(TouchAction::Up, 0.0, 0.0), Some(1), panel),
+            Some(DeviceInput::Touch {
+                pointer: 2,
+                x: 719,
+                y: 0,
+                down: false
+            })
+        );
+    }
+
+    #[test]
+    fn screen_input_keys_text_and_wheel_pass_and_the_rest_does_nothing() {
+        use jidr_core::stream::KeyAction;
+        let key = InputEvent::Key {
+            key: "Unidentified".into(),
+            action: KeyAction::Press,
+        };
+        assert_eq!(
+            device_input(key, None, (1, 1)),
+            Some(DeviceInput::Key {
+                key: "Unidentified".into(),
+                action: KeyAction::Press
+            })
+        );
+        let text = InputEvent::Text {
+            text: "héllo".into(),
+        };
+        assert_eq!(
+            device_input(text, None, (1, 1)),
+            Some(DeviceInput::Text("héllo".into()))
+        );
+        // 40 pixels is one notch, 120 units; fractions round.
+        let wheel = InputEvent::Wheel {
+            dx: -13.4,
+            dy: 40.0,
+        };
+        assert_eq!(
+            device_input(wheel, None, (1, 1)),
+            Some(DeviceInput::Wheel { dx: -40, dy: 120 })
+        );
+        assert_eq!(wheel_units(f32::MAX), i32::MAX);
+        for nothing in [
+            InputEvent::Ack { seq: 1 },
+            InputEvent::Keyframe {},
+            InputEvent::Unknown,
+        ] {
+            assert_eq!(device_input(nothing, Some(0), (1, 1)), None);
+        }
     }
 
     #[test]

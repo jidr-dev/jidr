@@ -406,7 +406,8 @@ async fn an_open_stream_keeps_its_device_from_auto_hibernating() {
 
 /// Screen streams (#140, D53): the fake backend's test pattern as JPEG.
 mod screen {
-    use jidr_core::stream::{FLAG_KEYFRAME, ScreenFrameHeader};
+    use jidr_backend::DeviceInput;
+    use jidr_core::stream::{FLAG_KEYFRAME, KeyAction, ScreenFrameHeader};
     use zune_jpeg::JpegDecoder;
     use zune_jpeg::zune_core::bytestream::ZCursor;
 
@@ -443,6 +444,23 @@ mod screen {
         let r = c.call("stream.open", screen_params(extra)).await;
         assert!(r.get("result").is_some(), "{r}");
         c
+    }
+
+    /// The fake's input once it holds `count` events (its sinks deliver on
+    /// their own tasks).
+    async fn inputs(h: &Harness, count: usize) -> Vec<DeviceInput> {
+        for _ in 0..200 {
+            let events = h.backend.input_events();
+            if events.len() >= count {
+                return events;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!(
+            "{} input events reached the device, expected {count}: {:?}",
+            h.backend.input_events().len(),
+            h.backend.input_events()
+        );
     }
 
     impl Raw {
@@ -645,21 +663,108 @@ mod screen {
     }
 
     #[tokio::test]
-    async fn screen_input_is_ignored_unless_it_is_invalid() {
+    async fn screen_input_touches_reach_the_device_in_panel_pixels_in_every_quarter() {
+        let h = Harness::start().await;
+        running(&h).await;
+        // A drag along the middle of the frame as shown, from a quarter of
+        // its width to three quarters, on the 720×1280 panel.
+        let expect: [[(i32, i32); 3]; 4] = [
+            // Upright: the frame is the panel.
+            [(180, 640), (360, 640), (540, 640)],
+            // Turned a quarter counter-clockwise: the frame (1280 wide) runs
+            // down the panel's middle column.
+            [(359, 320), (359, 640), (359, 960)],
+            // Upside down: right to left along the panel's middle row.
+            [(539, 639), (359, 639), (179, 639)],
+            // Turned a quarter clockwise: up the panel's middle column.
+            [(360, 959), (360, 639), (360, 319)],
+        ];
+        let mut want = Vec::new();
+        for (quarter, points) in expect.iter().enumerate() {
+            h.backend.set_quarter(quarter as u8);
+            let mut c = open(&h, json!({ "max_width": 90, "max_height": 160 })).await;
+            let (header, _) = c.screen().await;
+            assert_eq!(header.quarter, quarter as u8);
+            for (action, x) in [("down", 0.25), ("move", 0.5), ("up", 0.75)] {
+                c.input(
+                    json!({ "type": "touch", "action": action, "pointer": 1, "x": x, "y": 0.5 }),
+                )
+                .await;
+            }
+            for (&(x, y), down) in points.iter().zip([true, true, false]) {
+                want.push(DeviceInput::Touch {
+                    pointer: 1,
+                    x,
+                    y,
+                    down,
+                });
+            }
+            assert_eq!(inputs(&h, want.len()).await, want, "quarter {quarter}");
+            c.send(FrameType::Close, b"{}").await;
+        }
+        h.stop().await;
+    }
+
+    #[tokio::test]
+    async fn screen_input_keys_text_and_wheel_reach_the_device() {
+        let h = Harness::start().await;
+        running(&h).await;
+        let mut c = open(&h, json!({ "max_width": 90, "max_height": 160 })).await;
+        c.screen().await;
+        c.input(json!({ "type": "key", "key": "Enter", "action": "down" }))
+            .await;
+        c.input(json!({ "type": "key", "key": "Enter", "action": "up" }))
+            .await;
+        c.input(json!({ "type": "text", "text": "héllo ✓" })).await;
+        // Pixels of scroll, 40 a notch: the emulator's 120 units a notch.
+        c.input(json!({ "type": "wheel", "dx": 20, "dy": -40 }))
+            .await;
+        assert_eq!(
+            inputs(&h, 4).await,
+            [
+                DeviceInput::Key {
+                    key: "Enter".into(),
+                    action: KeyAction::Down
+                },
+                DeviceInput::Key {
+                    key: "Enter".into(),
+                    action: KeyAction::Up
+                },
+                DeviceInput::Text("héllo ✓".into()),
+                DeviceInput::Wheel { dx: 60, dy: -120 },
+            ]
+        );
+        h.stop().await;
+    }
+
+    #[tokio::test]
+    async fn screen_input_unknown_events_and_keys_are_ignored_and_bad_ones_close_the_stream() {
         let h = Harness::start().await;
         running(&h).await;
         let small = json!({ "max_width": 90, "max_height": 160 });
 
-        // Unknown types and fields, and events that don't reach the device yet.
+        // Unknown types, fields and keys, and `keyframe`: the stream goes on.
         let mut c = open(&h, small.clone()).await;
         let (first, _) = c.screen().await;
         c.input(json!({ "type": "wobble", "x": 2 })).await;
         c.input(json!({ "type": "keyframe", "extra": 1 })).await;
+        c.input(json!({ "type": "key", "key": "NoSuchKey", "action": "press" }))
+            .await;
         c.input(json!({ "type": "touch", "action": "down", "pointer": 0, "x": 0.5, "y": 0.5, "later": true }))
             .await;
         c.send(FrameType::Data, b"ignored").await;
         c.ack(first.seq).await;
         c.screen().await;
+        // The unknown key goes to the device, which ignores it.
+        let events = inputs(&h, 2).await;
+        assert_eq!(
+            events[0],
+            DeviceInput::Key {
+                key: "NoSuchKey".into(),
+                action: KeyAction::Press
+            }
+        );
+        assert!(matches!(events[1], DeviceInput::Touch { down: true, .. }));
 
         // Not JSON, a point off the frame, and a resize without a size.
         let mut c = open(&h, small.clone()).await;
