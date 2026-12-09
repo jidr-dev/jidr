@@ -62,6 +62,8 @@ proptest.workspace = true
 jidr-client.workspace = true
 # Decodes screen stream frames in tests (#140, D53).
 zune-jpeg.workspace = true
+# Real PNGs for a fake adb's `screencap` (#140, D53).
+png.workspace = true
 
 [lints]
 workspace = true

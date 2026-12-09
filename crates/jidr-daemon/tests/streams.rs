@@ -628,8 +628,9 @@ mod screen {
             (screen_params(json!({ "max_width": 0 })), "usage"),
             (screen_params(json!({ "max_height": 0 })), "usage"),
             (screen_params(json!({ "extra": 1 })), "usage"),
-            // Phones and simulators come later; `adb` is a pipe's target.
-            (screen_params(json!({ "target": "physical" })), "usage"),
+            // `P` is no phone adb sees; simulators come later; `adb` is a
+            // pipe's target.
+            (screen_params(json!({ "target": "physical" })), "not_found"),
             (screen_params(json!({ "target": "simulator" })), "usage"),
             (screen_params(json!({ "target": "adb" })), "usage"),
             // A device that isn't running, and one that doesn't exist.

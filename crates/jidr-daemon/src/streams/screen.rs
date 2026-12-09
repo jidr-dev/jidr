@@ -14,21 +14,20 @@
 //! they are, and the wheel turns from the client's pixels into the
 //! emulator's units.
 //!
-//! Emulators only so far, through [`Backend::screen_frames`] and
-//! [`Backend::screen_input`]. The seams for the other targets: [`Source`]
-//! says where frames come from (a phone's or a simulator's screenshot loop
-//! yields [`RawFrame`]s the same way) and where input goes
-//! ([`Source::input`]: any [`InputSink`], such as one whose task turns
-//! gestures into commands).
+//! [`Source`] says where frames come from and where input goes: an
+//! emulator's [`Backend::screen_frames`] and [`Backend::screen_input`], or a
+//! USB phone's `screencap` loop and the gesture rule's `physical.*`
+//! commands (`physical`, `gesture`). Each frame carries the device's size
+//! as that frame shows it ([`Captured`]), which a phone's changes when it
+//! rotates; touches map to the size of the newest frame sent ([`Shown`]).
 
 use std::borrow::Cow;
 use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use jidr_backend::{
-    Backend, DeviceInput, FrameStream, InputSink, InstanceInfo, RawFrame, map_touch,
-};
+use jidr_backend::{Backend, DeviceInput, InputSink, InstanceInfo, RawFrame, map_touch};
 use jidr_core::Device;
 use jidr_core::provider::DaemonContext;
 use jidr_core::stream::{
@@ -41,15 +40,19 @@ use jpeg_encoder::{ColorType, Encoder};
 use tokio::io::AsyncRead;
 use tokio::sync::watch;
 use tokio::time::Instant;
-use tokio_stream::StreamExt;
+use tokio_stream::{Stream, StreamExt};
 use uuid::Uuid;
 
+use self::physical::{PHONE_FPS_MAX, Phone};
 use super::{End, finish, race};
 use crate::Daemon;
 use crate::state::State;
 use crate::transport::Writer;
 
-/// The most frames a second a screen stream sends (GAPS RA-5).
+mod gesture;
+mod physical;
+
+/// The most frames a second an emulator's screen stream sends (GAPS RA-5).
 pub(crate) const SCREEN_FPS_MAX: u32 = 30;
 /// The JPEG quality of a frame (GAPS RA-5).
 pub(crate) const SCREEN_JPEG_QUALITY: u8 = 70;
@@ -62,29 +65,66 @@ const SCREEN_JPEG_QUALITY_STEP: u8 = 10;
 /// about 40 pixels of scroll and 120 units (GAPS RA-18).
 const WHEEL_UNITS_PER_PIXEL: f32 = 3.0;
 
+/// A raw frame and the device's size in pixels as it shows it: what a touch
+/// on it maps to.
+struct Captured {
+    frame: RawFrame,
+    /// An emulator's panel in its natural orientation (the frame's quarter
+    /// turns it); a phone's screen as captured.
+    device: (u32, u32),
+}
+
+/// A source's frames, newest last; an item is an error when the capture
+/// failed, and the end means the device stopped.
+type Frames = Pin<Box<dyn Stream<Item = JidrResult<Captured>> + Send>>;
+
+/// The newest frame sent: what the client's touches are fractions of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Shown {
+    quarter: u8,
+    device: (u32, u32),
+}
+
 /// Where a screen stream's frames come from.
 enum Source {
     /// A running Jidr emulator, through its backend.
     Emulator {
         backend: Arc<dyn Backend>,
         instance: InstanceInfo,
+        /// Its panel's size, in its natural orientation.
+        device: (u32, u32),
     },
+    /// A USB phone, through adb and `physical.*`.
+    Physical(Phone),
 }
 
 impl Source {
     /// Frames fitted into `width` × `height` (0 × 0: the device's size).
-    async fn frames(&self, (width, height): (u32, u32)) -> JidrResult<FrameStream> {
+    async fn frames(&self, (width, height): (u32, u32)) -> JidrResult<Frames> {
         match self {
-            Self::Emulator { backend, instance } => {
-                backend.screen_frames(instance, width, height).await
+            Self::Emulator {
+                backend,
+                instance,
+                device,
+            } => {
+                let device = *device;
+                let frames = backend.screen_frames(instance, width, height).await?;
+                Ok(Box::pin(frames.map(move |frame| {
+                    frame.map(|frame| Captured { frame, device })
+                })))
             }
+            Self::Physical(phone) => Ok(phone.frames((width, height))),
         }
     }
 
-    /// Where the stream's input goes: events in panel pixels.
-    async fn input(&self) -> JidrResult<InputSink> {
+    /// Where the stream's input goes: events in device pixels. `shown` is the
+    /// newest frame sent.
+    async fn input(&self, shown: watch::Receiver<Option<Shown>>) -> JidrResult<InputSink> {
         match self {
-            Self::Emulator { backend, instance } => backend.screen_input(instance).await,
+            Self::Emulator {
+                backend, instance, ..
+            } => backend.screen_input(instance).await,
+            Self::Physical(phone) => Ok(phone.input(shown)),
         }
     }
 }
@@ -92,10 +132,10 @@ impl Source {
 /// A screen stream that passed `stream.open`'s checks, its capture started.
 pub(crate) struct Screen {
     source: Source,
-    frames: FrameStream,
+    frames: Frames,
     input: InputSink,
-    /// The device's own size, in its natural orientation: what touches map to.
-    device: (u32, u32),
+    /// The newest frame sent, `None` before the first.
+    shown: watch::Sender<Option<Shown>>,
     /// The box the frames are fitted into.
     size: (u32, u32),
     fps: u32,
@@ -115,11 +155,13 @@ impl std::fmt::Debug for Screen {
 /// What `stream.open`'s result says about a screen stream.
 pub(crate) struct ScreenInfo {
     pub(crate) codec: &'static str,
-    /// The device's own size, in its natural orientation.
+    /// An emulator's own size in its natural orientation; a phone's screen
+    /// as its first capture shows it.
     pub(crate) width: u32,
     pub(crate) height: u32,
-    /// The Jidr device, kept from auto-hibernating while the stream is open.
-    pub(crate) device: Uuid,
+    /// The Jidr device, kept from auto-hibernating while the stream is open
+    /// (`None` for a phone, which doesn't hibernate).
+    pub(crate) device: Option<Uuid>,
 }
 
 impl Daemon {
@@ -135,21 +177,47 @@ impl Daemon {
         }
         let codec = pick_codec(p.codecs.as_deref())?;
         let fps = match p.fps {
-            None => SCREEN_FPS_MAX,
             Some(0) => return Err(JidrError::usage("fps must be at least 1")),
-            Some(fps) => fps.min(SCREEN_FPS_MAX),
+            fps => fps,
         };
+        let capped = |cap: u32| fps.map_or(cap, |f| f.min(cap));
         for (name, side) in [("max_width", p.max_width), ("max_height", p.max_height)] {
             if side == Some(0) {
                 return Err(JidrError::usage(format!("{name} must be at least 1")));
             }
         }
-        match p.target.as_str() {
-            TARGET_EMULATOR => {}
-            TARGET_PHYSICAL | TARGET_SIMULATOR => {
+        let (source, (width, height), device, fps) = match p.target.as_str() {
+            TARGET_EMULATOR => {
+                let device = self.state.device(&p.device).await?;
+                let instance = self
+                    .state
+                    .instance(device.id)
+                    .ok_or_else(|| JidrError::not_found("device is not running; start it first"))?;
+                self.state.touch(device.id);
+                let size = device_size(&self.state, &device).ok_or_else(|| {
+                    JidrError::unexpected(format!("couldn't tell {}'s screen size", device.name))
+                })?;
+                let source = Source::Emulator {
+                    backend: self.state.backend.clone(),
+                    instance,
+                    device: size,
+                };
+                (source, size, Some(device.id), capped(SCREEN_FPS_MAX))
+            }
+            TARGET_PHYSICAL => {
+                let commands = self
+                    .registry
+                    .get("physical.tap")
+                    .map(|(provider, _)| provider.clone())
+                    .ok_or_else(|| JidrError::unexpected("no provider has physical.tap"))?;
+                let fps = capped(PHONE_FPS_MAX);
+                let (phone, size) =
+                    Phone::open(self.state.clone(), commands, &p.device, fps).await?;
+                (Source::Physical(phone), size, None, fps)
+            }
+            TARGET_SIMULATOR => {
                 return Err(JidrError::usage(format!(
-                    "screen streams of target \"{}\" are not available yet",
-                    p.target
+                    "screen streams of target \"{TARGET_SIMULATOR}\" are not available yet"
                 )));
             }
             other => {
@@ -157,29 +225,17 @@ impl Daemon {
                     "unknown screen target \"{other}\"; use \"{TARGET_EMULATOR}\", \"{TARGET_PHYSICAL}\" or \"{TARGET_SIMULATOR}\""
                 )));
             }
-        }
-        let device = self.state.device(&p.device).await?;
-        let instance = self
-            .state
-            .instance(device.id)
-            .ok_or_else(|| JidrError::not_found("device is not running; start it first"))?;
-        self.state.touch(device.id);
-        let (width, height) = device_size(&self.state, &device).ok_or_else(|| {
-            JidrError::unexpected(format!("couldn't tell {}'s screen size", device.name))
-        })?;
-        let source = Source::Emulator {
-            backend: self.state.backend.clone(),
-            instance,
         };
         let size = frame_box(p.max_width, p.max_height, (width, height));
         let frames = source.frames(size).await?;
-        let input = source.input().await?;
+        let (shown, seen) = watch::channel(None);
+        let input = source.input(seen).await?;
         Ok((
             Screen {
                 source,
                 frames,
                 input,
-                device: (width, height),
+                shown,
                 size,
                 fps,
                 opened: Instant::now(),
@@ -188,7 +244,7 @@ impl Daemon {
                 codec,
                 width,
                 height,
-                device: device.id,
+                device,
             },
         ))
     }
@@ -246,7 +302,7 @@ pub(super) async fn serve<R: AsyncRead + Unpin>(
         source,
         mut frames,
         input,
-        device,
+        shown,
         size,
         fps,
         opened,
@@ -254,9 +310,6 @@ pub(super) async fn serve<R: AsyncRead + Unpin>(
     // The newest frame the client has acknowledged (frames start at 1).
     let (acks, mut acked) = watch::channel(0u32);
     let (resize, mut resized) = watch::channel(size);
-    // The rotation of the newest frame sent: what the client's touches are
-    // fractions of. `None` until the first frame.
-    let (shown, shown_quarter) = watch::channel(None::<u8>);
     // Client to daemon: acks, resizes and input events.
     let up = async {
         loop {
@@ -273,7 +326,10 @@ pub(super) async fn serve<R: AsyncRead + Unpin>(
                             });
                         }
                         Ok(event) => {
-                            let quarter = *shown_quarter.borrow();
+                            let (quarter, device) = match *shown.borrow() {
+                                Some(s) => (Some(s.quarter), s.device),
+                                None => (None, (0, 0)),
+                            };
                             if let Some(event) = device_input(event, quarter, device)
                                 && input.send(event).await.is_err()
                             {
@@ -314,7 +370,7 @@ pub(super) async fn serve<R: AsyncRead + Unpin>(
     let (stop, mut stopped) = watch::channel(false);
     let down = async {
         let period = Duration::from_secs(1) / fps;
-        let mut newest: Option<(RawFrame, Instant)> = None;
+        let mut newest: Option<(Captured, Instant)> = None;
         // The seq of the last frame sent.
         let mut sent = 0u32;
         let mut next_at = Instant::now();
@@ -339,7 +395,7 @@ pub(super) async fn serve<R: AsyncRead + Unpin>(
                     None => return End::Target(None),
                 },
                 () = may_send(&mut acked, sent, next_at), if ready => {
-                    let Some((frame, at)) = newest.take() else {
+                    let Some((Captured { frame, device }, at)) = newest.take() else {
                         continue;
                     };
                     let started = Instant::now();
@@ -370,7 +426,7 @@ pub(super) async fn serve<R: AsyncRead + Unpin>(
                     payload.extend_from_slice(&jpeg.bytes);
                     // Before the write: a touch read while it is under way
                     // is on this frame or a later one.
-                    shown.send_replace(Some(quarter));
+                    shown.send_replace(Some(Shown { quarter, device }));
                     if write_frame(writer, FrameType::Data, &payload).await.is_err() {
                         return End::ClientGone;
                     }

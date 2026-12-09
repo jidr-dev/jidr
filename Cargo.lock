@@ -3125,6 +3125,7 @@ dependencies = [
  "jidr-tls",
  "jpeg-encoder",
  "notify",
+ "png",
  "proptest",
  "rustix 1.1.5",
  "schemars",
