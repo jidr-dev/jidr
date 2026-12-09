@@ -130,7 +130,7 @@ fn as_names_the_client_and_a_used_token_is_refused() {
 }
 
 /// CR-4: the server still trusts this machine's key, so a new token adds
-/// the host again without being used.
+/// the host again. TL-26: that token is spent all the same.
 #[test]
 fn pairing_again_after_removing_the_host_here_adds_it_back() {
     let server = Env::new_server();
@@ -152,13 +152,11 @@ fn pairing_again_after_removing_the_host_here_adds_it_back() {
     assert_eq!(client.ok(&["remote", "ls"])[0]["name"], "mini");
     assert_eq!(names(&server.ok(&["server", "clients"])), ["laptop"]);
 
-    // The token wasn't used: another install pairs with it.
+    // The token is spent: another install can't pair with it.
     let other = Env::new();
-    other.ok(&["remote", "add", "mini", &url, "--pair", &token]);
-    assert_eq!(
-        server.ok(&["server", "clients"]).as_array().unwrap().len(),
-        2
-    );
+    let e = other.fail(&["remote", "add", "mini", &url, "--pair", &token], 2);
+    assert_eq!(e["data"]["reason"], "pair_refused", "{e}");
+    assert_eq!(names(&server.ok(&["server", "clients"])), ["laptop"]);
 }
 
 /// Contract P3-6: `server status` shows a saved address the daemon keeps
