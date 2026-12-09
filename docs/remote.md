@@ -222,7 +222,7 @@ jidr server clients                          # name, key, paired, last seen, con
 jidr server clients rm laptop                # unpair it and close its connections now
 ```
 
-A removed client's next command fails with "this client's key is not paired with the server" (exit 2). To pair it again, make a new token, and on the client `jidr remote rm mini` and `jidr remote add … --pair <token>`. If you only removed the host on the client (or a pairing's check failed before the host was saved), the server still trusts its key: `remote add … --pair <token>` with a new token adds the host again, the client keeps its name on the server, and the token stays unused until it expires.
+A removed client's next command fails with "this client's key is not paired with the server" (exit 2). To pair it again, make a new token, and on the client `jidr remote rm mini` and `jidr remote add … --pair <token>`. If you only removed the host on the client (or a pairing's check failed before the host was saved), the server still trusts its key: `remote add … --pair <token>` with a new token adds the host again, the client keeps its name on the server, and the token is spent as a pairing would spend it, so nobody else can pair with it.
 
 ### What a paired client may do
 

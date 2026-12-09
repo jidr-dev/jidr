@@ -269,8 +269,12 @@ pub(crate) async fn handle_connection(
         };
         if req.method == PAIR_METHOD {
             // A paired key gets a reason, so a client that lost its host can
-            // tell it from a refusal and carry on (D57).
+            // tell it from a refusal and carry on (D57). Its token is spent
+            // all the same (TL-26).
             let e = if key.is_some() {
+                if pairing::spend(&daemon, req.params) {
+                    tracing::info!("a paired TLS client sent a pairing token; the token is spent");
+                }
                 JidrError::usage("this client's key is already paired with the server")
                     .with_data(json!({ "reason": "already_paired" }))
             } else {

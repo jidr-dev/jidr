@@ -738,6 +738,67 @@ async fn pair_names_and_refusals() {
     d.stop().await;
 }
 
+fn already_paired(r: &Value) -> bool {
+    r["error"]["data"]["code"] == "usage"
+        && r["error"]["data"]["details"]["reason"] == "already_paired"
+}
+
+/// TL-26: a key that is already paired and sends a token's secret spends
+/// the token, as a successful `pair` would: nobody else can pair with it
+/// later. A wrong secret still answers `already_paired` and spends nothing.
+#[tokio::test]
+async fn an_already_paired_key_spends_the_token_it_sends() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (d, mut c, addr, pin) = pairing_server(tmp.path()).await;
+    let first = c.ok("server.pair", json!({})).await;
+    let (r, mut paired, key) = pair_as(addr, pin, Some("laptop"), secret(&first)).await;
+    assert_eq!(r["result"]["name"], "laptop", "{r}");
+
+    // On the connection that paired, and on a new one of the same key
+    // (paired from the start), before and after `hello`.
+    let mut again = tls_conn(addr, &key, pin).await;
+    for (t, hello_first) in [(&mut paired, false), (&mut again, true)] {
+        if hello_first {
+            t.ok("hello", hello()).await;
+        }
+        let token = c.ok("server.pair", json!({})).await;
+        let r = t.call("pair", json!({ "secret": secret(&token) })).await;
+        assert!(already_paired(&r), "{r}");
+        // The connection stays open.
+        t.ok("hello", hello()).await;
+        let (r, mut other, _) = pair_as(addr, pin, Some("thief"), secret(&token)).await;
+        assert!(pair_refused(&r), "{r}");
+        assert!(closed(&mut other).await);
+    }
+
+    // A wrong or malformed secret spends no pending token.
+    let token = c.ok("server.pair", json!({})).await;
+    for wrong in [
+        json!({ "secret": "00".repeat(16) }),
+        json!({ "secret": "x" }),
+        json!({}),
+    ] {
+        let r = again.call("pair", wrong.clone()).await;
+        assert!(already_paired(&r), "{wrong}: {r}");
+    }
+    let (r, _, _) = pair_as(addr, pin, Some("box"), secret(&token)).await;
+    assert_eq!(r["result"]["name"], "box", "{r}");
+
+    let clients = c.ok("server.clients", json!({})).await;
+    let names: Vec<&str> = clients
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names.len(), 2, "{clients}");
+    assert!(
+        names.contains(&"laptop") && names.contains(&"box"),
+        "{clients}"
+    );
+    d.stop().await;
+}
+
 #[tokio::test]
 async fn two_concurrent_pairs_with_one_secret_have_one_winner() {
     let tmp = tempfile::tempdir().unwrap();

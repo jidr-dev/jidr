@@ -950,8 +950,9 @@ const PAIR_CLIENT: &str = "pair";
 /// When the server already trusts this install's key (`pair` answers
 /// `details.reason: "already_paired"`), that is success: the handshake has
 /// checked the server's key against the token's pin, so it goes on to
-/// `hello` and saves the host, and the token stays unused until it expires.
-/// A pairing whose `hello` or save failed can therefore just be run again.
+/// `hello` and saves the host. The server spends the token all the same
+/// (TL-26). A pairing whose `hello` or save failed can just be run again,
+/// even with the same token: the server trusts the key already.
 pub async fn pair_host(
     paths: &JidrPaths,
     name: &str,
