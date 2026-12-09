@@ -477,6 +477,68 @@ mod tests {
         assert!(!is_old_hello(&JidrError::usage("unknown field `name`")));
     }
 
+    /// RV2-8 / R4a-2: `is_old_hello` matches what a daemon from before D53
+    /// answers to a `hello` that carries `protocol`, made the way it made it:
+    /// its `HelloParams` had no `protocol` and denied unknown fields, and
+    /// `parse_params` turned serde's refusal into `usage`.
+    #[test]
+    fn an_old_daemons_refusal_of_protocol_is_an_old_hello() {
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct OldHelloParams {
+            version: String,
+            #[serde(default)]
+            client: Option<String>,
+        }
+        let hello = json!({ "version": "0.1.0", "client": "cli", "protocol": "0.1" });
+        let e = jidr_core::provider::parse_params::<OldHelloParams>(hello).unwrap_err();
+        assert_eq!(e.code, ErrorCode::Usage, "{e:?}");
+        assert!(e.message.contains("unknown field `protocol`"), "{e:?}");
+        assert!(is_old_hello(&e), "{e:?}");
+        // Not another refused field, nor a current daemon's protocol
+        // mismatch (`daemon_stale`), which keeps its own message.
+        assert!(!is_old_hello(&JidrError::usage(
+            "invalid params: unknown field `name`"
+        )));
+        let stale = JidrError::new(
+            ErrorCode::DaemonStale,
+            "the server speaks protocol 0.2 but this client speaks 0.1; update the older side",
+        );
+        assert!(!is_old_hello(&stale));
+    }
+
+    /// RV2-8 / R4a-2: `classify` matches what a `jidr` from before `daemon
+    /// dial` prints for it, made by clap as that `jidr` made it (a `daemon`
+    /// command with `run` and `stop` subcommands): exit 2 and "unrecognized
+    /// subcommand". Exit 2 alone, or the words with another exit, isn't it.
+    #[test]
+    fn an_old_jidrs_clap_error_for_dial_is_server_too_old() {
+        let old_jidr = clap::Command::new("jidr").subcommand(
+            clap::Command::new("daemon")
+                .subcommand(clap::Command::new("run"))
+                .subcommand(clap::Command::new("stop")),
+        );
+        let e = old_jidr
+            .try_get_matches_from(["jidr", "daemon", "dial"])
+            .unwrap_err();
+        let stderr = e.render().to_string();
+        assert!(stderr.contains("unrecognized subcommand"), "{stderr}");
+        let f = Failure {
+            host: "mini",
+            destination: "me@mini",
+            port: None,
+        };
+        let classified = classify(&f, Some(e.exit_code()), &stderr);
+        assert_eq!(classified.code, ErrorCode::DaemonStale, "{classified:?}");
+        assert_eq!(classified.data.unwrap()["server_too_old"], true);
+
+        let other = classify(&f, Some(2), "error: unexpected argument '--x' found\n");
+        assert_ne!(other.code, ErrorCode::DaemonStale, "{other:?}");
+        let other_exit = classify(&f, Some(1), &stderr);
+        assert_ne!(other_exit.code, ErrorCode::DaemonStale, "{other_exit:?}");
+    }
+
     #[test]
     fn only_errors_a_retry_cannot_fix_are_permanent() {
         let f = Failure {

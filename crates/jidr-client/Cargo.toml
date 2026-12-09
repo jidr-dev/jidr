@@ -31,6 +31,7 @@ jidr-testkit.workspace = true
 jidr-backend.workspace = true
 jidr-sdk.workspace = true
 tempfile.workspace = true
+clap.workspace = true
 
 [lints]
 workspace = true
