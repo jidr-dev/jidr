@@ -164,7 +164,7 @@ The desktop app (phase 2); `stream.open`; H.264; `jidr remote adb` and interacti
 
 | Phase | Scope | Gate |
 |---|---|---|
-| 2. Desktop app | Settings › Hosts; a sidebar section per host with connection state and budget; `stream.open {kind: "screen", codec: "jpeg"}` for the remote emulator player and the phone and simulator previews (screens produced in the daemon); input over the stream; drops upload first; translated strings (D47). Feature issue drafted in §6. | 0b |
+| 2. Desktop app | Settings › Hosts; a sidebar section per host with connection state and budget; `stream.open {kind: "screen", codec: "jpeg"}` for the remote emulator player and the phone and simulator previews (screens produced in the daemon); input over the stream; drops upload first; translated strings (D47). Feature issue drafted in §6 (#140). Planned in [`remote-app-plan.md`](remote-app-plan.md). | 0b (against the plan's part 1) |
 | 3. Better streams and the dev loop | VideoToolbox H.264 on Mac servers and an adaptive frame rate; `stream.open {kind: "pipe"}` for `jidr remote adb <host/device>` and interactive shells; synced folders through a client-side watcher. Planned in [`remote-streams-plan.md`](remote-streams-plan.md). | demand (pipes and synced folders started 2026-12-07; H.264 after phase 2) |
 | 4. Native TLS listener | `jidr server listen`, one-time pairing codes, pinned certificates, `jidr server clients` and revocation. | demand for a path without SSH |
 | 5. Agents across hosts | Multi-host MCP (`host/device` in every tool, `command_run {host}`), `host: "any"` placement by `host.budget`. | phase 1 in use |
