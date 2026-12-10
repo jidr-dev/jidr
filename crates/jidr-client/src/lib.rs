@@ -93,9 +93,18 @@ fn older_than(server: &str, release: &str) -> bool {
     matches!((parts(server), parts(release)), (Some(s), Some(r)) if s < r)
 }
 
+/// Whether `refusal` of a screen's `stream.open` is what a server without
+/// screen streams answers: it has no `stream.open`, or it refuses `codecs`
+/// as an unknown field before it reads `kind` (the client always sends
+/// `codecs`). Any other refusal (`not_found` for a mistyped device…) is the
+/// server's own answer, whatever version it says.
+fn refuses_screens(refusal: &JidrError) -> bool {
+    is_unknown_method(refusal)
+        || (refusal.code == ErrorCode::Usage && refusal.message.contains("unknown field `codecs`"))
+}
+
 /// The `daemon_stale` error for a server older than screen streams that
-/// refused a screen's `stream.open`: such a server refuses `codecs` as an
-/// unknown field (or has no `stream.open`) before it reads `kind`.
+/// refused a screen's `stream.open` as [`refuses_screens`] says.
 fn screen_missing(server: &str, refusal: &JidrError) -> JidrError {
     let mut e = command_missing(server, SCREEN_STREAMS);
     e.message = format!(
@@ -698,16 +707,18 @@ impl Client {
     /// [`ScreenReader`](stream::ScreenReader) and ack each one once it is
     /// used; send input with the [`ScreenWriter`](stream::ScreenWriter). A
     /// refusal comes back typed, except from a remote server whose release
-    /// predates screen streams: such a server refuses before it reads
-    /// `kind`, so any refusal from it is `daemon_stale` with
-    /// `details {remote, server_too_old, command: "stream.open.screen",
-    /// server_version, needs_version}`.
+    /// predates screen streams and refuses the way such a server does (no
+    /// `stream.open`, or `codecs` an unknown field): that is `daemon_stale`
+    /// with `details {remote, server_too_old, command: "stream.open.screen",
+    /// server_version, needs_version}`. Any other refusal stays typed, from
+    /// a server built from a checkout that still says an older version too.
     pub async fn open_screen(&self, open: stream::ScreenOpen) -> JidrResult<stream::Screen> {
         stream::Screen::new(self.open_frames(open.params(), true).await?)
     }
 
-    /// `stream.open` on a new connection. `screen` maps any refusal from a
-    /// remote server older than screen streams to `daemon_stale`.
+    /// `stream.open` on a new connection. `screen` maps a remote server's
+    /// refusal to `daemon_stale` when it is an older server's
+    /// ([`refuses_screens`]).
     async fn open_frames(
         &self,
         params: StreamOpenParams,
@@ -736,7 +747,11 @@ impl Client {
         let opened = exchange(&mut r, &mut w, 2, "stream.open", params, &events)
             .await
             .map_err(|e| match &server {
-                Some(hello) if screen && older_than(&hello.version, SCREEN_RELEASE) => {
+                Some(hello)
+                    if screen
+                        && refuses_screens(&e)
+                        && older_than(&hello.version, SCREEN_RELEASE) =>
+                {
                     screen_missing(&hello.version, &e)
                 }
                 // A server older than D53's streams doesn't know the method.

@@ -55,6 +55,9 @@ struct FakeState {
     quarter: u8,
     /// Input sent to [`Backend::screen_input`] sinks, in order.
     inputs: Vec<DeviceInput>,
+    /// Screen streams end with an error, not cleanly, when their instance
+    /// stops ([`FakeBackend::fail_frames_on_stop`]).
+    frames_fail_on_stop: bool,
 }
 
 fn lock(state: &Mutex<FakeState>) -> std::sync::MutexGuard<'_, FakeState> {
@@ -170,6 +173,13 @@ impl FakeBackend {
     /// Streams already open follow it from their next frame.
     pub fn set_quarter(&self, quarter: u8) {
         self.lock().quarter = quarter % 4;
+    }
+
+    /// From now on a screen stream whose instance stops yields an error
+    /// before it ends, as a real emulator's gRPC stream usually does when its
+    /// process exits.
+    pub fn fail_frames_on_stop(&self) {
+        self.lock().frames_fail_on_stop = true;
     }
 
     /// Every input sent to a [`Backend::screen_input`] sink so far, in order.
@@ -379,10 +389,15 @@ impl Backend for FakeBackend {
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let (state, pid) = (self.state.clone(), instance.pid);
         let mut counter = 0u32;
+        let mut failed = false;
         let frames = IntervalStream::new(ticks).map_while(move |_| {
             let (device, quarter) = {
                 let s = lock(&state);
                 if !s.running.contains_key(&pid) {
+                    if s.frames_fail_on_stop && !failed {
+                        failed = true;
+                        return Some(Err(JidrError::sdk("streamScreenshot: transport error")));
+                    }
                     return None;
                 }
                 (s.screen.unwrap_or(FAKE_SCREEN), s.quarter)

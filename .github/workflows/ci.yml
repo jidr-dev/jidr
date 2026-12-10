@@ -376,7 +376,8 @@ jobs:
     # Left out on purpose; docs/parity.md lists them:
     #   cacert_emulator, agent_tasks, module_emulator, writable_emulator,
     #   helper_emulator, media_emulator, player_emulator, identity_emulator,
-    #   and the widget binaries audio, gamepad, gps, proxy and widgets_emulator.
+    #   screen_emulator, and the widget binaries audio, gamepad, gps, proxy and
+    #   widgets_emulator.
     #
     # No on-device helper and no fingerprint dex steps: nothing in these three
     # shards uses them. The helper is started by `root.helper.status`,

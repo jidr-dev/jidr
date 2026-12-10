@@ -2,8 +2,8 @@
 //! answer ([`jidr_core::stream`]). The `pipe` kind has the `adb` target
 //! (frames in, bytes to the emulator's adb port, and back) and the `shell`
 //! and `physical.shell` targets (an `adb shell`, in `shell`). The `screen`
-//! kind sends an emulator's or a USB phone's screen as JPEG frames (#140,
-//! in `screen`).
+//! kind sends an emulator's, a USB phone's or an iOS simulator's screen as
+//! JPEG frames (#140, in `screen`).
 
 use std::io;
 use std::pin::pin;

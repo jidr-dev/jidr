@@ -627,6 +627,12 @@ mod screen {
             (screen_params(json!({ "fps": 0 })), "usage"),
             (screen_params(json!({ "max_width": 0 })), "usage"),
             (screen_params(json!({ "max_height": 0 })), "usage"),
+            // Under 2 px a side there could be no frame.
+            (screen_params(json!({ "max_width": 1 })), "usage"),
+            (
+                screen_params(json!({ "max_height": 1, "max_width": 400 })),
+                "usage",
+            ),
             (screen_params(json!({ "extra": 1 })), "usage"),
             // `P` is no phone adb sees; `adb` is a pipe's target. Simulators
             // need a fake simctl: `screen_simulator.rs`.
@@ -774,11 +780,82 @@ mod screen {
         c.input(json!({ "type": "touch", "action": "down", "pointer": 0, "x": 1.5, "y": 0.5 }))
             .await;
         assert!(c.closed_with_error().await.contains("x"));
-        let mut c = open(&h, small).await;
+        let mut c = open(&h, small.clone()).await;
         c.send(FrameType::Resize, br#"{"width":0,"height":10}"#)
             .await;
         assert!(c.closed_with_error().await.contains("resize"));
+        // Nor a side under 2.
+        let mut c = open(&h, small).await;
+        c.send(FrameType::Resize, br#"{"width":400,"height":1}"#)
+            .await;
+        assert!(c.closed_with_error().await.contains("at least 2"));
         h.stop().await;
+    }
+
+    #[tokio::test]
+    async fn screen_stream_lifts_the_fingers_it_left_pressed_when_it_ends() {
+        let h = Harness::start().await;
+        running(&h).await;
+        let mut c = open(&h, json!({ "max_width": 90, "max_height": 160 })).await;
+        c.screen().await;
+        // Pointer 1 goes down and moves; pointer 0 taps and lifts.
+        for (action, pointer, x) in [
+            ("down", 1, 0.25),
+            ("move", 1, 0.5),
+            ("down", 0, 0.75),
+            ("up", 0, 0.75),
+        ] {
+            c.input(
+                json!({ "type": "touch", "action": action, "pointer": pointer, "x": x, "y": 0.5 }),
+            )
+            .await;
+        }
+        inputs(&h, 4).await;
+        // The client goes mid-gesture: pointer 1 is lifted where it was.
+        c.send(FrameType::Close, b"{}").await;
+        let events = inputs(&h, 5).await;
+        assert_eq!(
+            events[4],
+            DeviceInput::Touch {
+                pointer: 1,
+                x: 360,
+                y: 640,
+                down: false
+            },
+            "{events:?}"
+        );
+        // Nothing else: the lifted finger isn't lifted again.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(h.backend.input_events().len(), 5);
+        h.stop().await;
+    }
+
+    /// A real emulator's frames usually end with an error status when it
+    /// stops: that is still the device stopping, `{}`, not a capture error.
+    #[tokio::test]
+    async fn screen_stream_ends_with_an_empty_close_when_the_device_stops_with_an_error() {
+        let h = Harness::start().await;
+        running(&h).await;
+        h.backend.fail_frames_on_stop();
+        let mut c = open(&h, json!({ "max_width": 90, "max_height": 160 })).await;
+        let (first, _) = c.screen().await;
+        c.ack(first.seq).await;
+        let mut other = h.client().await;
+        other.ok("device.stop", json!({ "device": "P" })).await;
+        for _ in 0..100 {
+            let f = c.frame().await.expect("a frame");
+            if f.ty == FrameType::Close {
+                assert_eq!(
+                    ClosePayload::parse(&f.payload).unwrap(),
+                    ClosePayload::default()
+                );
+                h.stop().await;
+                return;
+            }
+            let (header, _) = ScreenFrameHeader::decode(&f.payload).unwrap();
+            c.ack(header.seq).await;
+        }
+        panic!("the stream outlived its device");
     }
 
     #[tokio::test]

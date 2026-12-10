@@ -445,6 +445,11 @@ mod screen {
         assert_eq!((first.width, first.height), (100, 176));
         w.ack(first.seq).await.unwrap();
 
+        // A side under 2 is refused before it is sent: the stream goes on.
+        for (width, height) in [(0, 640), (360, 1)] {
+            let e = w.resize(width, height).await.unwrap_err();
+            assert_eq!(e.code, ErrorCode::Usage, "{e:?}");
+        }
         w.resize(360, 640).await.unwrap();
         for _ in 0..10 {
             let (header, _) = frame(&mut r).await;
@@ -850,5 +855,24 @@ mod remote {
             .await
             .unwrap_err();
         assert_eq!(e.code, ErrorCode::NotFound, "{e:?}");
+    }
+
+    /// A server built from a checkout before the release still says
+    /// 0.11.0: a refusal that isn't an older server's stays typed.
+    #[tokio::test]
+    async fn a_screen_not_found_from_a_server_saying_0_11_0_stays_typed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let refusal = json!({
+            "code": -32000,
+            "message": "no device named 'Pixl'",
+            "data": { "code": "not_found" },
+        });
+        let c = refusing_server(tmp.path(), "0.11.0", refusal).await;
+        let e = c
+            .open_screen(super::screen::open(None, None))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::NotFound, "{e:?}");
+        assert!(e.message.contains("no device named 'Pixl'"), "{e:?}");
     }
 }

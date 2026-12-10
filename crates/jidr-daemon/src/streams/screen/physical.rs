@@ -4,8 +4,9 @@
 //! by the daemon: each PNG is decoded, fitted into the stream's box and sent
 //! as JPEG like an emulator's frames, always upright (`screencap` already
 //! gives the screen as shown, so the quarter is 0). Input goes through the
-//! gesture rule to `physical.tap`, `physical.swipe`, `physical.key` and
-//! `physical.text`, called as any client's `physical.*` command.
+//! gesture rule to `physical.tap`, `physical.swipe` (a long press too: a
+//! swipe from the point to itself), `physical.key` and `physical.text`,
+//! called as any client's `physical.*` command.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -82,19 +83,20 @@ impl Phone {
     }
 
     /// The stream's input: gestures become `physical.*` commands, run one
-    /// after the other; a command that fails is logged and skipped.
+    /// after the other until the stream ends; a command that fails is logged
+    /// (its method and error code only: a `physical.text` error quotes the
+    /// typed text) and skipped.
     pub(super) fn input(&self, shown: watch::Receiver<Option<Shown>>) -> InputSink {
         let (sink, mut gestures) = gesture_sink(shown);
         let (serial, commands) = (self.serial.clone(), self.commands.clone());
         let ctx = CallCtx::new(self.daemon.clone());
         tokio::spawn(async move {
             let mut dropped = false;
-            while let Some(gesture) = gestures.recv().await {
-                let Some((method, params)) = command(&serial, gesture, &mut dropped) else {
-                    continue;
-                };
-                if let Err(e) = commands.call(&ctx, method, params).await {
-                    tracing::debug!(%serial, "{method} from a screen stream: {e}");
+            while let Some(gesture) = gestures.next().await {
+                for (method, params) in commands_for(&serial, gesture, &mut dropped) {
+                    if let Err(e) = commands.call(&ctx, method, params).await {
+                        tracing::debug!(%serial, code = %e.code, "{method} from a screen stream failed");
+                    }
                 }
             }
         });
@@ -102,13 +104,69 @@ impl Phone {
     }
 }
 
-/// The `physical.*` command that does `gesture` on phone `serial`, `None`
-/// when it does nothing there: a key with no Android equivalent, or text
-/// with nothing left once the characters `adb input text` can't type are
-/// dropped (logged the first time, `dropped`; GAPS RA-11).
-fn command(serial: &str, gesture: Gesture, dropped: &mut bool) -> Option<(&'static str, Value)> {
+/// The `physical.*` commands that do `gesture` on phone `serial`, in order;
+/// none when it does nothing there: a key with no Android equivalent, or
+/// text with nothing left once the characters `adb input text` can't type
+/// are dropped (logged the first time, `dropped`; GAPS RA-11). A newline or
+/// a tab in text is `physical.key` `enter` or `tab` between the
+/// `physical.text` chunks around it.
+fn commands_for(serial: &str, gesture: Gesture, dropped: &mut bool) -> Vec<(&'static str, Value)> {
+    let Gesture::Text(text) = gesture else {
+        return command(serial, gesture).into_iter().collect();
+    };
+    let mut out = Vec::new();
+    let mut chunk = String::new();
+    let mut lost = false;
+    let flush = |chunk: &mut String, out: &mut Vec<(&'static str, Value)>| {
+        if !chunk.is_empty() {
+            let text = std::mem::take(chunk);
+            out.push(("physical.text", json!({ "device": serial, "text": text })));
+        }
+    };
+    for c in text.chars() {
+        let key = match c {
+            '\n' => "enter",
+            '\t' => "tab",
+            c if c.is_ascii() && !c.is_ascii_control() => {
+                chunk.push(c);
+                continue;
+            }
+            _ => {
+                lost = true;
+                continue;
+            }
+        };
+        flush(&mut chunk, &mut out);
+        out.push(("physical.key", json!({ "device": serial, "key": key })));
+    }
+    flush(&mut chunk, &mut out);
+    if lost && !*dropped {
+        *dropped = true;
+        tracing::info!(
+            %serial,
+            "a phone's screen stream types printable ASCII, newlines and tabs only (adb input text): other characters are dropped"
+        );
+    }
+    out
+}
+
+/// The `physical.*` command that does a gesture other than text on phone
+/// `serial`, `None` for a key with no Android equivalent.
+fn command(serial: &str, gesture: Gesture) -> Option<(&'static str, Value)> {
     Some(match gesture {
         Gesture::Tap { x, y } => ("physical.tap", json!({ "device": serial, "x": x, "y": y })),
+        // A swipe that doesn't move: Android's long press.
+        Gesture::LongPress { x, y, duration_ms } => (
+            "physical.swipe",
+            json!({
+                "device": serial,
+                "x1": x,
+                "y1": y,
+                "x2": x,
+                "y2": y,
+                "duration_ms": duration_ms,
+            }),
+        ),
         Gesture::Swipe {
             x1,
             y1,
@@ -130,26 +188,7 @@ fn command(serial: &str, gesture: Gesture, dropped: &mut bool) -> Option<(&'stat
             "physical.key",
             json!({ "device": serial, "key": android_key(&key)? }),
         ),
-        Gesture::Text(text) => {
-            let typable: String = text
-                .chars()
-                .filter(|c| c.is_ascii() && !c.is_ascii_control())
-                .collect();
-            if typable.len() != text.len() && !*dropped {
-                *dropped = true;
-                tracing::info!(
-                    %serial,
-                    "a phone's screen stream types printable ASCII only (adb input text): other characters are dropped"
-                );
-            }
-            if typable.is_empty() {
-                return None;
-            }
-            (
-                "physical.text",
-                json!({ "device": serial, "text": typable }),
-            )
-        }
+        Gesture::Text(_) => return None,
     })
 }
 
@@ -172,12 +211,31 @@ fn android_key(key: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
 
+    /// The one command a gesture other than text becomes.
+    fn one(gesture: Gesture) -> Option<(&'static str, Value)> {
+        let mut dropped = false;
+        let mut all = commands_for("S1", gesture, &mut dropped);
+        assert!(all.len() <= 1, "{all:?}");
+        all.pop()
+    }
+
     #[test]
     fn screen_phone_gestures_become_physical_commands() {
-        let mut dropped = false;
         assert_eq!(
-            command("S1", Gesture::Tap { x: 5, y: 6 }, &mut dropped),
+            one(Gesture::Tap { x: 5, y: 6 }),
             Some(("physical.tap", json!({ "device": "S1", "x": 5, "y": 6 })))
+        );
+        // A long press is a swipe that doesn't move.
+        assert_eq!(
+            one(Gesture::LongPress {
+                x: 5,
+                y: 6,
+                duration_ms: 800
+            }),
+            Some((
+                "physical.swipe",
+                json!({ "device": "S1", "x1": 5, "y1": 6, "x2": 5, "y2": 6, "duration_ms": 800 })
+            ))
         );
         let swipe = Gesture::Swipe {
             x1: 1,
@@ -187,7 +245,7 @@ mod tests {
             duration_ms: 250,
         };
         assert_eq!(
-            command("S1", swipe, &mut dropped),
+            one(swipe),
             Some((
                 "physical.swipe",
                 json!({ "device": "S1", "x1": 1, "y1": 2, "x2": 3, "y2": 4, "duration_ms": 250 })
@@ -201,31 +259,44 @@ mod tests {
             ("Escape", "back"),
         ] {
             assert_eq!(
-                command("S1", Gesture::Key(w3c.into()), &mut dropped),
+                one(Gesture::Key(w3c.into())),
                 Some(("physical.key", json!({ "device": "S1", "key": android })))
             );
         }
-        assert_eq!(command("S1", Gesture::Key("F5".into()), &mut dropped), None);
-        assert_eq!(command("S1", Gesture::Key("a".into()), &mut dropped), None);
-        assert!(!dropped);
+        assert_eq!(one(Gesture::Key("F5".into())), None);
+        assert_eq!(one(Gesture::Key("a".into())), None);
     }
 
     #[test]
     fn screen_phone_text_keeps_printable_ascii() {
         let mut dropped = false;
+        let text = |text: &str| ("physical.text", json!({ "device": "S1", "text": text }));
         assert_eq!(
-            command("S1", Gesture::Text("hi there".into()), &mut dropped),
-            Some((
-                "physical.text",
-                json!({ "device": "S1", "text": "hi there" })
-            ))
+            commands_for("S1", Gesture::Text("hi there".into()), &mut dropped),
+            [text("hi there")]
         );
         assert!(!dropped);
         assert_eq!(
-            command("S1", Gesture::Text("café\n".into()), &mut dropped),
-            Some(("physical.text", json!({ "device": "S1", "text": "caf" })))
+            commands_for("S1", Gesture::Text("café".into()), &mut dropped),
+            [text("caf")]
         );
         assert!(dropped);
-        assert_eq!(command("S1", Gesture::Text("✓".into()), &mut dropped), None);
+        assert!(commands_for("S1", Gesture::Text("✓\r".into()), &mut dropped).is_empty());
+    }
+
+    #[test]
+    fn screen_phone_text_types_newlines_and_tabs_as_keys() {
+        let mut dropped = false;
+        let text = |text: &str| ("physical.text", json!({ "device": "S1", "text": text }));
+        let key = |key: &str| ("physical.key", json!({ "device": "S1", "key": key }));
+        assert_eq!(
+            commands_for("S1", Gesture::Text("user\tpass\n".into()), &mut dropped),
+            [text("user"), key("tab"), text("pass"), key("enter")]
+        );
+        assert_eq!(
+            commands_for("S1", Gesture::Text("\n\nok".into()), &mut dropped),
+            [key("enter"), key("enter"), text("ok")]
+        );
+        assert!(!dropped);
     }
 }

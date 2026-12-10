@@ -1,8 +1,10 @@
 //! Screen streams (D53) on a real emulator: 20 decodable JPEG frames at about
-//! 400 px with the device's aspect ratio, a rotation through adb showing in the
-//! frames' `quarter`, and a swipe down from the top through the stream pulling
-//! the notification shade (seen with `uiautomator dump`, not widgets commands:
-//! the emulator harness registers core providers only).
+//! 400 px with the device's aspect ratio while Settings scrolls (a still
+//! screen sends no new frames), a rotation through adb showing in the frames'
+//! `quarter`, a swipe down from the top through the stream pulling the
+//! notification shade (seen with `uiautomator dump`, not widgets commands:
+//! the emulator harness registers core providers only), and the device
+//! stopping closing the stream with `{}`.
 #![cfg(feature = "emulator")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -10,6 +12,8 @@ mod common;
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use common::emulator::{Emu, name};
@@ -24,6 +28,7 @@ use zune_jpeg::zune_core::bytestream::ZCursor;
 const BOX: u32 = 400;
 
 /// `adb -s <serial> ...` of the SDK the daemon uses.
+#[derive(Clone)]
 struct Adb {
     adb: PathBuf,
     serial: String,
@@ -58,6 +63,34 @@ impl Adb {
         } else {
             String::new()
         }
+    }
+}
+
+/// Swipes the screen up and down from another thread until dropped, so it
+/// keeps drawing new frames (`streamScreenshot` sends one only when the
+/// screen changes).
+struct Scroller(Arc<AtomicBool>);
+
+impl Scroller {
+    /// Scrolls a `width` x `height` screen.
+    fn start(adb: Adb, width: u64, height: u64) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let x = width / 2;
+        let (top, bottom) = (height * 3 / 10, height * 7 / 10);
+        std::thread::spawn(move || {
+            while !stopped.load(Ordering::Relaxed) {
+                adb.shell(&format!("input swipe {x} {bottom} {x} {top} 300"));
+                adb.shell(&format!("input swipe {x} {top} {x} {bottom} 300"));
+            }
+        });
+        Self(stop)
+    }
+}
+
+impl Drop for Scroller {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
     }
 }
 
@@ -218,16 +251,33 @@ async fn a_screen_stream_follows_rotation_and_a_swipe_pulls_the_shade() {
     let (mut screen, open) = Screen::open(&endpoint, &dev).await;
     let device_ratio = open["width"].as_f64().unwrap() / open["height"].as_f64().unwrap();
 
-    // 20 frames within 10 s, each a JPEG of the device's aspect ratio that
-    // fits the box (sides rounded to even numbers).
+    // The first frame comes at once, whatever the screen does; after it a
+    // frame comes only when the screen changes, so Settings scrolls while
+    // 20 more are counted within 30 s. Each is a JPEG of the device's aspect
+    // ratio that fits the box (sides rounded to even numbers).
+    let first = screen
+        .next(Duration::from_secs(10))
+        .await
+        .expect("no first frame within 10 s");
+    adb.shell("am start -a android.settings.SETTINGS");
+    let scroller = Scroller::start(
+        adb.clone(),
+        open["width"].as_u64().unwrap(),
+        open["height"].as_u64().unwrap(),
+    );
     let start = Instant::now();
-    let mut first_quarter = None;
-    for i in 0..20 {
-        let left = Duration::from_secs(10).saturating_sub(start.elapsed());
-        let (header, size) = screen
+    let mut frames = vec![first];
+    while frames.len() < 21 {
+        let left = Duration::from_secs(30).saturating_sub(start.elapsed());
+        let frame = screen
             .next(left)
             .await
-            .unwrap_or_else(|| panic!("only {i} frames in 10 s"));
+            .unwrap_or_else(|| panic!("only {} frames in 30 s of scrolling", frames.len() - 1));
+        frames.push(frame);
+    }
+    drop(scroller);
+    let mut first_quarter = None;
+    for (header, size) in frames {
         assert_eq!(size, (header.width.into(), header.height.into()));
         assert!(
             u32::from(header.width) <= BOX && u32::from(header.height) <= BOX,
@@ -297,8 +347,27 @@ async fn a_screen_stream_follows_rotation_and_a_swipe_pulls_the_shade() {
          (before: {before:?})"
     );
 
-    drop(screen);
+    // The device stopping ends the stream with `{}`, not a capture error,
+    // though its gRPC stream usually ends with an error status.
     c.ok("device.stop", json!({ "device": dev })).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let close = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let frame = tokio::time::timeout(left, read_frame(&mut screen.reader))
+            .await
+            .expect("a close frame within 30 s of device.stop")
+            .unwrap()
+            .expect("a close frame before the end of the stream");
+        if frame.ty == FrameType::Close {
+            break ClosePayload::parse(&frame.payload).unwrap();
+        }
+    };
+    assert_eq!(
+        close,
+        ClosePayload::default(),
+        "a stopped device closes with {{}}"
+    );
+    drop(screen);
     c.ok("device.delete", json!({ "device": dev })).await;
     h.stop().await;
 }

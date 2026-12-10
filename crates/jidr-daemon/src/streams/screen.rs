@@ -12,7 +12,9 @@
 //! touch's fractions of the frame as shown become panel pixels through the
 //! rotation of the newest frame sent ([`map_touch`]), keys and text pass as
 //! they are, and the wheel turns from the client's pixels into the
-//! emulator's units.
+//! emulator's units. A full input queue drops touch `move`s only, so the
+//! client's acks keep being read; the fingers a stream leaves pressed are
+//! lifted when it ends ([`Pressed`]).
 //!
 //! [`Source`] says where frames come from and where input goes: an
 //! emulator's [`Backend::screen_frames`] and [`Backend::screen_input`], or a
@@ -34,12 +36,13 @@ use jidr_core::Device;
 use jidr_core::provider::DaemonContext;
 use jidr_core::stream::{
     CODEC_JPEG, FLAG_KEYFRAME, Frame, FrameType, InputEvent, MAX_PAYLOAD, SCREEN_ACK_WINDOW,
-    SCREEN_HEADER_LEN, ScreenFrameHeader, ScreenResize, StreamOpenParams, TARGET_EMULATOR,
-    TARGET_PHYSICAL, TARGET_SIMULATOR, TouchAction, read_frame, write_frame,
+    SCREEN_HEADER_LEN, SCREEN_SIDE_MIN, ScreenFrameHeader, ScreenResize, StreamOpenParams,
+    TARGET_EMULATOR, TARGET_PHYSICAL, TARGET_SIMULATOR, TouchAction, read_frame, write_frame,
 };
 use jidr_core::{JidrError, JidrResult};
 use jpeg_encoder::{ColorType, Encoder};
 use tokio::io::AsyncRead;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_stream::{Stream, StreamExt};
@@ -69,6 +72,11 @@ const SCREEN_JPEG_QUALITY_STEP: u8 = 10;
 /// Emulator wheel units per pixel of a client's `wheel` event: a notch is
 /// about 40 pixels of scroll and 120 units (GAPS RA-18).
 const WHEEL_UNITS_PER_PIXEL: f32 = 3.0;
+/// How long a frame-stream error waits for the emulator to be seen stopped
+/// before it counts as a capture failure.
+const STOP_WAIT: Duration = Duration::from_secs(2);
+/// How long the lifts at a stream's end wait for room in the input queue.
+const LIFT_WAIT: Duration = Duration::from_secs(1);
 
 /// A raw frame and the device's size in pixels as it shows it: what a touch
 /// on it maps to.
@@ -98,6 +106,9 @@ enum Source {
         instance: InstanceInfo,
         /// Its panel's size, in its natural orientation.
         device: (u32, u32),
+        /// The daemon's state and the Jidr device's id: whether it stopped.
+        state: Arc<State>,
+        id: Uuid,
     },
     /// A USB phone, through adb and `physical.*`.
     Physical(Phone),
@@ -113,6 +124,7 @@ impl Source {
                 backend,
                 instance,
                 device,
+                ..
             } => {
                 let device = *device;
                 let frames = backend.screen_frames(instance, width, height).await?;
@@ -134,6 +146,39 @@ impl Source {
             } => backend.screen_input(instance).await,
             Self::Physical(phone) => Ok(phone.input(shown)),
             Self::Simulator(sim) => Ok(sim.input(shown)),
+        }
+    }
+
+    /// After an error from the frames: whether the device stopped rather
+    /// than its capture failing. An emulator's gRPC stream usually ends with
+    /// an error status when the emulator exits, not cleanly, so this is an
+    /// emulator the daemon no longer runs (`device.stop` and hibernation
+    /// forget the instance first) or whose process exited, within
+    /// [`STOP_WAIT`]. Phones and simulators retry their captures and never
+    /// end their frames with an error.
+    async fn stopped(&self) -> bool {
+        let Self::Emulator {
+            backend,
+            instance,
+            state,
+            id,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let deadline = Instant::now() + STOP_WAIT;
+        loop {
+            let forgotten = state
+                .instance(*id)
+                .is_none_or(|running| running.pid != instance.pid);
+            if forgotten || !backend.is_alive(instance).await {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 }
@@ -191,8 +236,10 @@ impl Daemon {
         };
         let capped = |cap: u32| fps.map_or(cap, |f| f.min(cap));
         for (name, side) in [("max_width", p.max_width), ("max_height", p.max_height)] {
-            if side == Some(0) {
-                return Err(JidrError::usage(format!("{name} must be at least 1")));
+            if side.is_some_and(|s| s < SCREEN_SIDE_MIN) {
+                return Err(JidrError::usage(format!(
+                    "{name} must be at least {SCREEN_SIDE_MIN}"
+                )));
             }
         }
         let (source, (width, height), device, fps) = match p.target.as_str() {
@@ -210,6 +257,8 @@ impl Daemon {
                     backend: self.state.backend.clone(),
                     instance,
                     device: size,
+                    state: self.state.clone(),
+                    id: device.id,
                 };
                 (source, size, Some(device.id), capped(SCREEN_FPS_MAX))
             }
@@ -325,6 +374,7 @@ pub(super) async fn serve<R: AsyncRead + Unpin>(
     // The newest frame the client has acknowledged (frames start at 1).
     let (acks, mut acked) = watch::channel(0u32);
     let (resize, mut resized) = watch::channel(size);
+    let mut pressed = Pressed::default();
     // Client to daemon: acks, resizes and input events.
     let up = async {
         loop {
@@ -341,20 +391,52 @@ pub(super) async fn serve<R: AsyncRead + Unpin>(
                             });
                         }
                         Ok(event) => {
+                            // A full queue (the device stalled) drops a
+                            // touch `move`, never another event, so acks
+                            // keep being read.
+                            let droppable = matches!(
+                                event,
+                                InputEvent::Touch {
+                                    action: TouchAction::Move,
+                                    ..
+                                }
+                            );
                             let (quarter, device) = match *shown.borrow() {
                                 Some(s) => (Some(s.quarter), s.device),
                                 None => (None, (0, 0)),
                             };
-                            if let Some(event) = device_input(event, quarter, device)
-                                && input.send(event).await.is_err()
-                            {
-                                return End::Failed("the device stopped taking input".into());
+                            let Some(event) = device_input(event, quarter, device) else {
+                                continue;
+                            };
+                            let touch =
+                                matches!(event, DeviceInput::Touch { .. }).then(|| event.clone());
+                            match input.try_send(event) {
+                                Ok(()) => {}
+                                Err(TrySendError::Full(_)) if droppable => {
+                                    tracing::debug!(
+                                        "dropped a touch move: the device's input queue is full"
+                                    );
+                                    continue;
+                                }
+                                Err(TrySendError::Full(event)) => {
+                                    if input.send(event).await.is_err() {
+                                        return End::Failed(
+                                            "the device stopped taking input".into(),
+                                        );
+                                    }
+                                }
+                                Err(TrySendError::Closed(_)) => {
+                                    return End::Failed("the device stopped taking input".into());
+                                }
+                            }
+                            if let Some(touch) = &touch {
+                                pressed.record(touch);
                             }
                         }
                         Err(e) => return End::Invalid(e),
                     },
                     FrameType::Resize => match frame.parse_json::<ScreenResize>() {
-                        Ok(r) if r.width > 0 && r.height > 0 => {
+                        Ok(r) if r.width >= SCREEN_SIDE_MIN && r.height >= SCREEN_SIDE_MIN => {
                             resize.send_if_modified(|s| {
                                 let changed = *s != (r.width, r.height);
                                 *s = (r.width, r.height);
@@ -362,9 +444,9 @@ pub(super) async fn serve<R: AsyncRead + Unpin>(
                             });
                         }
                         _ => {
-                            return End::Invalid(
-                                "a resize frame needs a width and a height above 0".into(),
-                            );
+                            return End::Invalid(format!(
+                                "a resize frame needs a width and a height of at least {SCREEN_SIDE_MIN}"
+                            ));
                         }
                     },
                     FrameType::Close => return End::Client,
@@ -405,7 +487,15 @@ pub(super) async fn serve<R: AsyncRead + Unpin>(
                 }
                 item = frames.next() => match item {
                     Some(Ok(frame)) => newest = Some((frame, Instant::now())),
-                    Some(Err(e)) => return End::Failed(e.message),
+                    // An emulator that stops usually ends its frames with
+                    // an error: that is still the device stopping.
+                    Some(Err(e)) => {
+                        return if source.stopped().await {
+                            End::Target(None)
+                        } else {
+                            End::Failed(e.message)
+                        };
+                    }
                     // The device stopped.
                     None => return End::Target(None),
                 },
@@ -451,8 +541,65 @@ pub(super) async fn serve<R: AsyncRead + Unpin>(
         }
     };
     let end = race(up, down, stop, closing).await;
+    // Only an emulator has live fingers: a phone's or a simulator's would
+    // become a gesture.
+    if matches!(source, Source::Emulator { .. }) {
+        lift(&input, &pressed).await;
+    }
     if let Some(end) = end {
         finish(end, writer).await;
+    }
+}
+
+/// The fingers a stream has pressed on an emulator, by pointer (0 to 9):
+/// where each one was last sent.
+#[derive(Debug, Default)]
+struct Pressed([Option<(i32, i32)>; 10]);
+
+impl Pressed {
+    /// Notes a touch sent to the device.
+    fn record(&mut self, input: &DeviceInput) {
+        if let DeviceInput::Touch {
+            pointer,
+            x,
+            y,
+            down,
+        } = *input
+            && let Some(slot) = self.0.get_mut(usize::from(pointer))
+        {
+            *slot = down.then_some((x, y));
+        }
+    }
+
+    /// A lift for each finger still pressed, where it is.
+    fn lifts(&self) -> Vec<DeviceInput> {
+        self.0
+            .iter()
+            .zip(0u8..)
+            .filter_map(|(at, pointer)| {
+                at.map(|(x, y)| DeviceInput::Touch {
+                    pointer,
+                    x,
+                    y,
+                    down: false,
+                })
+            })
+            .collect()
+    }
+}
+
+/// Lifts the fingers a stream that ended left pressed (a client gone
+/// mid-gesture), so they don't stay down until the emulator lets them go
+/// after 120 s. Each lift waits at most [`LIFT_WAIT`] for the input queue.
+async fn lift(input: &InputSink, pressed: &Pressed) {
+    for event in pressed.lifts() {
+        if !matches!(
+            tokio::time::timeout(LIFT_WAIT, input.send(event)).await,
+            Ok(Ok(()))
+        ) {
+            tracing::debug!("couldn't lift a finger a screen stream left pressed");
+            return;
+        }
     }
 }
 
@@ -740,6 +887,25 @@ mod tests {
         ] {
             assert_eq!(device_input(nothing, Some(0), (1, 1)), None);
         }
+    }
+
+    #[test]
+    fn screen_pressed_fingers_are_lifted_where_they_were_last_sent() {
+        let touch = |pointer, x, y, down| DeviceInput::Touch {
+            pointer,
+            x,
+            y,
+            down,
+        };
+        let mut p = Pressed::default();
+        p.record(&touch(0, 10, 20, true));
+        p.record(&touch(3, 5, 5, true));
+        p.record(&touch(3, 50, 60, true));
+        p.record(&touch(0, 11, 21, false));
+        p.record(&DeviceInput::Text("x".into()));
+        assert_eq!(p.lifts(), [touch(3, 50, 60, false)]);
+        p.record(&touch(3, 50, 60, false));
+        assert!(p.lifts().is_empty());
     }
 
     #[test]

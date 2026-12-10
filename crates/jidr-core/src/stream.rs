@@ -23,6 +23,9 @@ pub const SCREEN_HEADER_LEN: usize = 16;
 pub const CODEC_JPEG: &str = "jpeg";
 /// Frames a screen stream's daemon sends before the client acknowledges one.
 pub const SCREEN_ACK_WINDOW: u32 = 2;
+/// The smallest side a screen stream's `max_width`, `max_height` or resize
+/// may give: a JPEG's sides are even, so a smaller box would give no frame.
+pub const SCREEN_SIDE_MIN: u32 = 2;
 /// A screen stream's target: a Jidr emulator.
 pub const TARGET_EMULATOR: &str = "emulator";
 /// A screen stream's target: a USB phone, by adb serial.

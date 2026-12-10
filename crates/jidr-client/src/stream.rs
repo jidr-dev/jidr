@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use jidr_core::stream::{
     CODEC_JPEG, ClosePayload, Frame, FrameType, MAX_PAYLOAD, ResizePayload, SCREEN_HEADER_LEN,
-    ScreenResize, StreamOpenResult, read_frame, write_frame,
+    SCREEN_SIDE_MIN, ScreenResize, StreamOpenResult, read_frame, write_frame,
 };
 use jidr_core::{JidrError, JidrResult};
 use serde_json::json;
@@ -421,8 +421,15 @@ impl ScreenWriter {
         self.inner.input(&InputEvent::Ack { seq }).await
     }
 
-    /// Asks for frames of at most `width` x `height` from now on.
+    /// Asks for frames of at most `width` x `height` from now on. A side
+    /// under 2 is `usage` and sends nothing (the daemon would close the
+    /// stream for it).
     pub async fn resize(&mut self, width: u32, height: u32) -> JidrResult<()> {
+        if width < SCREEN_SIDE_MIN || height < SCREEN_SIDE_MIN {
+            return Err(JidrError::usage(format!(
+                "a screen's width and height must be at least {SCREEN_SIDE_MIN}, not {width}x{height}"
+            )));
+        }
         let payload = serde_json::to_vec(&ScreenResize { width, height })
             .map_err(|e| JidrError::unexpected(format!("encoding resize: {e}")))?;
         self.inner.send(FrameType::Resize, &payload).await

@@ -2,12 +2,14 @@
 //!
 //! The screen is `simctl io <udid> screenshot` in a loop, run by the daemon
 //! as a phone's `screencap` is ([`polled`]). Input goes through the gesture
-//! rule to `simulator.tap`, `simulator.swipe`, `simulator.key` and
-//! `simulator.text`, called as any client's `simulator.*` command: in
+//! rule to `simulator.tap` (with `duration_ms` for a long press),
+//! `simulator.swipe`, `simulator.key` and `simulator.text`, called as any
+//! client's `simulator.*` command: in
 //! screenshot pixels, through the XCTest runner, which the first of them
 //! builds (a minute or two). Gestures wait for it in the gesture rule's
-//! queue, and frames keep coming meanwhile. Like those commands, the stream
-//! is `sdk` off macOS.
+//! queue, and frames keep coming meanwhile; those still waiting when the
+//! stream ends are dropped. Like those commands, the stream is `sdk` off
+//! macOS.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -86,19 +88,21 @@ impl Simulator {
     }
 
     /// The stream's input: gestures become `simulator.*` commands, run one
-    /// after the other (the first may wait for the runner's build while
-    /// later gestures queue up); a command that fails is logged and skipped.
+    /// after the other until the stream ends (the first may wait for the
+    /// runner's build while later gestures queue up); a command that fails
+    /// is logged (its method and error code only, so no typed text) and
+    /// skipped.
     pub(super) fn input(&self, shown: watch::Receiver<Option<Shown>>) -> InputSink {
         let (sink, mut gestures) = gesture_sink(shown);
         let (udid, commands) = (self.udid.clone(), self.commands.clone());
         let ctx = CallCtx::new(self.daemon.clone());
         tokio::spawn(async move {
-            while let Some(gesture) = gestures.recv().await {
+            while let Some(gesture) = gestures.next().await {
                 let Some((method, params)) = command(&udid, gesture) else {
                     continue;
                 };
                 if let Err(e) = commands.call(&ctx, method, params).await {
-                    tracing::debug!(%udid, "{method} from a screen stream: {e}");
+                    tracing::debug!(%udid, code = %e.code, "{method} from a screen stream failed");
                 }
             }
         });
@@ -117,6 +121,10 @@ fn period(fps: u32) -> Duration {
 fn command(udid: &str, gesture: Gesture) -> Option<(&'static str, Value)> {
     Some(match gesture {
         Gesture::Tap { x, y } => ("simulator.tap", json!({ "device": udid, "x": x, "y": y })),
+        Gesture::LongPress { x, y, duration_ms } => (
+            "simulator.tap",
+            json!({ "device": udid, "x": x, "y": y, "duration_ms": duration_ms }),
+        ),
         Gesture::Swipe {
             x1,
             y1,
@@ -169,6 +177,20 @@ mod tests {
         assert_eq!(
             command(UDID, Gesture::Tap { x: 5, y: 6 }),
             Some(("simulator.tap", json!({ "device": UDID, "x": 5, "y": 6 })))
+        );
+        assert_eq!(
+            command(
+                UDID,
+                Gesture::LongPress {
+                    x: 5,
+                    y: 6,
+                    duration_ms: 700
+                }
+            ),
+            Some((
+                "simulator.tap",
+                json!({ "device": UDID, "x": 5, "y": 6, "duration_ms": 700 })
+            ))
         );
         let swipe = Gesture::Swipe {
             x1: 1,

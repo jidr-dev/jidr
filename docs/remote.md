@@ -246,7 +246,7 @@ The protocol details are under "TLS listener" in [control-protocol.md](control-p
 
 What is not there yet (the CLI and MCP only; no desktop app):
 
-- **No desktop app.** Jidr.app doesn't show remote hosts or their devices yet (phase 2, [#140](https://github.com/jidr-dev/jidr/issues/140)), so there is no remote player. The daemon already streams an emulator's screen as JPEG frames over a `stream.open` connection (`kind: "screen"`, see [Screen streams](control-protocol.md#screen-streams)); the app will use it.
+- **No desktop app.** Jidr.app doesn't show remote hosts or their devices yet (phase 2, [#140](https://github.com/jidr-dev/jidr/issues/140)), so there is no remote player. The daemon already streams a device's screen (an emulator, a USB phone or, on a Mac, an iOS simulator) as JPEG frames over a `stream.open` connection (`kind: "screen"`, see [Screen streams](control-protocol.md#screen-streams)); the app will use it.
 - **Interactive shells need a macOS or Linux client.** `jidr phone shell mini/<serial>` without a command opens a shell on the phone through a stream (raw terminal, window resizes, the shell's exit code); on a Windows client it is a usage error (exit 2), give it a command. `jidr device shell mini/<name>` (an emulator) works the same way through a `shell` stream; with a command (`jidr device shell mini/<name> echo hi`) it runs with no PTY and no stdin, like `phone shell … <command…>`, on every client. Neither interactive form runs inside `jidr shell`.
 - **Synced folders run in the foreground.** `jidr --host mini sync start Pixel ./dist` keeps running while it syncs and Ctrl-C stops it (a second Ctrl-C, or 10 seconds without an answer, quits at once; the server ends the sync when the connection closes); there is no `--no-wait`, and the sync ends when the connection is gone for good. After a dropped connection the sync starts again and keeps the server's copy, so files you deleted meanwhile are deleted on the device too. The server takes only names Windows could hold too: a name with `:`, `\`, `"<>|?*` or a control character, one ending in `.` or a space, or a Windows device name (`CON`, `NUL`, `AUX`, `COM1`, `LPT1`…, with any extension, so `aux.c` too) isn't synced (each change prints "Couldn't sync …"), though a local sync takes it. See [cli.md](cli.md#remote-hosts).
 - **adb forwarding is for emulators.** `jidr remote adb` reaches a running emulator's adb port, not its console or gRPC ports, and not a USB phone (use `jidr phone shell` for a phone).
@@ -280,7 +280,7 @@ cargo run -p jidr-client --example screen_probe -- --host mini --device Pixel --
 - `rtt_ms` is the median of 5 `daemon.status` calls, the link's round trip.
 - `closed` is the stream's close when it ended before the time was up.
 
-The gate passes at 20 fps or more at 400 px within 15 Mbit/s. A server older than screen streams answers `daemon_stale`.
+The gate passes at 20 fps or more at 400 px within 15 Mbit/s. A server older than screen streams answers `daemon_stale` ("needs jidr 0.12.0"), and only when it refuses the way such a server does (no `stream.open`, or `codecs` an unknown field). A server built from a checkout before v0.12.0 still says 0.11.0, but its other refusals, such as `not_found` for a mistyped `--device` or a stopped emulator, come back as they are. An emulator's screen that doesn't change sends no frames, so keep the app scrolling for the whole hold.
 
 ## What gate 0a measured
 
