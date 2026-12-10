@@ -64,6 +64,8 @@ jidr-client.workspace = true
 zune-jpeg.workspace = true
 # Real PNGs for a fake adb's `screencap` (#140, D53).
 png.workspace = true
+# Turns the emulator in the screen stream test the way `sensor.rotate` does (#140, D53).
+jidr-proto.workspace = true
 
 [lints]
 workspace = true

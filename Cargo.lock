@@ -3119,6 +3119,7 @@ dependencies = [
  "jidr-client",
  "jidr-core",
  "jidr-daemon",
+ "jidr-proto",
  "jidr-sdk",
  "jidr-simctl",
  "jidr-testkit",

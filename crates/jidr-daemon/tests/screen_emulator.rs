@@ -1,7 +1,7 @@
 //! Screen streams (D53) on a real emulator: 20 decodable JPEG frames at about
 //! 400 px with the device's aspect ratio while Settings scrolls (a still
-//! screen sends no new frames), a rotation through adb showing in the frames'
-//! `quarter`, a swipe down from the top through the stream pulling the
+//! screen sends no new frames), the emulator turned through gRPC (as
+//! `sensor.rotate` does) showing in the frames' `quarter`, a swipe down from the top through the stream pulling the
 //! notification shade (seen with `uiautomator dump`, not widgets commands:
 //! the emulator harness registers core providers only), and the device
 //! stopping closing the stream with `{}`.
@@ -18,9 +18,14 @@ use std::time::{Duration, Instant};
 
 use common::emulator::{Emu, name};
 use jidr_client::transport::{Reader, Writer, connect};
-use jidr_core::stream::{ClosePayload, FrameType, ScreenFrameHeader, read_frame, write_frame};
+use jidr_core::stream::{
+    ClosePayload, Frame, FrameType, ScreenFrameHeader, read_frame, write_frame,
+};
+use jidr_proto::Controller;
+use jidr_proto::control as pb;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::bytestream::ZCursor;
 
@@ -94,13 +99,33 @@ impl Drop for Scroller {
     }
 }
 
-/// Puts the screen back to the natural rotation however the test ends.
-struct RestoreRotation<'a>(&'a Adb);
+/// Turns the emulator itself the way `sensor.rotate` does: gRPC
+/// `setPhysicalModel` on the rotation, `degrees` counter-clockwise about z.
+/// The frames' `quarter` follows this, not the guest's own rotation setting.
+async fn rotate(grpc: &mut Controller, degrees: f32) -> Result<(), String> {
+    grpc.set_physical_model(pb::PhysicalModelValue {
+        target: pb::physical_model_value::PhysicalType::Rotation as i32,
+        value: Some(pb::ParameterValue {
+            data: vec![0.0, 0.0, degrees],
+        }),
+        ..Default::default()
+    })
+    .await
+    .map(|_| ())
+    .map_err(|s| format!("setPhysicalModel {degrees}°: {s}"))
+}
 
-impl Drop for RestoreRotation<'_> {
+/// Turns the emulator back upright however the test ends (best effort).
+struct RestoreRotation(Controller);
+
+impl Drop for RestoreRotation {
     fn drop(&mut self) {
-        self.0.shell("settings put system user_rotation 0");
-        self.0.shell("settings put system accelerometer_rotation 0");
+        let mut grpc = self.0.clone();
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                let _ = tokio::time::timeout(Duration::from_secs(5), rotate(&mut grpc, 0.0)).await;
+            });
+        });
     }
 }
 
@@ -129,59 +154,88 @@ fn shade_nodes(dump: &str) -> Vec<&'static str> {
 }
 
 /// One screen stream, read the way a client does: every data frame is
-/// acknowledged right after it is read.
+/// acknowledged right after it is read. A task reads the frames into a
+/// channel, so a wait that times out never drops half a frame
+/// (`read_frame` is not cancel-safe).
 struct Screen {
-    reader: BufReader<Reader>,
+    frames: mpsc::UnboundedReceiver<std::io::Result<Option<Frame>>>,
     writer: Writer,
+}
+
+/// One request on a connection that has not opened a stream yet, and its answer.
+async fn call(
+    reader: &mut BufReader<Reader>,
+    writer: &mut Writer,
+    id: u64,
+    method: &str,
+    params: Value,
+) -> Value {
+    let req = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+    writer
+        .write_all(format!("{req}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(30), reader.read_line(&mut line))
+        .await
+        .expect("an answer line")
+        .unwrap();
+    serde_json::from_str(&line).unwrap()
 }
 
 impl Screen {
     async fn open(endpoint: &jidr_core::Endpoint, device: &str) -> (Self, Value) {
-        let (r, writer) = connect(endpoint).await.unwrap();
-        let mut s = Self {
-            reader: BufReader::new(r),
-            writer,
-        };
-        let hello = s
-            .call(
-                1,
-                "hello",
-                json!({ "version": jidr_daemon::VERSION, "client": "test" }),
-            )
-            .await;
+        let (r, mut writer) = connect(endpoint).await.unwrap();
+        let mut reader = BufReader::new(r);
+        let hello = call(
+            &mut reader,
+            &mut writer,
+            1,
+            "hello",
+            json!({ "version": jidr_daemon::VERSION, "client": "test" }),
+        )
+        .await;
         assert!(hello.get("result").is_some(), "{hello}");
-        let open = s
-            .call(
-                2,
-                "stream.open",
-                json!({
-                    "kind": "screen",
-                    "target": "emulator",
-                    "device": device,
-                    "max_width": BOX,
-                    "max_height": BOX,
-                }),
-            )
-            .await;
+        let open = call(
+            &mut reader,
+            &mut writer,
+            2,
+            "stream.open",
+            json!({
+                "kind": "screen",
+                "target": "emulator",
+                "device": device,
+                "max_width": BOX,
+                "max_height": BOX,
+            }),
+        )
+        .await;
         let result = open
             .get("result")
             .unwrap_or_else(|| panic!("stream.open failed: {open}"))
             .clone();
-        (s, result)
+        // The reader keeps whatever it buffered past the answer line.
+        let (tx, frames) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            loop {
+                let frame = read_frame(&mut reader).await;
+                let more = matches!(frame, Ok(Some(_)));
+                if tx.send(frame).is_err() || !more {
+                    break;
+                }
+            }
+        });
+        (Self { frames, writer }, result)
     }
 
-    async fn call(&mut self, id: u64, method: &str, params: Value) -> Value {
-        let req = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        self.writer
-            .write_all(format!("{req}\n").as_bytes())
+    /// The next frame of any type, not acknowledged; `None` when none comes
+    /// within `wait`.
+    async fn frame(&mut self, wait: Duration) -> Option<Frame> {
+        let frame = tokio::time::timeout(wait, self.frames.recv())
             .await
-            .unwrap();
-        let mut line = String::new();
-        tokio::time::timeout(Duration::from_secs(30), self.reader.read_line(&mut line))
-            .await
-            .expect("an answer line")
-            .unwrap();
-        serde_json::from_str(&line).unwrap()
+            .ok()?
+            .expect("the frame reader stopped");
+        Some(frame.unwrap().expect("the stream ended"))
     }
 
     async fn input(&mut self, event: Value) {
@@ -197,11 +251,7 @@ impl Screen {
     /// The next frame's header and the size its JPEG decodes to, acknowledged;
     /// `None` when none comes within `wait`.
     async fn next(&mut self, wait: Duration) -> Option<(ScreenFrameHeader, (usize, usize))> {
-        let frame = tokio::time::timeout(wait, read_frame(&mut self.reader))
-            .await
-            .ok()?
-            .unwrap()
-            .expect("the stream ended");
+        let frame = self.frame(wait).await?;
         assert_eq!(
             frame.ty,
             FrameType::Data,
@@ -215,6 +265,22 @@ impl Screen {
         self.input(json!({ "type": "ack", "seq": header.seq }))
             .await;
         Some((header, size))
+    }
+
+    /// Reads and acknowledges frames until one is turned `quarter`, for at
+    /// most `wait`; the last frame's quarter, `None` when none came.
+    async fn wait_quarter(&mut self, quarter: u8, wait: Duration) -> Option<u8> {
+        let end = Instant::now() + wait;
+        let mut seen = None;
+        while seen != Some(quarter) {
+            let Some(left) = end.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if let Some((header, _)) = self.next(left).await {
+                seen = Some(header.quarter);
+            }
+        }
+        seen
     }
 
     /// Reads and acknowledges frames for `ms` milliseconds.
@@ -243,9 +309,16 @@ async fn a_screen_stream_follows_rotation_and_a_swipe_pulls_the_shade() {
         adb: PathBuf::from(info["adb_path"].as_str().unwrap()),
         serial: info["adb_serial"].as_str().unwrap().to_string(),
     };
+    // The guest stays portrait whichever way the emulator is turned, so the
+    // scroller's swipes stay on the screen.
     adb.shell("settings put system accelerometer_rotation 0");
     adb.shell("settings put system user_rotation 0");
-    let _restore = RestoreRotation(&adb);
+    let (mut grpc, _) = jidr_backend::grpc::connect_port(
+        u16::try_from(info["grpc_port"].as_u64().unwrap()).unwrap(),
+        info["grpc_token"].as_str().unwrap(),
+    )
+    .await
+    .unwrap();
 
     let endpoint = h.paths.endpoint();
     let (mut screen, open) = Screen::open(&endpoint, &dev).await;
@@ -276,7 +349,6 @@ async fn a_screen_stream_follows_rotation_and_a_swipe_pulls_the_shade() {
         frames.push(frame);
     }
     drop(scroller);
-    let mut first_quarter = None;
     for (header, size) in frames {
         assert_eq!(size, (header.width.into(), header.height.into()));
         assert!(
@@ -288,33 +360,33 @@ async fn a_screen_stream_follows_rotation_and_a_swipe_pulls_the_shade() {
             (ratio - device_ratio).abs() < 0.02,
             "frame {ratio} vs device {device_ratio}: {header:?}"
         );
-        first_quarter.get_or_insert(header.quarter);
     }
-    let first_quarter = first_quarter.unwrap();
 
-    // A rotation through adb shows in a later frame's header.
-    adb.shell("settings put system user_rotation 1");
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let mut quarter = first_quarter;
-    while quarter == first_quarter && Instant::now() < deadline {
-        if let Some((header, _)) = screen.next(Duration::from_secs(2)).await {
-            quarter = header.quarter;
-        }
-    }
-    assert_ne!(
-        quarter, first_quarter,
-        "no frame changed its quarter from {first_quarter} within 20 s of the rotation"
+    // The emulator turned 90° counter-clockwise shows as quarter 1 in a later
+    // frame's header (Settings scrolls on, so frames keep coming), and turned
+    // back as quarter 0.
+    let restore = RestoreRotation(grpc.clone());
+    let scroller = Scroller::start(
+        adb.clone(),
+        open["width"].as_u64().unwrap(),
+        open["height"].as_u64().unwrap(),
     );
-    drop(_restore);
-    adb.shell("settings put system user_rotation 0");
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while quarter != first_quarter && Instant::now() < deadline {
-        if let Some((header, _)) = screen.next(Duration::from_secs(2)).await {
-            quarter = header.quarter;
-        }
-    }
-    assert_eq!(quarter, first_quarter, "the screen did not turn back");
-    let _restore = RestoreRotation(&adb);
+    rotate(&mut grpc, 90.0).await.unwrap();
+    let seen = screen.wait_quarter(1, Duration::from_secs(20)).await;
+    assert_eq!(
+        seen,
+        Some(1),
+        "no frame turned a quarter counter-clockwise within 20 s of turning the emulator 90°"
+    );
+    rotate(&mut grpc, 0.0).await.unwrap();
+    let seen = screen.wait_quarter(0, Duration::from_secs(20)).await;
+    assert_eq!(
+        seen,
+        Some(0),
+        "no frame turned back upright within 20 s of turning the emulator back"
+    );
+    drop(scroller);
+    drop(restore);
 
     // Swipe down from the top centre through the stream.
     adb.shell("input keyevent KEYCODE_HOME");
@@ -353,11 +425,10 @@ async fn a_screen_stream_follows_rotation_and_a_swipe_pulls_the_shade() {
     let deadline = Instant::now() + Duration::from_secs(30);
     let close = loop {
         let left = deadline.saturating_duration_since(Instant::now());
-        let frame = tokio::time::timeout(left, read_frame(&mut screen.reader))
+        let frame = screen
+            .frame(left)
             .await
-            .expect("a close frame within 30 s of device.stop")
-            .unwrap()
-            .expect("a close frame before the end of the stream");
+            .expect("a close frame within 30 s of device.stop");
         if frame.ty == FrameType::Close {
             break ClosePayload::parse(&frame.payload).unwrap();
         }

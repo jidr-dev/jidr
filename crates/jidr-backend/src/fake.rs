@@ -231,7 +231,8 @@ fn test_pattern(width: u32, height: u32, quarter: u8, counter: u32) -> RawFrame 
             ]);
         }
     }
-    for (pixel, byte) in rgba.chunks_exact_mut(4).zip(counter.to_be_bytes()) {
+    let (pixels, _) = rgba.as_chunks_mut::<4>();
+    for (pixel, byte) in pixels.iter_mut().zip(counter.to_be_bytes()) {
         pixel[..3].fill(byte);
     }
     RawFrame {
