@@ -1238,6 +1238,10 @@ msgid "jidr {} · protocol {}"
 msgstr ""
 
 #: src/settings/hosts.rs
+msgid "{}, {}"
+msgstr ""
+
+#: src/settings/hosts.rs
 msgid "{} running"
 msgstr ""
 
@@ -1904,7 +1908,7 @@ msgid "Session"
 msgstr ""
 
 #: ui/launcher.slint
-msgid "To save a base on {}, run jidr --host {} base create"
+msgid "To save a base on {}, run jidr --host {} base create <device> <name>"
 msgstr ""
 
 #: ui/launcher.slint
@@ -1988,7 +1992,7 @@ msgid "Plug in a phone with USB debugging on."
 msgstr ""
 
 #: ui/phones.slint
-msgid "Logcat and Shell open on this computer only. In a terminal, run jidr phone shell {}"
+msgid "Logcat and Shell open on this computer only. In a terminal, run jidr phone logcat {} or jidr phone shell {} <command>"
 msgstr ""
 
 #: ui/phones.slint ui/simulators.slint
@@ -2468,7 +2472,7 @@ msgid "Open Settings"
 msgstr ""
 
 #: ui/shell.slint
-msgid "To create a device on {}, run jidr --host {} device create"
+msgid "To create a device on {}, run jidr --host {} device create <name> --image <api>"
 msgstr ""
 
 #: ui/shell.slint

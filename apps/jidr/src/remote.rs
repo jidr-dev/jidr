@@ -2,7 +2,7 @@
 //! host a command runs on (`--host`, `JIDR_HOST`, or `host/device`).
 
 use jidr_client::Client;
-use jidr_client::hosts::Hosts;
+use jidr_client::hosts::{Hosts, transport};
 use jidr_client::probe::probe_host;
 use jidr_client::resolve::Resolved;
 use jidr_core::{ErrorCode, JidrError, JidrPaths, JidrResult};
@@ -226,15 +226,6 @@ fn not_paired_message(mut e: JidrError, host: &str) -> JidrError {
         );
     }
     e
-}
-
-/// `ssh` or `tls`: how a saved host is reached.
-fn transport(url: &str) -> &'static str {
-    if url.starts_with("jidr://") {
-        "tls"
-    } else {
-        "ssh"
-    }
 }
 
 /// A saved host's JSON with its `transport` added.

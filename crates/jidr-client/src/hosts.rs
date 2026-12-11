@@ -36,6 +36,15 @@ impl Host {
     }
 }
 
+/// `ssh` or `tls`: how a saved host with this URL is reached.
+pub fn transport(url: &str) -> &'static str {
+    if url.starts_with("jidr://") {
+        "tls"
+    } else {
+        "ssh"
+    }
+}
+
 /// The port of a `jidr://` URL that names none: the TLS listener's default.
 pub const DEFAULT_TLS_PORT: u16 = 7444;
 

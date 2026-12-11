@@ -344,7 +344,7 @@ export component DeviceDetail inherits Rectangle {
         if device.can-base && root.host-name != "": InfoTip {
             x: Theme.rtl ? px : px + cw - self.width;
             y: 471px;
-            text: @tr("To save a base on {}, run jidr --host {} base create", root.host-name, root.host-name);
+            text: @tr("To save a base on {}, run jidr --host {} base create <device> <name>", root.host-name, root.host-name);
         }
         if device.can-base && root.host-name == "": Button {
             x: Theme.rtl ? px : px + cw - self.width;

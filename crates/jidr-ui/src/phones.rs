@@ -357,8 +357,12 @@ fn action(ctx: &Rc<Ctx>, a: &str) {
             }
         }
         "pull" => pull(ctx, &serial),
-        "logcat" => in_terminal(ctx, &b, &serial, "logcat -v color"),
-        "shell" => in_terminal(ctx, &b, &serial, "shell"),
+        // A terminal here runs the `adb` path the phone's host answers:
+        // only this machine's phones (the view hides them on a saved host).
+        "logcat" if crate::app::screen_here(b.host()) => {
+            in_terminal(ctx, &b, &serial, "logcat -v color");
+        }
+        "shell" if crate::app::screen_here(b.host()) => in_terminal(ctx, &b, &serial, "shell"),
         "reboot" => {
             let c2 = ctx.clone();
             crate::launcher::confirm(

@@ -699,45 +699,76 @@ fn install_apk(ctx: &Rc<Ctx>, id: Uuid, apk: PathBuf, reinstall: bool) {
     });
     let w2 = w.clone();
     ctx.bridges.handle().spawn(async move {
-        let call = |method: &'static str, params: serde_json::Value| {
-            let b = b.clone();
-            async move {
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                b.call(method, params, move |r| {
-                    let _ = tx.send(r);
-                });
-                rx.await
-                    .unwrap_or_else(|_| Err(jidr_core::JidrError::unexpected("cancelled")))
-            }
-        };
-        if reinstall {
-            let pkg = call("app.inspect", json!({ "apk": apk })).await;
-            if let Ok(v) = pkg
-                && let Some(p) = v.get("package").and_then(|p| p.as_str())
-            {
-                let _ = call("app.uninstall", json!({ "device": id, "package": p })).await;
-            }
-        }
-        let r = call(
-            "file.install",
-            json!({ "device": id, "apk": apk, "replace": true }),
-        )
-        .await;
-        let r = match r {
-            Ok(_) => match call("app.launch", json!({ "device": id, "apk": apk })).await {
-                Ok(_) => {
-                    toast(&w2, tr!("Installed and opened {}", name));
-                    Ok(())
+        let r = if b.is_remote() {
+            // A saved host gets the APK once, for every step (D53).
+            let params = json!({ "device": id, "apk": apk, "replace": true });
+            match b.upload("file.install", params).await {
+                Ok(up) => {
+                    let apk = up.params()["apk"].clone();
+                    let up_ref = &up;
+                    let r = install_steps(|m, p| up_ref.call(m, p), id, apk, reinstall).await;
+                    up.done().await;
+                    r
                 }
-                Err(_) => {
-                    toast(&w2, tr!("Installed {}", name));
-                    Ok(())
+                Err(e) => Err(e),
+            }
+        } else {
+            let call = |method: &'static str, params: serde_json::Value| {
+                let b = b.clone();
+                async move {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    b.call(method, params, move |r| {
+                        let _ = tx.send(r);
+                    });
+                    rx.await
+                        .unwrap_or_else(|_| Err(jidr_core::JidrError::unexpected("cancelled")))
                 }
-            },
-            Err(e) => Err(e),
+            };
+            install_steps(call, id, json!(apk), reinstall).await
         };
+        let r = r.map(|opened| {
+            toast(
+                &w2,
+                if opened {
+                    tr!("Installed and opened {}", name)
+                } else {
+                    tr!("Installed {}", name)
+                },
+            );
+        });
         crate::app::fire(token, r);
     });
+}
+
+/// Installs `apk` on the device `id` through `call` (uninstalling the app
+/// first on a `reinstall`), then opens it; `Ok(false)` when it installed but
+/// didn't open.
+async fn install_steps<F, Fut>(
+    call: F,
+    id: Uuid,
+    apk: serde_json::Value,
+    reinstall: bool,
+) -> jidr_core::JidrResult<bool>
+where
+    F: Fn(&'static str, serde_json::Value) -> Fut,
+    Fut: std::future::Future<Output = jidr_core::JidrResult<serde_json::Value>>,
+{
+    if reinstall {
+        let pkg = call("app.inspect", json!({ "apk": apk })).await;
+        if let Ok(v) = pkg
+            && let Some(p) = v.get("package").and_then(|p| p.as_str())
+        {
+            let _ = call("app.uninstall", json!({ "device": id, "package": p })).await;
+        }
+    }
+    call(
+        "file.install",
+        json!({ "device": id, "apk": apk, "replace": true }),
+    )
+    .await?;
+    Ok(call("app.launch", json!({ "device": id, "apk": apk }))
+        .await
+        .is_ok())
 }
 
 /// Dev hooks for the Phase 7c check (`JIDR_PLAYER_BENCH`, `JIDR_PLAYER_DROP`).

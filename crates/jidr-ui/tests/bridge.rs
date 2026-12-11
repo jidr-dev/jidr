@@ -554,6 +554,118 @@ mod remote {
         rt.block_on(mini.stop());
     }
 
+    /// Code review P2-1: an APK dropped on a saved host's device goes up
+    /// once for every step (`app.inspect`, `file.install`, `app.launch`):
+    /// `upload` moves it, each `call` sends the server's path, and `done`
+    /// removes it.
+    #[test]
+    fn an_upload_serves_several_calls_and_is_removed_when_done() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mini_root = tmp.path().join("mini");
+        let Endpoint::Unix(socket) = JidrPaths::under(mini_root.join("j")).endpoint() else {
+            panic!("a Unix socket");
+        };
+        let ssh = install_ssh(
+            &tmp.path().join("bin"),
+            &socket,
+            &tmp.path().join("stop-mini"),
+            false,
+        );
+        // SAFETY: no other thread runs yet; see the file's note.
+        unsafe { std::env::set_var("JIDR_SSH", &ssh) };
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let local = rt
+            .block_on(TestDaemon::start(&tmp.path().join("local")))
+            .unwrap();
+        let mini = rt.block_on(TestDaemon::start(&mini_root)).unwrap();
+        rt.block_on(async {
+            let c = Client::connect(&mini.paths.endpoint(), "test")
+                .await
+                .unwrap();
+            c.call("device.create", json!({"name": "P", "image": "35"}))
+                .await
+                .unwrap();
+            c.run("device.start", json!({"device": "P"}), |_| {})
+                .await
+                .unwrap();
+        });
+        let adb = Arc::new(Adb::default());
+        let seen = adb.clone();
+        install_fake_fn(
+            &mini.studio.join("platform-tools"),
+            "adb",
+            move |call, reply| {
+                seen.calls.lock().unwrap().push(call.line());
+                reply.out("Success\n");
+                0
+            },
+        )
+        .unwrap();
+        let mut hosts = Hosts::default();
+        hosts.add("mini", &format!("ssh://{MINI}")).unwrap();
+        hosts.save(&local.paths).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let bridges = Bridges::new(local.paths.clone(), move |u| {
+            let _ = tx.send(u);
+        })
+        .unwrap();
+        bridges.connect_with(no_spawn());
+        let mut rx = Waiter {
+            rx,
+            backlog: Vec::new(),
+        };
+        rx.wait(
+            "mini's data",
+            |u| matches!(u, Update::Data(h, d) if is_mini(h) && d.devices.len() == 1),
+        );
+
+        let apk = tmp.path().join("app.apk");
+        std::fs::write(&apk, b"an apk").unwrap();
+        let b = bridges.get(&HostKey::Remote("mini".into())).unwrap();
+        assert!(b.is_remote());
+        let inside = mini.paths.transfers_dir();
+        let count = || std::fs::read_dir(&inside).map_or(0, |d| d.count());
+        // On the bridges' runtime, as the app's drop handler runs it.
+        let io = bridges.handle();
+        let up = io
+            .block_on(b.upload(
+                "file.install",
+                json!({"device": "P", "apk": apk, "replace": true}),
+            ))
+            .unwrap();
+        let server = up.params()["apk"].as_str().unwrap().to_owned();
+        assert!(server.starts_with(&*inside.to_string_lossy()), "{server}");
+        for _ in 0..2 {
+            io.block_on(up.call(
+                "file.install",
+                json!({"device": "P", "apk": server, "replace": true}),
+            ))
+            .unwrap();
+        }
+        assert_eq!(count(), 1, "one upload for both installs");
+
+        let log = adb.calls.lock().unwrap().join("\n");
+        let installs: Vec<&str> = log
+            .lines()
+            .filter(|l| l.split_whitespace().any(|w| w == "install"))
+            .collect();
+        assert_eq!(installs.len(), 2, "{log}");
+        assert!(
+            installs.iter().all(|l| l.contains(&server)),
+            "both name the same server path: {log}"
+        );
+        assert!(!log.contains(&*apk.to_string_lossy()), "{log}");
+
+        io.block_on(up.done());
+        assert_eq!(count(), 0, "the upload is removed when done");
+
+        drop(bridges);
+        rt.block_on(local.stop());
+        rt.block_on(mini.stop());
+    }
+
     /// RB6: a command with an `out` path, sent through a saved host's
     /// bridge with a path on this machine (as the app's pulls, screenshots
     /// and recordings are), writes the file at that path here; the server

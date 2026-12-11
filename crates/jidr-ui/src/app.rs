@@ -117,6 +117,14 @@ impl State {
         self.active.and_then(|i| self.tabs.get(i))
     }
 
+    /// Keeps the tabs `keep` says yes to; the active tab stays active if it
+    /// is kept (wherever it moved), else none is.
+    pub fn retain_tabs(&mut self, keep: impl FnMut(&(HostKey, Uuid)) -> bool) {
+        let active = self.active_tab().cloned();
+        self.tabs.retain(keep);
+        self.active = active.and_then(|k| self.tabs.iter().position(|t| *t == k));
+    }
+
     /// Every host the sidebar knows, in its order: this machine, then saved
     /// hosts by name, including one that hasn't loaded yet (connecting or
     /// unreachable, so it has no devices in the flat index).
@@ -548,10 +556,7 @@ pub fn apply_data(app: &AppWindow, host: HostKey, data: Data) {
     let state = state();
     let mut st = state.borrow_mut();
     let ids: HashSet<Uuid> = data.devices.iter().map(|d| d.device.id).collect();
-    st.tabs.retain(|(h, t)| *h != host || ids.contains(t));
-    if st.active.is_some_and(|a| a >= st.tabs.len()) {
-        st.active = None;
-    }
+    st.retain_tabs(|(h, t)| *h != host || ids.contains(t));
     st.data.insert(host, data);
     render(app, &st);
     drop(st);
@@ -674,9 +679,7 @@ pub fn forget_host(ctx: &Rc<Ctx>, host: &HostKey) {
         st.data.remove(host);
         st.conn.remove(host);
         st.collapsed.remove(host);
-        let active = st.active_tab().cloned();
-        st.tabs.retain(|(h, _)| h != host);
-        st.active = active.and_then(|k| st.tabs.iter().position(|t| *t == k));
+        st.retain_tabs(|(h, _)| h != host);
         if st.selected.as_ref().is_some_and(|(h, _)| h == host) {
             st.selected = None;
         }
@@ -796,6 +799,25 @@ pub(crate) mod tests {
     use jidr_core::RootMode;
     use slint::Model;
     use slint::platform::{Key, PointerEventButton, WindowEvent};
+
+    /// Regression: pruning one host's closed devices kept the active index,
+    /// so the active tab jumped to another host's tab (code review P3-2).
+    #[test]
+    fn pruning_a_hosts_tabs_keeps_the_active_tab_of_another_host() {
+        let mini = HostKey::Remote("mini".into());
+        let (a, b, c) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+        let mut st = State {
+            tabs: vec![(mini.clone(), a), (HostKey::Local, b), (HostKey::Local, c)],
+            active: Some(1),
+            ..State::default()
+        };
+        st.retain_tabs(|(h, _)| *h != mini);
+        assert_eq!(st.active_tab(), Some(&(HostKey::Local, b)));
+        // The active tab itself closed: none is active.
+        st.retain_tabs(|(_, t)| *t != b);
+        assert_eq!(st.tabs, vec![(HostKey::Local, c)]);
+        assert_eq!(st.active, None);
+    }
 
     #[test]
     fn a_new_full_root_device_starts_its_setup_when_the_list_brings_it_in() {

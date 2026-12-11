@@ -5,10 +5,10 @@ Jidr can run its devices on another Mac or Linux machine and drive them from thi
 ## How it works
 
 ```
-laptop: jidr (CLI) or jidr mcp  --ssh-->  server: jidr daemon dial  -->  jidr daemon --server  -->  emulators, simulators
+laptop: jidr (CLI), the app or jidr mcp  --ssh-->  server: jidr daemon dial  -->  jidr daemon --server  -->  emulators, simulators
 ```
 
-The server runs one Jidr daemon that owns its devices. Your laptop never talks to a port on the server: the CLI and `jidr mcp` start `ssh <host> jidr daemon dial`, which bridges the SSH session to the daemon's socket, and the same JSON-RPC protocol the local CLI uses runs over it. Authentication is your own `ssh` key; nothing listens for strangers. (A server can also listen for paired clients over TLS instead: see [Without SSH](#without-ssh-the-tls-listener).) A remote connection is confined to the server's transfers folder, and files named on the command line (an APK, a screenshot path) are copied for you. The Jidr app lists saved hosts and their devices too (see [In the app](#in-the-app)).
+The server runs one Jidr daemon that owns its devices. Your laptop never talks to a port on the server: the CLI, the app and `jidr mcp` start `ssh <host> jidr daemon dial`, which bridges the SSH session to the daemon's socket, and the same JSON-RPC protocol the local CLI uses runs over it. Authentication is your own `ssh` key; nothing listens for strangers. (A server can also listen for paired clients over TLS instead: see [Without SSH](#without-ssh-the-tls-listener).) A remote connection is confined to the server's transfers folder, and files named on the command line (an APK, a screenshot path) are copied for you. The Jidr app lists saved hosts and their devices too (see [In the app](#in-the-app)).
 
 ## Prerequisites
 
@@ -168,7 +168,7 @@ An agent doesn't have to pick the host. `hosts_list` shows this machine and ever
 
 ## In the app
 
-Jidr.app connects to every saved host in the background when it starts, and the sidebar shows one section per host under its name, state and RAM budget ("mac-mini · connected · 3 of 12 GB"), this machine first. With no saved host the sidebar looks as it always did.
+The Jidr app connects to every saved host in the background when it starts, and the sidebar shows one section per host under its name, state and RAM budget ("mac-mini · connected · 3 of 12 GB"), this machine first. With no saved host the sidebar looks as it always did.
 
 **Settings › Hosts** (also in the command palette as "Remote hosts", and behind the "Open Settings" link of a host that needs attention) manages the same `hosts.json` as `jidr remote`:
 
@@ -185,7 +185,7 @@ A few things only work with this machine's devices. On a saved host they are hid
 
 - **New devices and bases.** A host's section has no "+", and its devices have no "Save as base…": run `jidr --host mini device create …` or `jidr --host mini base create …` in a terminal. The New device sheet, and the image downloads it starts (with their SDK licence prompt), make devices on this machine only.
 - **Clipboard sharing**, which talks to the emulator directly.
-- **A phone's Logcat and Shell**, which open a terminal with this machine's `adb`: run `jidr phone shell mini/<serial>` (or `jidr phone logcat mini/<serial>`) instead.
+- **A phone's Logcat and Shell**, which open a terminal with this machine's `adb`: run `jidr phone logcat mini/<serial>` or `jidr phone shell mini/<serial> <command>` instead (`phone shell` without a command needs a macOS or Linux client).
 - **Open in Simulator**, which opens this machine's Simulator app.
 
 A folder synced from the widget panel needs a device on this machine too: on a saved host's device the host answers that `file.sync.start` is not available on remote hosts yet. Use `jidr --host mini sync start …` (see [Synced folders](#what-doesnt-work-yet)).
@@ -270,7 +270,7 @@ The protocol details are under "TLS listener" in [control-protocol.md](control-p
 
 What is not there yet:
 
-- **No remote player in the app yet.** Jidr.app lists saved hosts and their devices and drives them through the host ([In the app](#in-the-app)), but shows a placeholder where a remote device's, phone's or simulator's screen goes (phase 2, [#140](https://github.com/jidr-dev/jidr/issues/140)). The daemon already streams a device's screen (an emulator, a USB phone or, on a Mac, an iOS simulator) as JPEG frames over a `stream.open` connection (`kind: "screen"`, see [Screen streams](control-protocol.md#screen-streams)); the app will use it. Until then the app hides what needs this machine (new devices and bases, clipboard sharing, a phone's Logcat and Shell, Open in Simulator) on a saved host, and the widget panel's synced folders work only with this machine's devices (a host answers that `file.sync.start` is not available on remote hosts yet): use `jidr --host mini sync start …`.
+- **No remote player in the app yet.** The app lists saved hosts and their devices and drives them through the host ([In the app](#in-the-app)), but shows a placeholder where a remote device's, phone's or simulator's screen goes (phase 2, [#140](https://github.com/jidr-dev/jidr/issues/140)). The daemon already streams a device's screen (an emulator, a USB phone or, on a Mac, an iOS simulator) as JPEG frames over a `stream.open` connection (`kind: "screen"`, see [Screen streams](control-protocol.md#screen-streams)); the app will use it. Until then the app hides what needs this machine (new devices and bases, clipboard sharing, a phone's Logcat and Shell, Open in Simulator) on a saved host, and the widget panel's synced folders work only with this machine's devices (a host answers that `file.sync.start` is not available on remote hosts yet): use `jidr --host mini sync start …`. The Windows app (a preview build) connects to hosts the same way, but those connections are untested: no CI job connects a Windows client to a host.
 - **Interactive shells need a macOS or Linux client.** `jidr phone shell mini/<serial>` without a command opens a shell on the phone through a stream (raw terminal, window resizes, the shell's exit code); on a Windows client it is a usage error (exit 2), give it a command. `jidr device shell mini/<name>` (an emulator) works the same way through a `shell` stream; with a command (`jidr device shell mini/<name> echo hi`) it runs with no PTY and no stdin, like `phone shell … <command…>`, on every client. Neither interactive form runs inside `jidr shell`.
 - **Synced folders run in the foreground.** `jidr --host mini sync start Pixel ./dist` keeps running while it syncs and Ctrl-C stops it (a second Ctrl-C, or 10 seconds without an answer, quits at once; the server ends the sync when the connection closes); there is no `--no-wait`, and the sync ends when the connection is gone for good. After a dropped connection the sync starts again and keeps the server's copy, so files you deleted meanwhile are deleted on the device too. The server takes only names Windows could hold too: a name with `:`, `\`, `"<>|?*` or a control character, one ending in `.` or a space, or a Windows device name (`CON`, `NUL`, `AUX`, `COM1`, `LPT1`…, with any extension, so `aux.c` too) isn't synced (each change prints "Couldn't sync …"), though a local sync takes it. See [cli.md](cli.md#remote-hosts).
 - **adb forwarding is for emulators.** `jidr remote adb` reaches a running emulator's adb port, not its console or gRPC ports, and not a USB phone (use `jidr phone shell` for a phone).

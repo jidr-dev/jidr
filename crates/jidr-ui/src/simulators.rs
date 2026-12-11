@@ -190,7 +190,8 @@ fn action(ctx: &Rc<Ctx>, a: &str) {
             ctx.rerender();
             sync(ctx);
         }
-        "simulator" => {
+        // This machine's Simulator app: only this machine's simulators.
+        "simulator" if crate::app::screen_here(b.host()) => {
             if !open_in_simulator(&udid) {
                 toast(&w, tr!("Couldn't open Simulator; is Xcode installed?"));
             }

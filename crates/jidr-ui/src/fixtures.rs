@@ -593,7 +593,7 @@ pub fn host_rows() -> Vec<crate::HostRow> {
     use std::collections::BTreeMap;
 
     use crate::bridge::{Conn, HostKey};
-    use crate::settings::hosts::{Probe, hint, rows};
+    use crate::settings::hosts::{Probe, cause, hint, rows};
     use jidr_client::hosts::Host;
     use jidr_client::probe::HostProbe;
     use jidr_core::JidrError;
@@ -652,11 +652,12 @@ pub fn host_rows() -> Vec<crate::HostRow> {
             hint: String::new(),
         },
     );
+    let lab_hint = hint(&unknown_key, &hosts[2].url);
     probes.insert(
         "lab".to_owned(),
         Probe::Failed {
-            message: unknown_key.message.clone(),
-            hint: hint(&unknown_key, &hosts[2].url),
+            message: cause(&unknown_key.message, &lab_hint).to_owned(),
+            hint: lab_hint,
         },
     );
     probes.insert("studio".to_owned(), Probe::Testing);

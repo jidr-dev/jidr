@@ -493,7 +493,7 @@ component HostSection inherits VerticalLayout {
             if !root.host.local: InfoTip {
                 x: Theme.rtl ? 2px : parent.width - 2px - self.width;
                 y: 5px;
-                text: @tr("To create a device on {}, run jidr --host {} device create", root.host.name, root.host.name);
+                text: @tr("To create a device on {}, run jidr --host {} device create <name> --image <api>", root.host.name, root.host.name);
             }
         }
         if root.host.devices.length == 0: T {

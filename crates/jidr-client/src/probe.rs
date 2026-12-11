@@ -6,7 +6,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::Client;
-use crate::hosts::Hosts;
+use crate::hosts::{self, Hosts};
 
 /// One probe of a saved host: who answered and what it runs.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -27,13 +27,9 @@ pub struct HostProbe {
 /// Connects to the saved host `name` (ssh and `dial`, or TLS; `hello`) as
 /// `client_name`, and reads its devices and budget.
 pub async fn probe_host(paths: &JidrPaths, name: &str, client_name: &str) -> JidrResult<HostProbe> {
-    let transport = Hosts::load(paths)?.get(name).map_or("ssh", |h| {
-        if h.url.starts_with("jidr://") {
-            "tls"
-        } else {
-            "ssh"
-        }
-    });
+    let transport = Hosts::load(paths)?
+        .get(name)
+        .map_or("ssh", |h| hosts::transport(&h.url));
     let c = Client::connect_host(paths, name, client_name).await?;
     let hello = c.daemon();
     let devices = c.call("device.list", json!({})).await?;

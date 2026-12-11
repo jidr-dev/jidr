@@ -135,7 +135,7 @@ export component PhoneDetail inherits Rectangle {
     /// The saved host the phone is plugged into (#140), "" on this machine.
     /// Logcat and Shell open a terminal with this machine's adb: not there.
     in property <string> host-name;
-    property <string> terminal-tip: @tr("Logcat and Shell open on this computer only. In a terminal, run jidr phone shell {}", root.host-name + "/" + root.phone.serial);
+    property <string> terminal-tip: @tr("Logcat and Shell open on this computer only. In a terminal, run jidr phone logcat {} or jidr phone shell {} <command>", root.host-name + "/" + root.phone.serial, root.host-name + "/" + root.phone.serial);
     /// "phone-open", "screenshot", "record", "install", "push", "pull",
     /// "logcat", "shell", "reboot".
     callback action(string);
@@ -342,7 +342,7 @@ export component PhoneView inherits Rectangle {
     /// The saved host the phone is plugged into (#140), "" on this machine:
     /// its screen isn't shown yet, and Logcat and Shell aren't offered.
     in property <string> host-name;
-    property <string> terminal-tip: @tr("Logcat and Shell open on this computer only. In a terminal, run jidr phone shell {}", root.host-name + "/" + root.phone.serial);
+    property <string> terminal-tip: @tr("Logcat and Shell open on this computer only. In a terminal, run jidr phone logcat {} or jidr phone shell {} <command>", root.host-name + "/" + root.phone.serial, root.host-name + "/" + root.phone.serial);
     callback action(string);
     /// 0 = press, 1 = release; x and y are fractions of the screen.
     callback pointer(int, float, float);

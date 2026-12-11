@@ -113,7 +113,7 @@ pub struct Bridge {
     /// Wakes a remote bridge that stopped on [`Conn::NeedsAttention`].
     retry: Arc<tokio::sync::Notify>,
     /// The connect loop, aborted by [`Bridges::stop`].
-    task: Mutex<Option<tokio::task::AbortHandle>>,
+    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for Bridge {
@@ -171,17 +171,24 @@ impl Bridge {
 
     /// Keeps the connect loop so [`stop`](Self::stop) can end it.
     fn keep(&self, task: tokio::task::JoinHandle<()>) {
-        *self.task.lock().unwrap_or_else(|e| e.into_inner()) = Some(task.abort_handle());
+        *self.task.lock().unwrap_or_else(|e| e.into_inner()) = Some(task);
     }
 
     /// Ends the connect loop and drops the connection (for a remote host,
-    /// its `ssh` too).
+    /// its `ssh` too). The slot is cleared once the loop has ended, so a
+    /// loop stopped in the middle of a connect can't store its client after.
     fn stop(&self) {
-        if let Some(t) = self.task.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let task = self.task.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(t) = &task {
             t.abort();
         }
         let slot = self.client.clone();
-        self.rt.spawn(async move { *slot.write().await = None });
+        self.rt.spawn(async move {
+            if let Some(t) = task {
+                let _ = t.await;
+            }
+            *slot.write().await = None;
+        });
     }
 
     /// Connects to the local daemon (starting it if needed, D4) and keeps
@@ -286,7 +293,7 @@ impl Bridge {
         {
             cache.profiles = p.into_iter().map(|p| (p.id.clone(), p)).collect();
         }
-        let data = self.load(c, cache).await?;
+        let data = self.load_through(c, sink, cache).await?;
         let mut has_phones = !data.phones.is_empty();
         self.data(sink, data);
         let mut health = tokio::time::interval(if remote { WATCH_EVERY } else { HEALTH_EVERY });
@@ -305,13 +312,13 @@ impl Bridge {
                                 self.note(&ev, cache);
                                 self.event(sink, ev);
                             }
-                            let data = self.load(c, cache).await?;
+                            let data = self.load_through(c, sink, cache).await?;
                             has_phones = !data.phones.is_empty();
                             self.data(sink, data);
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        self.data(sink, self.load(c, cache).await?);
+                        self.data(sink, self.load_through(c, sink, cache).await?);
                     }
                     Err(e) => return Err(JidrError::unexpected(format!("events: {e}"))),
                 },
@@ -333,7 +340,7 @@ impl Bridge {
                     }
                 }
                 _ = phones.tick(), if has_phones => {
-                    let data = self.load(c, cache).await?;
+                    let data = self.load_through(c, sink, cache).await?;
                     has_phones = !data.phones.is_empty();
                     self.data(sink, data);
                 }
@@ -346,10 +353,29 @@ impl Bridge {
     async fn reload(&self, c: &Client, sink: &Sink, cache: &mut Cache) -> JidrResult<bool> {
         cache.details.clear();
         cache.sims = None;
-        let data = self.load(c, cache).await?;
+        let data = self.load_through(c, sink, cache).await?;
         let has_phones = !data.phones.is_empty();
         self.data(sink, data);
         Ok(has_phones)
+    }
+
+    /// [`load`](Self::load); on a saved host, a call lost with the link
+    /// waits for the client's own redial and loads again, so the session
+    /// ends only when the client gives up, not on a reload that fell in the
+    /// gap.
+    async fn load_through(&self, c: &Client, sink: &Sink, cache: &mut Cache) -> JidrResult<Data> {
+        loop {
+            match self.load(c, cache).await {
+                Err(e) if c.is_remote() && jidr_client::is_lost(&e) => {
+                    self.reconnecting(sink);
+                    c.wait_connected().await?;
+                    self.send(sink, Conn::Online);
+                    cache.details.clear();
+                    cache.sims = None;
+                }
+                r => return r,
+            }
+        }
     }
 
     /// Updates the cache from an event; true when the launcher should reload.
@@ -423,9 +449,10 @@ impl Bridge {
             }
             p.screen = cache.screens.get(&p.serial).copied().flatten();
         }
-        // iOS simulators are macOS-only (D50): elsewhere the section stays
-        // hidden without asking the daemon.
-        if cache.sims.is_none() && !cfg!(target_os = "macos") {
+        // iOS simulators are macOS-only (D50): off a Mac this machine's
+        // section stays hidden without asking the daemon. A saved host is
+        // always asked (a Mac host lists them, another answers `sdk`).
+        if cache.sims.is_none() && !lists_simulators(&self.host, cfg!(target_os = "macos")) {
             cache.sims = Some(Vec::new());
         }
         if cache.sims.is_none() {
@@ -561,13 +588,55 @@ impl Bridge {
         });
     }
 
-    fn is_remote(&self) -> bool {
+    /// Whether this bridge talks to a saved host (D53).
+    pub fn is_remote(&self) -> bool {
         matches!(self.host, HostKey::Remote(_))
+    }
+
+    /// Moves the files `method`'s `params` name to the host once (on a
+    /// saved host; params are unchanged on this machine), for several
+    /// commands that use the same files: send them with
+    /// [`Uploaded::call`], then [`Uploaded::done`] removes the server's
+    /// copies.
+    pub async fn upload(&self, method: &str, params: Value) -> JidrResult<Uploaded> {
+        let client = self.client.read().await.clone().ok_or_else(not_connected)?;
+        let prepared = client.prepare_files(method, params).await?;
+        Ok(Uploaded {
+            client,
+            mine: self.mine.clone(),
+            prepared,
+        })
     }
 
     /// The current client, for views that stream (logcat).
     pub fn client(&self) -> Option<Arc<Client>> {
         self.rt.block_on(async { self.client.read().await.clone() })
+    }
+}
+
+/// Files [`Bridge::upload`] put on a host, and the client that holds them.
+pub struct Uploaded {
+    client: Arc<Client>,
+    mine: Arc<Mutex<HashSet<Uuid>>>,
+    prepared: jidr_client::files::Prepared,
+}
+
+impl Uploaded {
+    /// The params given to [`Bridge::upload`], with the server's paths.
+    pub fn params(&self) -> &Value {
+        self.prepared.params()
+    }
+
+    /// Calls `method` as is (its paths already the server's), following a
+    /// job it starts to the end.
+    pub async fn call(&self, method: &str, params: Value) -> JidrResult<Value> {
+        let first = self.client.call(method, params).await?;
+        follow(&self.client, &self.mine, method, first, &|_: &Job| {}).await
+    }
+
+    /// Removes the server's copies.
+    pub async fn done(self) {
+        self.prepared.discard(&self.client).await;
     }
 }
 
@@ -764,6 +833,13 @@ async fn with_files(
     }
 }
 
+/// Whether a bridge asks its daemon for iOS simulators: always on a saved
+/// host (it may be a Mac whatever this machine is), and for this machine
+/// only when it is a Mac (`mac`, D50).
+fn lists_simulators(host: &HostKey, mac: bool) -> bool {
+    mac || *host != HostKey::Local
+}
+
 /// Whether reconnecting to a remote host can't fix `e`, so its bridge waits
 /// for [`Bridge::retry`]: the errors on which `jidr-client` stops redialling
 /// (a refused `ssh` key, an untrusted host key, no `jidr` on the host, a
@@ -879,6 +955,15 @@ mod tests {
         assert!(!needs_attention(&JidrError::unexpected(
             "connection to mini was lost"
         )));
+    }
+
+    #[test]
+    fn lists_simulators_of_a_saved_host_whatever_this_machine_is() {
+        let mini = HostKey::Remote("mini".into());
+        assert!(!lists_simulators(&HostKey::Local, false));
+        assert!(lists_simulators(&mini, false));
+        assert!(lists_simulators(&HostKey::Local, true));
+        assert!(lists_simulators(&mini, true));
     }
 
     #[test]

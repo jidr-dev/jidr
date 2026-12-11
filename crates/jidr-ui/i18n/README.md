@@ -59,5 +59,7 @@ cargo xtask i18n --check   # what CI runs: stale catalogs, missing or fuzzy tran
 | build identity (props) | هوية البناء | identidad de compilación | 构建标识 | identidade da build |
 | CA certificate | شهادة CA | certificado de CA | CA 证书 | certificado de CA |
 | Jobs (the background tasks list) | المهام | Tareas | 任务 | Tarefas |
+| host (a saved remote machine) | مضيف | host | 主机 | host |
+| pairing token | رمز الاقتران | token de emparejamiento | 配对令牌 | token de pareamento |
 
 When a term isn't here, use the one that Android and macOS use in that language.

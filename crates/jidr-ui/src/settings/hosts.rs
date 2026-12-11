@@ -91,10 +91,13 @@ impl Probe {
     fn from_result(r: &JidrResult<HostProbe>, url: &str) -> Self {
         match r {
             Ok(p) => Self::Done(Box::new(p.clone())),
-            Err(e) => Self::Failed {
-                message: e.message.clone(),
-                hint: hint(e, url),
-            },
+            Err(e) => {
+                let hint = hint(e, url);
+                Self::Failed {
+                    message: cause(&e.message, &hint).to_owned(),
+                    hint,
+                }
+            }
         }
     }
 }
@@ -147,13 +150,23 @@ pub fn hint(e: &JidrError, url: &str) -> String {
     }
 }
 
+/// What a row shows of an error's `message`: all of it, or, when the row
+/// shows `hint` too, only the cause (`jidr-client`'s messages end in their
+/// own fix after a `;`, which the hint says again in the person's language).
+pub fn cause<'a>(message: &'a str, hint: &str) -> &'a str {
+    if hint.is_empty() {
+        return message;
+    }
+    message.split_once(';').map_or(message, |(cause, _)| cause)
+}
+
 /// A successful test in one line: "jidr 0.9.0 · protocol 0.1 · 3 devices,
 /// 1 running · 3 of 12 GB in use" (the budget only from a server that has
 /// one).
 pub fn probe_text(p: &HostProbe) -> String {
     let mut parts = vec![
         tr!("jidr {} · protocol {}", p.version, p.protocol),
-        format!(
+        tr!(
             "{}, {}",
             trn!("{n} device", "{n} devices", p.devices),
             tr!("{} running", p.running)
@@ -319,6 +332,12 @@ fn added(ctx: &Rc<Ctx>, win: &SettingsWindow, name: &str) {
     win.set_add_token("".into());
     win.set_add_error("".into());
     win.set_add_hint("".into());
+    started(ctx, name);
+}
+
+/// A host was saved: start its bridge and test it (with or without the
+/// Settings window).
+fn started(ctx: &Rc<Ctx>, name: &str) {
     reload(ctx);
     crate::app::add_host(ctx, name);
     test(ctx, name);
@@ -338,9 +357,10 @@ pub fn add(
     let Some(win) = weak.upgrade() else { return };
     let name = name.trim().to_owned();
     let failed = |win: &SettingsWindow, e: &JidrError, url: &str| {
+        let hint = hint(e, url);
         win.set_add_busy(false);
-        win.set_add_error(e.message.clone().into());
-        win.set_add_hint(hint(e, url).into());
+        win.set_add_error(cause(&e.message, &hint).into());
+        win.set_add_hint(hint.into());
     };
     let address = match Address::parse(address) {
         Ok(a) => a,
@@ -364,12 +384,13 @@ pub fn add(
     let url = address.url().to_owned();
     let (w, n, u) = (weak.clone(), name.clone(), url.clone());
     let done = crate::app::defer(move |r: JidrResult<()>| {
-        let (Some(win), Some(c)) = (w.upgrade(), crate::app::ctx()) else {
-            return;
-        };
-        match r {
-            Ok(()) => added(&c, &win, &n),
-            Err(e) => failed(&win, &e, &u),
+        let Some(c) = crate::app::ctx() else { return };
+        match (r, w.upgrade()) {
+            (Ok(()), Some(win)) => added(&c, &win, &n),
+            // Settings closed meanwhile: the host is saved all the same.
+            (Ok(()), None) => started(&c, &n),
+            (Err(e), Some(win)) => failed(&win, &e, &u),
+            (Err(_), None) => {}
         }
     });
     let (paths, token) = (ctx.paths.clone(), token.trim().to_owned());
@@ -487,6 +508,27 @@ mod tests {
         let other =
             JidrError::unexpected("cannot reach").with_data(json!({ "ssh": "unreachable" }));
         assert_eq!(hint(&other, "ssh://mini.local"), "");
+    }
+
+    /// Code review P3-6: a row with a hint doesn't repeat the client's own
+    /// fix after the cause.
+    #[test]
+    fn a_hint_replaces_the_fix_in_the_message() {
+        let key = JidrError::unexpected(
+            "ssh does not trust the host key of 'lab'; run `ssh ci@lab` once in a terminal to check and accept it",
+        )
+        .with_data(json!({ "ssh": "host_key", "host": "lab" }));
+        let Probe::Failed { message, hint } = Probe::from_result(&Err(key), "ssh://ci@lab") else {
+            panic!("a failed test");
+        };
+        assert_eq!(message, "ssh does not trust the host key of 'lab'");
+        assert!(hint.contains("ssh ci@lab once"), "{hint}");
+        // No hint: the whole message.
+        assert_eq!(
+            cause("cannot reach 'a'; refused", ""),
+            "cannot reach 'a'; refused"
+        );
+        assert_eq!(cause("no fix after it", "a hint"), "no fix after it");
     }
 
     fn probe(budget: Option<Value>) -> HostProbe {

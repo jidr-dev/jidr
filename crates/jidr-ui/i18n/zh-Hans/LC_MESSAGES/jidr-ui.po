@@ -1236,6 +1236,10 @@ msgid "jidr {} · protocol {}"
 msgstr "jidr {} · 协议 {}"
 
 #: src/settings/hosts.rs
+msgid "{}, {}"
+msgstr "{}，{}"
+
+#: src/settings/hosts.rs
 msgid "{} running"
 msgstr "{} 个运行中"
 
@@ -1899,8 +1903,8 @@ msgid "Session"
 msgstr "会话"
 
 #: ui/launcher.slint
-msgid "To save a base on {}, run jidr --host {} base create"
-msgstr "要在 {} 上保存基础设备，请运行 jidr --host {} base create"
+msgid "To save a base on {}, run jidr --host {} base create <device> <name>"
+msgstr "要在 {} 上保存基础设备，请运行 jidr --host {} base create <device> <name>"
 
 #: ui/launcher.slint
 msgid "Save as base…"
@@ -1985,8 +1989,8 @@ msgid "Plug in a phone with USB debugging on."
 msgstr "连接一部已开启 USB 调试的手机。"
 
 #: ui/phones.slint
-msgid "Logcat and Shell open on this computer only. In a terminal, run jidr phone shell {}"
-msgstr "Logcat 和 Shell 只能在这台电脑上打开。请在终端中运行 jidr phone shell {}"
+msgid "Logcat and Shell open on this computer only. In a terminal, run jidr phone logcat {} or jidr phone shell {} <command>"
+msgstr "Logcat 和 Shell 只能在这台电脑上打开。请在终端中运行 jidr phone logcat {} 或 jidr phone shell {} <command>"
 
 #: ui/phones.slint ui/simulators.slint
 msgid "Screenshot"
@@ -2467,8 +2471,8 @@ msgid "Open Settings"
 msgstr "打开设置"
 
 #: ui/shell.slint
-msgid "To create a device on {}, run jidr --host {} device create"
-msgstr "要在 {} 上创建设备，请运行 jidr --host {} device create"
+msgid "To create a device on {}, run jidr --host {} device create <name> --image <api>"
+msgstr "要在 {} 上创建设备，请运行 jidr --host {} device create <name> --image <api>"
 
 #: ui/shell.slint
 msgid "No devices on this host."
