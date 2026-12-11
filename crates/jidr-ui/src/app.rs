@@ -496,10 +496,20 @@ pub fn sink(weak: Weak<AppWindow>) -> impl Fn(Update) + Send + Sync + 'static {
         let weak = weak.clone();
         let _ = slint::invoke_from_event_loop(move || {
             let Some(app) = weak.upgrade() else { return };
+            // A host removed in Settings › Hosts: what its bridge sent
+            // before it stopped must not bring its section back.
+            if let (HostKey::Remote(_), Some(c)) = (u.host(), ctx())
+                && c.bridges.get(u.host()).is_none()
+            {
+                return;
+            }
             if let Update::Conn(host, conn) = &u {
                 state().borrow_mut().conn.insert(host.clone(), conn.clone());
-                // The host headers show every host's state.
+                // The host headers and Settings › Hosts show every host's state.
                 render(&app, &state().borrow());
+                if let Some(c) = ctx() {
+                    crate::settings::hosts::refresh_open(&c);
+                }
             }
             match u {
                 Update::Conn(HostKey::Local, conn) => {
@@ -628,10 +638,59 @@ fn wire_hosts(ctx: &Rc<Ctx>) {
     });
 }
 
-/// Opens Settings for a host that needs attention. It opens on Settings'
-/// first tab for now; Settings › Hosts (RB5) shows the host there.
-pub fn open_host_settings(ctx: &Rc<Ctx>, _host: &HostKey) {
-    crate::settings::open(ctx, 0);
+/// Opens Settings › Hosts for a host that needs attention, and tests it
+/// there, so its error shows with the fix.
+pub fn open_host_settings(ctx: &Rc<Ctx>, host: &HostKey) {
+    crate::settings::open(ctx, crate::settings::hosts::TAB);
+    if let HostKey::Remote(name) = host {
+        crate::settings::hosts::test(ctx, name);
+    }
+}
+
+/// Starts the bridge of a host just saved (Settings › Hosts, or the CLI's
+/// `hosts.json`): its sidebar section appears, connecting (#140).
+pub fn add_host(ctx: &Rc<Ctx>, name: &str) {
+    let host = HostKey::Remote(name.to_owned());
+    ctx.bridges.start_remote(name);
+    ctx.state
+        .borrow_mut()
+        .conn
+        .entry(host)
+        .or_insert(Conn::Connecting);
+    render(&ctx.app, &ctx.state.borrow());
+}
+
+/// Forgets a removed host: stops its bridge (and its connection), drops
+/// its data, state and folding, its selections and its tabs, and renders
+/// again without its section. This machine is never forgotten.
+pub fn forget_host(ctx: &Rc<Ctx>, host: &HostKey) {
+    if *host == HostKey::Local {
+        return;
+    }
+    ctx.bridges.stop(host);
+    {
+        let mut st = ctx.state.borrow_mut();
+        st.data.remove(host);
+        st.conn.remove(host);
+        st.collapsed.remove(host);
+        let active = st.active_tab().cloned();
+        st.tabs.retain(|(h, _)| h != host);
+        st.active = active.and_then(|k| st.tabs.iter().position(|t| *t == k));
+        if st.selected.as_ref().is_some_and(|(h, _)| h == host) {
+            st.selected = None;
+        }
+        if st.selected_phone.as_ref().is_some_and(|(h, _)| h == host) {
+            st.selected_phone = None;
+            st.phone_open = false;
+        }
+        if st.selected_sim.as_ref().is_some_and(|(h, _)| h == host) {
+            st.selected_sim = None;
+            st.sim_open = false;
+        }
+    }
+    ctx.rerender();
+    crate::phones::sync(ctx);
+    crate::simulators::sync(ctx);
 }
 
 /// Dev hook: `JIDR_PLAYER_DEVICE=<name>` opens that device's tab (starting

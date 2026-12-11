@@ -636,6 +636,14 @@ msgstr "إضافة جذر إلى Claude"
 msgid "MCP setup"
 msgstr "إعداد MCP"
 
+#: src/palette/mod.rs ui/settings.slint
+msgid "Remote hosts"
+msgstr "المضيفات البعيدة"
+
+#: src/palette/mod.rs
+msgid "Add, test and remove hosts"
+msgstr "إضافة المضيفات واختبارها وإزالتها"
+
 #: src/palette/mod.rs
 msgid "Toggle light and dark"
 msgstr "التبديل بين الفاتح والداكن"
@@ -778,7 +786,7 @@ msgstr "موثوقة"
 msgid "After restart"
 msgstr "بعد إعادة التشغيل"
 
-#: src/root/cacerts/cacerts.slint
+#: src/root/cacerts/cacerts.slint ui/settings.slint
 msgid "Remove"
 msgstr "إزالة"
 
@@ -923,7 +931,7 @@ msgstr "جارٍ الحفظ…"
 msgid "Save"
 msgstr "حفظ"
 
-#: src/root/props/props.slint src/root/root.slint ui/device_form.slint ui/forms.slint ui/phones.slint ui/snapshots.slint ui/wizard.slint
+#: src/root/props/props.slint src/root/root.slint ui/device_form.slint ui/forms.slint ui/phones.slint ui/settings.slint ui/snapshots.slint ui/wizard.slint
 msgid "Cancel"
 msgstr "إلغاء"
 
@@ -1259,6 +1267,48 @@ msgstr "فشل تثبيت تطبيق Magisk"
 msgid "verification failed"
 msgstr "فشل التحقق"
 
+#: src/settings/hosts.rs
+msgid "Run {} once in a terminal to check and accept the server's key, then test again."
+msgstr "شغّل ⁨{}⁩ مرة واحدة في الطرفية للتحقق من مفتاح الخادم وقبوله، ثم اختبر مجددًا."
+
+#: src/settings/hosts.rs
+msgid "Install jidr on the server and make sure it is on the PATH of a non-interactive ssh session."
+msgstr "ثبّت jidr على الخادم وتأكّد من وجوده في PATH لجلسة ssh غير تفاعلية."
+
+#: src/settings/hosts.rs
+msgid "The server no longer trusts this computer: run {} on the server for a new token, then remove this host and add it again."
+msgstr "لم يعد الخادم يثق بهذا الحاسوب: شغّل ⁨{}⁩ على الخادم للحصول على رمز جديد، ثم أزل هذا المضيف وأضفه مجددًا."
+
+#: src/settings/hosts.rs
+msgid "jidr {} · protocol {}"
+msgstr "jidr ⁨{}⁩ · البروتوكول ⁨{}⁩"
+
+#: src/settings/hosts.rs
+msgid "{} running"
+msgstr "⁨{}⁩ قيد التشغيل"
+
+#: src/settings/hosts.rs
+msgid "{} of {} GB in use"
+msgstr "⁨{}⁩ من ⁨{}⁩ GB مستخدمة"
+
+#: src/settings/hosts.rs
+msgid "Can't read the saved hosts: {}"
+msgstr "تعذّرت قراءة المضيفات المحفوظة: ⁨{}⁩"
+
+#: src/settings/hosts.rs
+msgid "Couldn't remove the host: {}"
+msgstr "تعذّرت إزالة المضيف: ⁨{}⁩"
+
+#: src/settings/hosts.rs src/settings/mod.rs
+msgid "{n} device"
+msgid_plural "{n} devices"
+msgstr[0] "لا أجهزة"
+msgstr[1] "جهاز واحد"
+msgstr[2] "جهازان"
+msgstr[3] "⁨{n}⁩ أجهزة"
+msgstr[4] "⁨{n}⁩ جهازًا"
+msgstr[5] "⁨{n}⁩ جهاز"
+
 #: src/settings/mod.rs ui/settings.slint
 msgid "System"
 msgstr "النظام"
@@ -1326,16 +1376,6 @@ msgstr "جارٍ التحقق…"
 #: src/settings/mod.rs
 msgid "Couldn't save the setting: {}"
 msgstr "تعذّر حفظ الإعداد: ⁨{}⁩"
-
-#: src/settings/mod.rs
-msgid "{n} device"
-msgid_plural "{n} devices"
-msgstr[0] "لا أجهزة"
-msgstr[1] "جهاز واحد"
-msgstr[2] "جهازان"
-msgstr[3] "⁨{n}⁩ أجهزة"
-msgstr[4] "⁨{n}⁩ جهازًا"
-msgstr[5] "⁨{n}⁩ جهاز"
 
 #: src/settings/update.rs
 msgid "You're up to date ({})"
@@ -1685,7 +1725,7 @@ msgstr "تُطبَّق التغييرات في المرة القادمة الت�
 msgid "Defaults are filled in. Change what you need, then create."
 msgstr "القيم الافتراضية معبّأة. غيّر ما تحتاج إليه، ثم أنشئ الجهاز."
 
-#: ui/device_form.slint ui/snapshots.slint ui/wizard.slint
+#: ui/device_form.slint ui/settings.slint ui/snapshots.slint ui/wizard.slint
 msgid "Name"
 msgstr "الاسم"
 
@@ -2180,6 +2220,18 @@ msgid "Copy"
 msgstr "نسخ"
 
 #: ui/settings.slint
+msgid "Testing…"
+msgstr "جارٍ الاختبار…"
+
+#: ui/settings.slint
+msgid "Not tested yet."
+msgstr "لم يُختبر بعد."
+
+#: ui/settings.slint
+msgid "Test"
+msgstr "اختبار"
+
+#: ui/settings.slint
 msgid "General"
 msgstr "عام"
 
@@ -2190,6 +2242,10 @@ msgstr "التخزين"
 #: ui/settings.slint
 msgid "Agents"
 msgstr "الوكلاء"
+
+#: ui/settings.slint
+msgid "Hosts"
+msgstr "المضيفات"
 
 #: ui/settings.slint
 msgid "About"
@@ -2325,6 +2381,22 @@ msgid "mcp config (JSON)"
 msgstr "إعدادات mcp ⁨(JSON)⁩"
 
 #: ui/settings.slint
+msgid "Add host…"
+msgstr "إضافة مضيف…"
+
+#: ui/settings.slint
+msgid "Devices on these computers show in the sidebar under each host's name. The jidr CLI shares this list (jidr remote)."
+msgstr "تظهر أجهزة هذه الحواسيب في الشريط الجانبي تحت اسم كل مضيف. وتشارك أداة CLI الخاصة بـ jidr هذه القائمة (jidr remote)."
+
+#: ui/settings.slint
+msgid "No remote hosts yet."
+msgstr "لا مضيفات بعيدة بعد."
+
+#: ui/settings.slint
+msgid "Add one as user@host to reach it over ssh, or as jidr://host:port with a pairing token."
+msgstr "أضف مضيفًا بصيغة user@host للوصول إليه عبر ssh، أو بصيغة jidr://host:port مع رمز اقتران."
+
+#: ui/settings.slint
 msgid "Version {} · macOS 14+ · Apple Silicon"
 msgstr "الإصدار ⁨{}⁩ · ⁨macOS 14+⁩ · Apple Silicon"
 
@@ -2399,6 +2471,46 @@ msgstr "ادعم جذر"
 #: ui/settings.slint
 msgid "Android is a trademark of Google LLC. Jidr is not affiliated with Google or Genymotion."
 msgstr "العلامة التجارية Android مملوكة لشركة Google LLC. جذر غير تابع لـ Google ولا لـ Genymotion."
+
+#: ui/settings.slint
+msgid "Add a host"
+msgstr "إضافة مضيف"
+
+#: ui/settings.slint
+msgid "Run devices on another computer that has jidr installed."
+msgstr "شغّل الأجهزة على حاسوب آخر فيه jidr مثبَّت."
+
+#: ui/settings.slint
+msgid "What the sidebar and the CLI call it, such as mac-mini."
+msgstr "الاسم الذي يستخدمه الشريط الجانبي و CLI له، مثل mac-mini."
+
+#: ui/settings.slint
+msgid "Address"
+msgstr "العنوان"
+
+#: ui/settings.slint
+msgid "Pairing token"
+msgstr "رمز الاقتران"
+
+#: ui/settings.slint
+msgid "Run jidr server pair on the server and paste the token it prints."
+msgstr "شغّل jidr server pair على الخادم والصق الرمز الذي يطبعه."
+
+#: ui/settings.slint
+msgid "Adding…"
+msgstr "جارٍ الإضافة…"
+
+#: ui/settings.slint
+msgid "Add host"
+msgstr "إضافة المضيف"
+
+#: ui/settings.slint
+msgid "Remove {}?"
+msgstr "إزالة ⁨{}⁩؟"
+
+#: ui/settings.slint
+msgid "Its devices stay on that computer; this one stops showing them, and their tabs close. You can add the host again later."
+msgstr "تبقى أجهزته على ذلك الحاسوب؛ ويتوقف هذا الحاسوب عن عرضها وتُغلق ألسنتها. يمكنك إضافة المضيف مجددًا لاحقًا."
 
 #: ui/shell.slint
 msgid "Library"

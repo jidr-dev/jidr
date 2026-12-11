@@ -585,3 +585,80 @@ pub fn hosts_state() -> crate::app::State {
     st.selected = Some((HostKey::Local, infos[0].device.id));
     st
 }
+
+/// Settings › Hosts (#140, D53): `mac-mini` connected and tested, `attic`
+/// unreachable with a failed test, `lab` waiting on an unknown ssh host key
+/// (its fix shown), and `studio`, paired over TLS, being tested.
+pub fn host_rows() -> Vec<crate::HostRow> {
+    use std::collections::BTreeMap;
+
+    use crate::bridge::{Conn, HostKey};
+    use crate::settings::hosts::{Probe, hint, rows};
+    use jidr_client::hosts::Host;
+    use jidr_client::probe::HostProbe;
+    use jidr_core::JidrError;
+    use serde_json::json;
+
+    let host = |name: &str, url: &str, pin: Option<&str>| Host {
+        name: name.into(),
+        url: url.into(),
+        added_at: now(),
+        pin: pin.map(str::to_owned),
+    };
+    let hosts = [
+        host("mac-mini", "ssh://dev@mac-mini.local", None),
+        host("attic", "ssh://dev@attic.local:2222", None),
+        host("lab", "ssh://ci@lab.example.com", None),
+        host(
+            "studio",
+            "jidr://studio.local:7444",
+            Some("sha256:abababababababababababababababababababababababababababababababab"),
+        ),
+    ];
+    let key = |n: &str| HostKey::Remote(n.into());
+    let mut conn = BTreeMap::new();
+    conn.insert(key("mac-mini"), Conn::Online);
+    conn.insert(
+        key("attic"),
+        Conn::Reconnecting("Reconnecting to the daemon…".into()),
+    );
+    let unknown_key = JidrError::unexpected(
+        "ssh does not trust the host key of 'lab'; run `ssh ci@lab.example.com` once in a terminal to check and accept it",
+    )
+    .with_data(json!({ "ssh": "host_key", "host": "lab" }));
+    conn.insert(
+        key("lab"),
+        Conn::NeedsAttention(unknown_key.message.clone()),
+    );
+    conn.insert(key("studio"), Conn::Online);
+    let mut probes = BTreeMap::new();
+    probes.insert(
+        "mac-mini".to_owned(),
+        Probe::Done(Box::new(HostProbe {
+            host: "mac-mini".into(),
+            transport: "ssh",
+            version: "0.9.0".into(),
+            protocol: "0.1".into(),
+            server: None,
+            devices: 2,
+            running: 1,
+            budget: Some(json!({ "budget_mb": 12 * 1024, "used_mb": 3 * 1024, "devices": [] })),
+        })),
+    );
+    probes.insert(
+        "attic".to_owned(),
+        Probe::Failed {
+            message: "cannot reach 'attic' over ssh: ssh: connect to host attic.local port 2222: Connection refused".into(),
+            hint: String::new(),
+        },
+    );
+    probes.insert(
+        "lab".to_owned(),
+        Probe::Failed {
+            message: unknown_key.message.clone(),
+            hint: hint(&unknown_key, &hosts[2].url),
+        },
+    );
+    probes.insert("studio".to_owned(), Probe::Testing);
+    rows(&hosts, &conn, &probes)
+}

@@ -1,7 +1,8 @@
 //! Settings: GUI preferences (pure view state, kept in `gui-prefs.json`),
-//! storage rows from daemon data, the "Add Jidr to Claude" config merge and
-//! the update check.
+//! storage rows from daemon data, the "Add Jidr to Claude" config merge,
+//! the remote hosts (`hosts`) and the update check.
 
+pub mod hosts;
 pub mod update;
 
 use std::path::{Path, PathBuf};
@@ -159,6 +160,7 @@ fn relabel(win: &crate::SettingsWindow, ctx: &crate::app::Ctx) {
         }
         .into(),
     );
+    hosts::fill(win, ctx);
 }
 
 pub fn tile_options() -> Vec<OptionVm> {
@@ -289,7 +291,11 @@ fn models<T: Clone + 'static>(v: Vec<T>) -> slint::ModelRc<T> {
     slint::ModelRc::new(slint::VecModel::from(v))
 }
 
-/// Opens the Settings window on `tab` (0 General, 1 Storage, 2 Agents, 3 About).
+/// The Settings window's About tab.
+pub const ABOUT_TAB: i32 = 4;
+
+/// Opens the Settings window on `tab` (0 General, 1 Storage, 2 Agents,
+/// 3 Hosts, 4 About).
 pub fn open(ctx: &std::rc::Rc<crate::app::Ctx>, tab: i32) {
     let Ok(win) = crate::SettingsWindow::new() else {
         return;
@@ -497,6 +503,7 @@ pub fn open(ctx: &std::rc::Rc<crate::app::Ctx>, tab: i32) {
         }
     });
     win.on_show_licences(move || crate::desktop::open_url(&format!("{repo}/blob/main/NOTICE")));
+    hosts::wire(&win, ctx);
 
     let _ = win.show();
     ctx.windows.borrow_mut().push(Box::new(win));

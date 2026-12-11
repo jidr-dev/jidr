@@ -543,19 +543,12 @@ pub fn gb_number(mb: u64) -> String {
     }
 }
 
-/// A host's sidebar header (#140, D53): its name, its state in words and,
-/// for a connected saved host, its RAM budget ("mini · connected · 3 of 12
-/// GB"). This machine's budget stays in the meter at the bottom. `conn` is
-/// `None` before the host's bridge said anything (connecting). The lists
-/// are filled by `app::lists`.
-pub fn host_vm(
-    name: &str,
-    local: bool,
-    conn: Option<&Conn>,
-    budget: Option<&HostBudget>,
-    typical: u64,
-) -> HostVm {
-    let (state, word, attention) = match conn {
+/// A host's state, the word for it ("connected", "unreachable"…) and why
+/// it needs attention ("" otherwise): the sidebar's headers and Settings ›
+/// Hosts say the same. `conn` is `None` before the host's bridge said
+/// anything (connecting).
+pub fn host_state(local: bool, conn: Option<&Conn>) -> (ConnState, String, String) {
+    match conn {
         None | Some(Conn::Connecting) => (ConnState::Connecting, tr!("connecting"), String::new()),
         Some(Conn::Online) => (ConnState::Online, tr!("connected"), String::new()),
         // This machine's daemon is restarted by the app itself.
@@ -568,7 +561,22 @@ pub fn host_vm(
             tr!("needs attention"),
             why.clone(),
         ),
-    };
+    }
+}
+
+/// A host's sidebar header (#140, D53): its name, its state in words and,
+/// for a connected saved host, its RAM budget ("mini · connected · 3 of 12
+/// GB"). This machine's budget stays in the meter at the bottom. `conn` is
+/// `None` before the host's bridge said anything (connecting). The lists
+/// are filled by `app::lists`.
+pub fn host_vm(
+    name: &str,
+    local: bool,
+    conn: Option<&Conn>,
+    budget: Option<&HostBudget>,
+    typical: u64,
+) -> HostVm {
+    let (state, word, attention) = host_state(local, conn);
     let budget = budget.filter(|_| !local && state == ConnState::Online);
     let text = match budget {
         Some(b) => tr!(

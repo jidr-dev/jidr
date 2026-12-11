@@ -450,6 +450,8 @@ export component TextField inherits Rectangle {
     in property <bool> mono: false;
     in property <bool> enabled: true;
     in property <bool> focused-look: false;
+    /// Masks what is typed (a pairing token).
+    in property <bool> secret: false;
     callback edited(string);
     callback accepted(string);
     height: Theme.control-height-md;
@@ -465,6 +467,7 @@ export component TextField inherits Rectangle {
         width: parent.width - 20px - unit-w;
         text <=> root.text;
         enabled: root.enabled;
+        input-type: root.secret ? InputType.password : InputType.text;
         font-family: mono ? Theme.font-mono : Theme.font-ui;
         font-size: 13px;
         color: enabled ? Theme.text-primary : Theme.text-disabled;

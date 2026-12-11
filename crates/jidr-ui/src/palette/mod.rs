@@ -118,6 +118,13 @@ pub fn items(devices: &[DeviceVm], sdk_ready: bool) -> Vec<PaletteItem> {
     ));
     v.push(item(
         PaletteKind::Setting,
+        &tr!("Remote hosts"),
+        &tr!("Add, test and remove hosts"),
+        "",
+        "settings:hosts".into(),
+    ));
+    v.push(item(
+        PaletteKind::Setting,
         &tr!("Toggle light and dark"),
         &tr!("Appearance"),
         "",
@@ -176,6 +183,8 @@ mod tests {
         assert!(f.iter().all(|i| i.title.to_lowercase().contains("tablet")
             || i.subtitle.to_lowercase().contains("tablet")));
         assert_eq!(filter(&all, "").len(), all.len());
+        // Settings › Hosts (#140).
+        assert!(all.iter().any(|i| i.action == "settings:hosts"));
     }
 
     #[test]

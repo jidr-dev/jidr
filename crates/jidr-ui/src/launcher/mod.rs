@@ -802,7 +802,14 @@ fn run_palette(c: &Rc<Ctx>, item: &PaletteItem) {
         ("edit", Some(id)) => edit_device(c, id),
         ("new", _) => new_device(c),
         ("setup", _) => crate::wizard::open(c),
-        ("settings", _) => crate::settings::open(c, if arg == "agents" { 2 } else { 0 }),
+        ("settings", _) => {
+            let tab = match arg {
+                "agents" => 2,
+                "hosts" => crate::settings::hosts::TAB,
+                _ => 0,
+            };
+            crate::settings::open(c, tab);
+        }
         ("appearance", _) => {
             let dark = c.app.global::<crate::Theme>().get_dark();
             c.prefs.borrow_mut().appearance = if dark { 1 } else { 2 };

@@ -604,6 +604,14 @@ msgstr "Adicionar o Jidr ao Claude"
 msgid "MCP setup"
 msgstr "Configuração do MCP"
 
+#: src/palette/mod.rs ui/settings.slint
+msgid "Remote hosts"
+msgstr "Hosts remotos"
+
+#: src/palette/mod.rs
+msgid "Add, test and remove hosts"
+msgstr "Adicionar, testar e remover hosts"
+
 #: src/palette/mod.rs
 msgid "Toggle light and dark"
 msgstr "Alternar entre claro e escuro"
@@ -742,7 +750,7 @@ msgstr "Confiável"
 msgid "After restart"
 msgstr "Após reiniciar"
 
-#: src/root/cacerts/cacerts.slint
+#: src/root/cacerts/cacerts.slint ui/settings.slint
 msgid "Remove"
 msgstr "Remover"
 
@@ -888,7 +896,7 @@ msgstr "Salvando…"
 msgid "Save"
 msgstr "Salvar"
 
-#: src/root/props/props.slint src/root/root.slint ui/device_form.slint ui/forms.slint ui/phones.slint ui/snapshots.slint ui/wizard.slint
+#: src/root/props/props.slint src/root/root.slint ui/device_form.slint ui/forms.slint ui/phones.slint ui/settings.slint ui/snapshots.slint ui/wizard.slint
 msgid "Cancel"
 msgstr "Cancelar"
 
@@ -1226,6 +1234,44 @@ msgstr "falha ao instalar o app Magisk"
 msgid "verification failed"
 msgstr "falha na verificação"
 
+#: src/settings/hosts.rs
+msgid "Run {} once in a terminal to check and accept the server's key, then test again."
+msgstr "Execute {} uma vez em um terminal para verificar e aceitar a chave do servidor e teste de novo."
+
+#: src/settings/hosts.rs
+msgid "Install jidr on the server and make sure it is on the PATH of a non-interactive ssh session."
+msgstr "Instale o jidr no servidor e confira se ele está no PATH de uma sessão ssh não interativa."
+
+#: src/settings/hosts.rs
+msgid "The server no longer trusts this computer: run {} on the server for a new token, then remove this host and add it again."
+msgstr "O servidor não confia mais neste computador: execute {} no servidor para obter um novo token, remova este host e adicione-o de novo."
+
+#: src/settings/hosts.rs
+msgid "jidr {} · protocol {}"
+msgstr "jidr {} · protocolo {}"
+
+#: src/settings/hosts.rs
+msgid "{} running"
+msgstr "{} em execução"
+
+#: src/settings/hosts.rs
+msgid "{} of {} GB in use"
+msgstr "{} de {} GB em uso"
+
+#: src/settings/hosts.rs
+msgid "Can't read the saved hosts: {}"
+msgstr "Não foi possível ler os hosts salvos: {}"
+
+#: src/settings/hosts.rs
+msgid "Couldn't remove the host: {}"
+msgstr "Não foi possível remover o host: {}"
+
+#: src/settings/hosts.rs src/settings/mod.rs
+msgid "{n} device"
+msgid_plural "{n} devices"
+msgstr[0] "{n} dispositivo"
+msgstr[1] "{n} dispositivos"
+
 #: src/settings/mod.rs ui/settings.slint
 msgid "System"
 msgstr "Sistema"
@@ -1293,12 +1339,6 @@ msgstr "Verificando…"
 #: src/settings/mod.rs
 msgid "Couldn't save the setting: {}"
 msgstr "Não foi possível salvar o ajuste: {}"
-
-#: src/settings/mod.rs
-msgid "{n} device"
-msgid_plural "{n} devices"
-msgstr[0] "{n} dispositivo"
-msgstr[1] "{n} dispositivos"
 
 #: src/settings/update.rs
 msgid "You're up to date ({})"
@@ -1627,7 +1667,7 @@ msgstr "As mudanças são aplicadas na próxima vez que o dispositivo iniciar."
 msgid "Defaults are filled in. Change what you need, then create."
 msgstr "Os valores padrão já estão preenchidos. Altere o que precisar e crie."
 
-#: ui/device_form.slint ui/snapshots.slint ui/wizard.slint
+#: ui/device_form.slint ui/settings.slint ui/snapshots.slint ui/wizard.slint
 msgid "Name"
 msgstr "Nome"
 
@@ -2109,6 +2149,18 @@ msgid "Copy"
 msgstr "Copiar"
 
 #: ui/settings.slint
+msgid "Testing…"
+msgstr "Testando…"
+
+#: ui/settings.slint
+msgid "Not tested yet."
+msgstr "Ainda não testado."
+
+#: ui/settings.slint
+msgid "Test"
+msgstr "Testar"
+
+#: ui/settings.slint
 msgid "General"
 msgstr "Geral"
 
@@ -2119,6 +2171,10 @@ msgstr "Armazenamento"
 #: ui/settings.slint
 msgid "Agents"
 msgstr "Agentes"
+
+#: ui/settings.slint
+msgid "Hosts"
+msgstr "Hosts"
 
 #: ui/settings.slint
 msgid "About"
@@ -2255,6 +2311,22 @@ msgid "mcp config (JSON)"
 msgstr "configuração do mcp (JSON)"
 
 #: ui/settings.slint
+msgid "Add host…"
+msgstr "Adicionar host…"
+
+#: ui/settings.slint
+msgid "Devices on these computers show in the sidebar under each host's name. The jidr CLI shares this list (jidr remote)."
+msgstr "Os dispositivos desses computadores aparecem na barra lateral sob o nome de cada host. A CLI do jidr compartilha esta lista (jidr remote)."
+
+#: ui/settings.slint
+msgid "No remote hosts yet."
+msgstr "Ainda não há hosts remotos."
+
+#: ui/settings.slint
+msgid "Add one as user@host to reach it over ssh, or as jidr://host:port with a pairing token."
+msgstr "Adicione um como user@host para acessá-lo por ssh, ou como jidr://host:port com um token de pareamento."
+
+#: ui/settings.slint
 msgid "Version {} · macOS 14+ · Apple Silicon"
 msgstr "Versão {} · macOS 14+ · Apple Silicon"
 
@@ -2330,6 +2402,46 @@ msgstr "Patrocinar o Jidr"
 #: ui/settings.slint
 msgid "Android is a trademark of Google LLC. Jidr is not affiliated with Google or Genymotion."
 msgstr "Android é uma marca registrada da Google LLC. O Jidr não é afiliado ao Google nem à Genymotion."
+
+#: ui/settings.slint
+msgid "Add a host"
+msgstr "Adicionar um host"
+
+#: ui/settings.slint
+msgid "Run devices on another computer that has jidr installed."
+msgstr "Execute dispositivos em outro computador que tenha o jidr instalado."
+
+#: ui/settings.slint
+msgid "What the sidebar and the CLI call it, such as mac-mini."
+msgstr "Como a barra lateral e a CLI o chamam, por exemplo mac-mini."
+
+#: ui/settings.slint
+msgid "Address"
+msgstr "Endereço"
+
+#: ui/settings.slint
+msgid "Pairing token"
+msgstr "Token de pareamento"
+
+#: ui/settings.slint
+msgid "Run jidr server pair on the server and paste the token it prints."
+msgstr "Execute jidr server pair no servidor e cole o token que ele mostra."
+
+#: ui/settings.slint
+msgid "Adding…"
+msgstr "Adicionando…"
+
+#: ui/settings.slint
+msgid "Add host"
+msgstr "Adicionar host"
+
+#: ui/settings.slint
+msgid "Remove {}?"
+msgstr "Remover {}?"
+
+#: ui/settings.slint
+msgid "Its devices stay on that computer; this one stops showing them, and their tabs close. You can add the host again later."
+msgstr "Os dispositivos continuam naquele computador; este deixa de mostrá-los e as abas deles fecham. Você pode adicionar o host de novo depois."
 
 #: ui/shell.slint
 msgid "Library"

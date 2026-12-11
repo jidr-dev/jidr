@@ -183,6 +183,24 @@ export struct UsageRow {
     size: string,
 }
 
+/// One saved host in Settings › Hosts (#140, D53).
+export struct HostRow {
+    name: string,
+    /// `ssh://user@host` or `jidr://host:port`.
+    url: string,
+    state: ConnState,
+    /// The state in words: "connected", "unreachable"…
+    state-text: string,
+    /// The last test: "jidr 0.9.0 · protocol 0.1 · 3 devices, 1 running ·
+    /// 3 of 12 GB in use", or its error; "" before the first test.
+    probe: string,
+    probe-failed: bool,
+    /// How to fix the error, when there is a known fix; "" otherwise.
+    hint: string,
+    /// A test is running.
+    testing: bool,
+}
+
 export enum PaletteKind { action, device, setting }
 
 export struct PaletteItem {

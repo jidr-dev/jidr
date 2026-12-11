@@ -2,7 +2,7 @@
 //! event-driven reload, and reconnect after the daemon goes away, for the
 //! local daemon and for a saved host behind the fake `ssh` (D53), calls
 //! that move files on a saved host, and device actions sent through their
-//! host's bridge.
+//! host's bridge, and hosts added and removed in Settings › Hosts.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 // `JIDR_SSH` points the remote bridges at the fake `ssh`. It is set before
 // the test starts any thread, and nextest runs each test in its own process.
@@ -186,7 +186,7 @@ mod remote {
     use jidr_core::{Device, DeviceStatus, Endpoint, JidrPaths};
     use jidr_testkit::{FakeSsh, install_fake_fn, install_fake_ssh_hosts};
     use jidr_ui::app::Ctx;
-    use slint::ComponentHandle;
+    use slint::{ComponentHandle, Model};
     use uuid::Uuid;
 
     /// What `jidr daemon dial` sends first: marks the connection remote.
@@ -550,6 +550,106 @@ mod remote {
         assert_eq!(left, 0, "the upload is removed after the command");
 
         drop(bridges);
+        rt.block_on(local.stop());
+        rt.block_on(mini.stop());
+    }
+    /// RB5: Settings › Hosts › Add host with a bare `user@host` saves
+    /// `ssh://user@host` in `hosts.json`, starts the host's bridge (which
+    /// reaches the host's daemon through the fake `ssh`) and tests it. The
+    /// test's answer comes back through Slint's event loop, which the
+    /// offscreen platform doesn't run: the row says it is testing, and the
+    /// same probe answers through the fake here.
+    #[test]
+    fn adding_a_host_in_settings_saves_it_starts_its_bridge_and_tests_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mini_root = tmp.path().join("mini");
+        let Endpoint::Unix(socket) = JidrPaths::under(mini_root.join("j")).endpoint() else {
+            panic!("a Unix socket");
+        };
+        let ssh = install_ssh(
+            &tmp.path().join("bin"),
+            &socket,
+            &tmp.path().join("stop-mini"),
+            false,
+        );
+        // SAFETY: no other thread runs yet; see the file's note.
+        unsafe { std::env::set_var("JIDR_SSH", &ssh) };
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let local = rt
+            .block_on(TestDaemon::start(&tmp.path().join("local")))
+            .unwrap();
+        let mini = rt.block_on(TestDaemon::start(&mini_root)).unwrap();
+        create(&rt, &mini.paths, "On mini");
+
+        jidr_ui::offscreen::init().unwrap();
+        let app = jidr_ui::AppWindow::new().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let ctx = Rc::new(Ctx {
+            app: app.clone_strong(),
+            bridges: Bridges::new(local.paths.clone(), move |u| {
+                let _ = tx.send(u);
+            })
+            .unwrap(),
+            state: jidr_ui::app::state(),
+            prefs: RefCell::default(),
+            paths: local.paths.clone(),
+            windows: RefCell::default(),
+            catalog: RefCell::default(),
+            pending_confirm: RefCell::default(),
+            player: RefCell::default(),
+            pending_exhausted: RefCell::default(),
+        });
+        let win = jidr_ui::SettingsWindow::new().unwrap();
+        jidr_ui::settings::hosts::wire(&win, &ctx);
+        ctx.windows.borrow_mut().push(Box::new(win.clone_strong()));
+        assert_eq!(win.get_hosts().row_count(), 0, "no hosts saved yet");
+
+        // A reserved name is refused with jidr-client's words; nothing is saved.
+        jidr_ui::settings::hosts::add(&ctx, &win.as_weak(), "local", MINI, "");
+        assert!(
+            win.get_add_error().contains("reserved"),
+            "{}",
+            win.get_add_error()
+        );
+        assert!(Hosts::load(&local.paths).unwrap().list().is_empty());
+
+        win.set_add_open(true);
+        jidr_ui::settings::hosts::add(&ctx, &win.as_weak(), "mini", MINI, "");
+        let saved = Hosts::load(&local.paths).unwrap();
+        assert_eq!(saved.get("mini").unwrap().url, format!("ssh://{MINI}"));
+        assert!(!win.get_add_open(), "the sheet closed");
+        let rows: Vec<_> = win.get_hosts().iter().collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "mini");
+        assert!(rows[0].testing, "the new host is being tested");
+
+        // Its bridge connects through the fake `ssh` and loads mini's device.
+        let mut rx = Waiter {
+            rx,
+            backlog: Vec::new(),
+        };
+        rx.wait(
+            "mini online",
+            |u| matches!(u, Update::Conn(h, Conn::Online) if is_mini(h)),
+        );
+        rx.wait(
+            "mini's device",
+            |u| matches!(u, Update::Data(h, d) if is_mini(h) && d.devices.len() == 1),
+        );
+        let probe = rt
+            .block_on(jidr_client::probe::probe_host(&local.paths, "mini", "gui"))
+            .unwrap();
+        assert_eq!(probe.devices, 1);
+        assert!(jidr_ui::settings::hosts::probe_text(&probe).contains("1 device"));
+
+        // Removing it stops the bridge and takes it out of hosts.json.
+        jidr_ui::settings::hosts::remove(&ctx, "mini");
+        assert!(ctx.bridges.get(&HostKey::Remote("mini".into())).is_none());
+        assert!(Hosts::load(&local.paths).unwrap().list().is_empty());
+        assert_eq!(win.get_hosts().row_count(), 0);
+
+        drop(ctx);
         rt.block_on(local.stop());
         rt.block_on(mini.stop());
     }
