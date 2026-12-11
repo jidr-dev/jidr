@@ -41,3 +41,7 @@ Third-party attributions:
   (https://github.com/MobAI-App/simslim). The method (one `launchctl
   disable` per label through `simctl spawn`, a reboot, a `print-disabled`
   read-back) and the `phys_footprint` measurement follow simslim's.
+- The daemon encodes screen stream frames with the jpeg-encoder crate
+  (https://github.com/vstroebel/jpeg-encoder), licensed under the MIT
+  License or the Apache License 2.0, and the IJG License: this software is
+  based in part on the work of the Independent JPEG Group.

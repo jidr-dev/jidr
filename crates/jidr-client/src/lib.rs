@@ -47,7 +47,8 @@ const SPAWN_TIMEOUT: Duration = Duration::from_secs(15);
 /// The first release that has each command a remote server may lack, for
 /// [`Client::require_command`]. Commands older than D53 are not listed.
 /// `transfer.*`, `simulator.renew` and `stream.open` landed after v0.11.0, so
-/// they name the release after it.
+/// they name the release after it. `stream.open.screen` is `stream.open`'s
+/// `kind: "screen"` (#140), which isn't a command of its own.
 const FIRST_RELEASE: &[(&str, &str)] = &[
     ("input.tap", "0.11.0"),
     ("input.swipe", "0.11.0"),
@@ -63,7 +64,13 @@ const FIRST_RELEASE: &[(&str, &str)] = &[
     ("transfer.delete", "0.12.0"),
     ("stream.open", "0.12.0"),
     ("transfer.put", "0.12.0"),
+    (SCREEN_STREAMS, SCREEN_RELEASE),
 ];
+
+/// The key of screen streams in [`first_release`].
+const SCREEN_STREAMS: &str = "stream.open.screen";
+/// The first release with screen streams.
+const SCREEN_RELEASE: &str = "0.12.0";
 
 /// The release that first had `command`, when the table knows it.
 pub fn first_release(command: &str) -> Option<&'static str> {
@@ -71,6 +78,41 @@ pub fn first_release(command: &str) -> Option<&'static str> {
         .iter()
         .find(|(c, _)| *c == command)
         .map(|(_, v)| *v)
+}
+
+/// Whether the release `server` (`1.2.3`, maybe with a `-pre` or `+build`
+/// suffix, which is ignored) comes before `release`. A version that doesn't
+/// parse is never older.
+fn older_than(server: &str, release: &str) -> bool {
+    fn parts(v: &str) -> Option<(u64, u64, u64)> {
+        let core = v.split(['-', '+']).next()?;
+        let mut it = core.split('.').map(|p| p.parse::<u64>().ok());
+        let parsed = (it.next()??, it.next()??, it.next()??);
+        it.next().is_none().then_some(parsed)
+    }
+    matches!((parts(server), parts(release)), (Some(s), Some(r)) if s < r)
+}
+
+/// Whether `refusal` of a screen's `stream.open` is what a server without
+/// screen streams answers: it has no `stream.open`, or it refuses `codecs`
+/// as an unknown field before it reads `kind` (the client always sends
+/// `codecs`). Any other refusal (`not_found` for a mistyped device…) is the
+/// server's own answer, whatever version it says.
+fn refuses_screens(refusal: &JidrError) -> bool {
+    is_unknown_method(refusal)
+        || (refusal.code == ErrorCode::Usage && refusal.message.contains("unknown field `codecs`"))
+}
+
+/// The `daemon_stale` error for a server older than screen streams that
+/// refused a screen's `stream.open` as [`refuses_screens`] says.
+fn screen_missing(server: &str, refusal: &JidrError) -> JidrError {
+    let mut e = command_missing(server, SCREEN_STREAMS);
+    e.message = format!(
+        "the server runs jidr {server}, which has no screen streams; it needs jidr \
+         {SCREEN_RELEASE} or later (it answered: {})",
+        refusal.message
+    );
+    e
 }
 
 /// What a daemon answers to a method it doesn't have (`unknown method …`).
@@ -656,6 +698,32 @@ impl Client {
     /// and keeps answering calls. A refused `stream.open` comes back typed
     /// (`not_found` for a stopped device, `usage` for bad params).
     pub async fn open_stream(&self, params: StreamOpenParams) -> JidrResult<stream::Stream> {
+        self.open_frames(params, false).await
+    }
+
+    /// Opens a device's screen (`stream.open` with `kind: "screen"`, #140)
+    /// on a new connection, as [`open_stream`](Self::open_stream) does,
+    /// asking for JPEG frames (`codecs: ["jpeg"]`). Read frames with the
+    /// [`ScreenReader`](stream::ScreenReader) and ack each one once it is
+    /// used; send input with the [`ScreenWriter`](stream::ScreenWriter). A
+    /// refusal comes back typed, except from a remote server whose release
+    /// predates screen streams and refuses the way such a server does (no
+    /// `stream.open`, or `codecs` an unknown field): that is `daemon_stale`
+    /// with `details {remote, server_too_old, command: "stream.open.screen",
+    /// server_version, needs_version}`. Any other refusal stays typed, from
+    /// a server built from a checkout that still says an older version too.
+    pub async fn open_screen(&self, open: stream::ScreenOpen) -> JidrResult<stream::Screen> {
+        stream::Screen::new(self.open_frames(open.params(), true).await?)
+    }
+
+    /// `stream.open` on a new connection. `screen` maps a remote server's
+    /// refusal to `daemon_stale` when it is an older server's
+    /// ([`refuses_screens`]).
+    async fn open_frames(
+        &self,
+        params: StreamOpenParams,
+        screen: bool,
+    ) -> JidrResult<stream::Stream> {
         let (events, _) = broadcast::channel(1);
         let params = serde_json::to_value(params).ctx(ErrorCode::Unexpected, "encoding params")?;
         let (hold, host, server, (mut r, mut w)) = match &self.origin {
@@ -679,6 +747,13 @@ impl Client {
         let opened = exchange(&mut r, &mut w, 2, "stream.open", params, &events)
             .await
             .map_err(|e| match &server {
+                Some(hello)
+                    if screen
+                        && refuses_screens(&e)
+                        && older_than(&hello.version, SCREEN_RELEASE) =>
+                {
+                    screen_missing(&hello.version, &e)
+                }
                 // A server older than D53's streams doesn't know the method.
                 Some(hello) if is_unknown_method(&e) => {
                     command_missing(&hello.version, "stream.open")
@@ -1238,8 +1313,22 @@ pub fn error_from_rpc(e: &RpcError) -> JidrError {
 
 #[cfg(test)]
 mod tests {
-    use super::{bundled_jidr, untrusted_overrides};
+    use super::{bundled_jidr, first_release, older_than, untrusted_overrides};
     use std::path::Path;
+
+    #[test]
+    fn screen_streams_name_their_release_and_versions_compare_by_number() {
+        assert_eq!(first_release("stream.open.screen"), Some("0.12.0"));
+        assert!(older_than("0.11.0", "0.12.0"));
+        assert!(older_than("0.9.9", "0.12.0"));
+        assert!(older_than("0.11.0-dev", "0.12.0"));
+        assert!(!older_than("0.12.0", "0.12.0"));
+        assert!(!older_than("0.12.1+abc", "0.12.0"));
+        assert!(!older_than("1.0.0", "0.12.0"));
+        // A version that doesn't parse is never older.
+        assert!(!older_than("dev", "0.12.0"));
+        assert!(!older_than("0.11", "0.12.0"));
+    }
 
     /// RF29: a daemon started from an ssh session keeps only `JIDR_HOME` of
     /// the `JIDR_*` variables.

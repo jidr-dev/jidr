@@ -246,7 +246,7 @@ The protocol details are under "TLS listener" in [control-protocol.md](control-p
 
 What is not there yet (the CLI and MCP only; no desktop app):
 
-- **No desktop app.** Jidr.app doesn't show remote hosts or their devices yet (phase 2, [#140](https://github.com/jidr-dev/jidr/issues/140)). There is no remote video stream, so there is no remote player.
+- **No desktop app.** Jidr.app doesn't show remote hosts or their devices yet (phase 2, [#140](https://github.com/jidr-dev/jidr/issues/140)), so there is no remote player. The daemon already streams a device's screen (an emulator, a USB phone or, on a Mac, an iOS simulator) as JPEG frames over a `stream.open` connection (`kind: "screen"`, see [Screen streams](control-protocol.md#screen-streams)); the app will use it.
 - **Interactive shells need a macOS or Linux client.** `jidr phone shell mini/<serial>` without a command opens a shell on the phone through a stream (raw terminal, window resizes, the shell's exit code); on a Windows client it is a usage error (exit 2), give it a command. `jidr device shell mini/<name>` (an emulator) works the same way through a `shell` stream; with a command (`jidr device shell mini/<name> echo hi`) it runs with no PTY and no stdin, like `phone shell … <command…>`, on every client. Neither interactive form runs inside `jidr shell`.
 - **Synced folders run in the foreground.** `jidr --host mini sync start Pixel ./dist` keeps running while it syncs and Ctrl-C stops it (a second Ctrl-C, or 10 seconds without an answer, quits at once; the server ends the sync when the connection closes); there is no `--no-wait`, and the sync ends when the connection is gone for good. After a dropped connection the sync starts again and keeps the server's copy, so files you deleted meanwhile are deleted on the device too. The server takes only names Windows could hold too: a name with `:`, `\`, `"<>|?*` or a control character, one ending in `.` or a space, or a Windows device name (`CON`, `NUL`, `AUX`, `COM1`, `LPT1`…, with any extension, so `aux.c` too) isn't synced (each change prints "Couldn't sync …"), though a local sync takes it. See [cli.md](cli.md#remote-hosts).
 - **adb forwarding is for emulators.** `jidr remote adb` reaches a running emulator's adb port, not its console or gRPC ports, and not a USB phone (use `jidr phone shell` for a phone).
@@ -258,6 +258,29 @@ What is not there yet (the CLI and MCP only; no desktop app):
 - **Local-only commands.** `doctor`, `uninstall`, `server install|uninstall|listen|pair|clients` and `daemon run|stop` act on the machine you run them on and refuse `--host`.
 
 The server's confinement also isn't a boundary on a Mac with Xcode (see above).
+
+## Measuring a screen stream
+
+Gate 0b measures screen streams before the desktop app plays remote screens (#140). The probe is an example in `jidr-client`, built from a checkout and not installed:
+
+```bash
+cargo run -p jidr-client --example screen_probe -- --host mini --device Pixel --size 400
+cargo run -p jidr-client --example screen_probe -- --host mini --device Pixel --size 800 --seconds 30
+```
+
+`--host` is a host from `jidr remote list`; leave it out to measure the local daemon (the baseline without a link). `--target` is `emulator` (the default), `physical` (a phone's serial) or `simulator` (a UDID). `--size` (400 or 800) is the longest side of the frames asked for, and `--seconds` (default 30) how long the stream is held: scroll an app on the device meanwhile. The probe acks each frame as it arrives, as a player does once it has shown one, then prints one JSON line, like this one (made-up figures):
+
+```json
+{"host":"mini","target":"emulator","device":"Pixel","size":400,"codec":"jpeg","device_size":[1080,2400],"frame_size":[180,400],"seconds":30.0,"frames":720,"fps":24.0,"mbit_s":4.2,"frame_bytes":{"min":14012.0,"median":21730.0,"max":30544.0},"jitter_ms":{"median":2.1,"p95":9.8,"max":31.0},"rtt_ms":0.6,"closed":null}
+```
+
+- `fps` and `mbit_s` are over the whole hold; `mbit_s` counts the frames as sent (framing, prefix and JPEG).
+- `frame_bytes` are the JPEGs' sizes.
+- `jitter_ms` is each frame's arrival minus its capture time (`captured_ms`), both relative to the first frame.
+- `rtt_ms` is the median of 5 `daemon.status` calls, the link's round trip.
+- `closed` is the stream's close when it ended before the time was up.
+
+The gate passes at 20 fps or more at 400 px within 15 Mbit/s. A server older than screen streams answers `daemon_stale` ("needs jidr 0.12.0"), and only when it refuses the way such a server does (no `stream.open`, or `codecs` an unknown field). A server built from a checkout before v0.12.0 still says 0.11.0, but its other refusals, such as `not_found` for a mistyped `--device` or a stopped emulator, come back as they are. An emulator's screen that doesn't change sends no frames, so keep the app scrolling for the whole hold.
 
 ## What gate 0a measured
 

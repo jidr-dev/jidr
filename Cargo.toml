@@ -96,6 +96,10 @@ rustyline = { version = "19.0", default-features = false, features = ["with-file
 rmcp = "3.5"
 slint = "1.18"
 png = "0.18"
+# Screen streams (#140, D53): the daemon encodes frames as JPEG (pure Rust; MIT OR Apache-2.0 AND IJG,
+# attributed in NOTICE); zune-jpeg decodes them (the daemon's tests, then the app).
+jpeg-encoder = "0.7.1"
+zune-jpeg = "0.5.15"
 base64 = "0.22"
 # The GUI's translations (issue #29): macOS preferred languages, and the
 # catalogs build.rs compiles in (the same parser Slint uses).

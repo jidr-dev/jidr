@@ -10,6 +10,7 @@ pub mod discovery;
 pub mod fake;
 pub mod grpc;
 pub mod ports;
+pub mod screen;
 pub mod testing;
 
 use std::ffi::OsString;
@@ -25,6 +26,7 @@ pub use aosp::AospBackend;
 pub use console::Console;
 pub use crash::{CrashKind, CrashReport};
 pub use ports::{PortAllocator, Ports};
+pub use screen::{DeviceInput, FrameStream, InputSink, RawFrame, map_touch};
 
 /// What to launch.
 #[derive(Debug, Clone)]
@@ -267,6 +269,27 @@ pub trait Backend: Send + Sync + std::fmt::Debug {
     /// can't be measured.
     async fn footprint_mb(&self, _instance: &InstanceInfo) -> Option<u64> {
         None
+    }
+
+    /// The instance's screen as raw frames, scaled into `width` × `height`
+    /// with the device's aspect ratio and never above the device's size; 0
+    /// for either side is the device's size (#140, D53). Each frame is drawn
+    /// upright and carries its rotation. The stream ends when the device
+    /// stops; drop it to stop capturing.
+    async fn screen_frames(
+        &self,
+        _instance: &InstanceInfo,
+        _width: u32,
+        _height: u32,
+    ) -> JidrResult<FrameStream> {
+        Err(screen::unavailable())
+    }
+
+    /// Live input for the instance: touches in panel pixels (see
+    /// [`map_touch`]), W3C keys, text and the wheel (#140, D53). Dropping
+    /// the sink ends the input channel.
+    async fn screen_input(&self, _instance: &InstanceInfo) -> JidrResult<InputSink> {
+        Err(screen::unavailable())
     }
 }
 

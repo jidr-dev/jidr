@@ -67,56 +67,128 @@ pub fn png_size(png: &[u8]) -> Option<(u32, u32)> {
 /// emulator does for its gRPC screenshots; returns (png, width, height).
 /// Smaller images come back as they are.
 pub fn fit_png(png: &[u8], max: u32) -> JidrResult<(Vec<u8>, u32, u32)> {
-    let bad = |e: &dyn std::fmt::Display| JidrError::unexpected(format!("screenshot PNG: {e}"));
-    let mut dec = png::Decoder::new(std::io::Cursor::new(png));
-    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = dec.read_info().map_err(|e| bad(&e))?;
-    let mut buf = vec![
-        0;
-        reader
-            .output_buffer_size()
-            .ok_or_else(|| bad(&"too large"))?
-    ];
-    let info = reader.next_frame(&mut buf).map_err(|e| bad(&e))?;
-    let (w, h) = (info.width, info.height);
-    let channels = info.color_type.samples();
+    let (buf, w, h, channels) = decode(png)?;
     let k = (f64::from(max) / f64::from(w.max(h).max(1))).min(1.0);
     if k >= 1.0 {
         return Ok((png.to_vec(), w, h));
     }
-    let (nw, nh) = (
-        ((f64::from(w) * k).round() as u32).max(1),
-        ((f64::from(h) * k).round() as u32).max(1),
-    );
-    let mut out = Vec::with_capacity((nw * nh * 3) as usize);
+    let (nw, nh) = scaled(w, h, k);
+    let out = box_filter(&buf, (w, h), channels, (nw, nh), 3);
+    let mut png_out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut png_out, nw, nh);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut wr = enc.write_header().map_err(|e| bad_png(&e))?;
+        wr.write_image_data(&out).map_err(|e| bad_png(&e))?;
+    }
+    Ok((png_out, nw, nh))
+}
+
+/// A PNG's pixels as 8-bit RGBA, top row first: (rgba, width, height). Grey
+/// images repeat their one channel; images without alpha are opaque.
+pub fn png_rgba(png: &[u8]) -> JidrResult<(Vec<u8>, u32, u32)> {
+    let (buf, w, h, channels) = decode(png)?;
+    let rgba = match channels {
+        4 => buf,
+        _ => buf
+            .chunks_exact(channels.max(1))
+            .flat_map(|px| match *px {
+                [g] => [g, g, g, u8::MAX],
+                [g, a] => [g, g, g, a],
+                [r, g, b] => [r, g, b, u8::MAX],
+                _ => [0, 0, 0, u8::MAX],
+            })
+            .collect(),
+    };
+    Ok((rgba, w, h))
+}
+
+/// Scales `width` × `height` RGBA pixels down to fit a `max_width` ×
+/// `max_height` box with the same box filter as [`fit_png`], keeping the
+/// aspect ratio; a side of 0 doesn't limit. Returns (rgba, width, height);
+/// smaller images come back as they are.
+pub fn fit_rgba(
+    rgba: Vec<u8>,
+    (width, height): (u32, u32),
+    (max_width, max_height): (u32, u32),
+) -> (Vec<u8>, u32, u32) {
+    let side = |max: u32, len: u32| {
+        if max == 0 {
+            1.0
+        } else {
+            f64::from(max) / f64::from(len.max(1))
+        }
+    };
+    let k = side(max_width, width).min(side(max_height, height));
+    if k >= 1.0 {
+        return (rgba, width, height);
+    }
+    let (nw, nh) = scaled(width, height, k);
+    let out = box_filter(&rgba, (width, height), 4, (nw, nh), 4);
+    (out, nw, nh)
+}
+
+fn bad_png(e: &dyn std::fmt::Display) -> JidrError {
+    JidrError::unexpected(format!("screenshot PNG: {e}"))
+}
+
+/// A PNG's 8-bit samples: (samples, width, height, samples per pixel).
+fn decode(png: &[u8]) -> JidrResult<(Vec<u8>, u32, u32, usize)> {
+    let mut dec = png::Decoder::new(std::io::Cursor::new(png));
+    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = dec.read_info().map_err(|e| bad_png(&e))?;
+    let mut buf = vec![
+        0;
+        reader
+            .output_buffer_size()
+            .ok_or_else(|| bad_png(&"too large"))?
+    ];
+    let info = reader.next_frame(&mut buf).map_err(|e| bad_png(&e))?;
+    buf.truncate(info.buffer_size());
+    Ok((buf, info.width, info.height, info.color_type.samples()))
+}
+
+/// `width` × `height` scaled by `k`, rounded, at least 1 × 1.
+fn scaled(width: u32, height: u32, k: f64) -> (u32, u32) {
+    (
+        ((f64::from(width) * k).round() as u32).max(1),
+        ((f64::from(height) * k).round() as u32).max(1),
+    )
+}
+
+/// The box filter: each pixel of the `nw` × `nh` result is the mean of the
+/// source pixels it covers, `out` channels each (a source with fewer
+/// channels repeats its last one).
+fn box_filter(
+    src: &[u8],
+    (w, h): (u32, u32),
+    channels: usize,
+    (nw, nh): (u32, u32),
+    out: usize,
+) -> Vec<u8> {
+    let mut pixels = Vec::with_capacity(nw as usize * nh as usize * out);
+    let mut sum = vec![0u32; out];
     for y in 0..nh {
         let (y0, y1) = (y * h / nh, ((y + 1) * h / nh).max(y * h / nh + 1));
         for x in 0..nw {
             let (x0, x1) = (x * w / nw, ((x + 1) * w / nw).max(x * w / nw + 1));
-            let mut sum = [0u32; 3];
+            sum.fill(0);
             let mut n = 0;
             for sy in y0..y1.min(h) {
                 for sx in x0..x1.min(w) {
                     let i = (sy * w + sx) as usize * channels;
                     for (c, s) in sum.iter_mut().enumerate() {
                         // Grey images repeat their one channel.
-                        *s += u32::from(buf.get(i + c.min(channels - 1)).copied().unwrap_or(0));
+                        *s += u32::from(src.get(i + c.min(channels - 1)).copied().unwrap_or(0));
                     }
                     n += 1;
                 }
             }
-            out.extend(sum.iter().map(|s| (s / n.max(1)) as u8));
+            pixels.extend(sum.iter().map(|s| (s / n.max(1)) as u8));
         }
     }
-    let mut png_out = Vec::new();
-    {
-        let mut enc = png::Encoder::new(&mut png_out, nw, nh);
-        enc.set_color(png::ColorType::Rgb);
-        enc.set_depth(png::BitDepth::Eight);
-        let mut wr = enc.write_header().map_err(|e| bad(&e))?;
-        wr.write_image_data(&out).map_err(|e| bad(&e))?;
-    }
-    Ok((png_out, nw, nh))
+    pixels
 }
 
 #[cfg(test)]
@@ -147,6 +219,50 @@ mod tests {
             (40, 100, true),
             "small screens stay as they are"
         );
+    }
+
+    #[test]
+    fn png_pixels_become_rgba_and_are_fitted_in_a_box() {
+        let png = rgba_png(40, 100);
+        let (rgba, w, h) = png_rgba(&png).unwrap();
+        assert_eq!((w, h, rgba.len()), (40, 100, 40 * 100 * 4));
+        assert!(rgba.iter().all(|&b| b == 200));
+        let (out, w, h) = fit_rgba(rgba.clone(), (40, 100), (20, 1000));
+        assert_eq!((w, h, out.len()), (20, 50, 20 * 50 * 4));
+        assert!(
+            out.iter().all(|&b| b == 200),
+            "the box filter keeps a flat colour"
+        );
+        // The tighter side decides; 0 doesn't limit.
+        assert_eq!(fit_rgba(rgba.clone(), (40, 100), (1000, 25)).1, 10);
+        assert_eq!(fit_rgba(rgba.clone(), (40, 100), (0, 50)).1, 20);
+        let (same, w, h) = fit_rgba(rgba.clone(), (40, 100), (0, 0));
+        assert_eq!((w, h, same == rgba), (40, 100, true));
+        assert_eq!(fit_rgba(rgba.clone(), (40, 100), (400, 400)).1, 40);
+    }
+
+    #[test]
+    fn grey_and_rgb_pngs_become_opaque_rgba() {
+        let mut png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png, 2, 1);
+            enc.set_color(png::ColorType::Grayscale);
+            let mut wr = enc.write_header().unwrap();
+            wr.write_image_data(&[10, 20]).unwrap();
+        }
+        assert_eq!(
+            png_rgba(&png).unwrap(),
+            (vec![10, 10, 10, 255, 20, 20, 20, 255], 2, 1)
+        );
+        let mut png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png, 1, 1);
+            enc.set_color(png::ColorType::Rgb);
+            let mut wr = enc.write_header().unwrap();
+            wr.write_image_data(&[1, 2, 3]).unwrap();
+        }
+        assert_eq!(png_rgba(&png).unwrap(), (vec![1, 2, 3, 255], 1, 1));
+        assert!(png_rgba(b"not a png").is_err());
     }
 
     #[test]

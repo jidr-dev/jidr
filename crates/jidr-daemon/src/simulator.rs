@@ -1910,15 +1910,33 @@ impl SimulatorProvider {
         ctx: &CallCtx,
         udid: &str,
     ) -> JidrResult<Arc<crate::sim_runner::Runner>> {
-        if !cfg!(target_os = "macos") {
-            return Err(JidrError::sdk(
-                "iOS simulators are not supported on this platform",
-            ));
-        }
+        supported()?;
         let hub = self.hub();
         let report = |m: &str| ctx.report(None, m);
         hub.runners.get(udid, &hub.cache, &hub.logs, &report).await
     }
+}
+
+/// `sdk` off macOS: the XCTest runner and Xcode's downloads need a Mac. A
+/// runtime check, so the code around it is built (and linted) everywhere.
+pub(crate) fn supported() -> JidrResult<()> {
+    if cfg!(target_os = "macos") {
+        Ok(())
+    } else {
+        Err(JidrError::sdk(
+            "iOS simulators are not supported on this platform",
+        ))
+    }
+}
+
+/// `simctl` and the UDID of the booted simulator `selector` names, looked up
+/// as every `simulator.*` command looks it up (`not_found` when there is no
+/// such simulator or it isn't booted): a screen stream's target (#140).
+pub(crate) async fn booted_udid(state: Arc<State>, selector: &str) -> JidrResult<(Simctl, String)> {
+    let provider = SimulatorProvider::new(state);
+    let simctl = provider.hub().simctl().await?;
+    let s = provider.booted(&simctl, selector).await?;
+    Ok((simctl, s.udid))
 }
 
 impl State {
@@ -2447,11 +2465,7 @@ async fn runtime_download(ctx: &CallCtx, p: DownloadParams) -> JidrResult<Value>
             )));
         }
     };
-    if !cfg!(target_os = "macos") {
-        return Err(JidrError::sdk(
-            "iOS simulators are not supported on this platform",
-        ));
-    }
+    supported()?;
     let mut cmd = tokio::process::Command::new("/usr/bin/xcrun");
     cmd.no_console();
     cmd.args(["xcodebuild", "-downloadPlatform", platform]);
