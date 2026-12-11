@@ -123,11 +123,11 @@ pub fn sync(ctx: &Rc<Ctx>) {
     ctx.app.set_phone_has_frame(false);
     ctx.app.set_phone_rate("".into());
     let Some(serial) = want else { return };
-    let Some(client) = ctx.bridge.client() else {
+    let Some(client) = ctx.bridges.local().client() else {
         return;
     };
     let weak = ctx.app.as_weak();
-    let task = ctx.bridge.handle().spawn(async move {
+    let task = ctx.bridges.local().handle().spawn(async move {
         let info: PhoneConnectInfo = match client
             .call_as("physical.connect_info", json!({ "device": serial }))
             .await
@@ -285,7 +285,7 @@ fn pointer(ctx: &Rc<Ctx>, kind: i32, x: f32, y: f32) {
             json!({ "device": phone.serial, "x1": from.0, "y1": from.1, "x2": to.0, "y2": to.1, "duration_ms": ms }),
         ),
     };
-    ctx.bridge.call(method, params, report(&w, ""));
+    ctx.bridges.local().call(method, params, report(&w, ""));
 }
 
 fn action(ctx: &Rc<Ctx>, a: &str) {
@@ -301,7 +301,7 @@ fn action(ctx: &Rc<Ctx>, a: &str) {
             sync(ctx);
         }
         "back" | "home" | "recents" | "power" | "volume_up" | "volume_down" => {
-            ctx.bridge.call(
+            ctx.bridges.local().call(
                 "physical.key",
                 json!({ "device": serial, "key": a }),
                 report(&w, ""),
@@ -309,7 +309,7 @@ fn action(ctx: &Rc<Ctx>, a: &str) {
         }
         "screenshot" => {
             let w2 = w.clone();
-            ctx.bridge.call(
+            ctx.bridges.local().call(
                 "physical.screenshot",
                 json!({ "device": serial }),
                 move |r| match r {
@@ -344,7 +344,7 @@ fn action(ctx: &Rc<Ctx>, a: &str) {
                 "Reboot",
                 move || {
                     let w = c2.app.as_weak();
-                    c2.bridge.call(
+                    c2.bridges.local().call(
                         "physical.reboot",
                         json!({ "device": serial }),
                         report(&w, &format!("Rebooting {name}")),
@@ -360,7 +360,7 @@ fn record(ctx: &Rc<Ctx>, serial: &str) {
     let w = ctx.app.as_weak();
     let busy = SCREEN.with(|s| s.borrow().recording.is_some());
     if busy {
-        ctx.bridge.call(
+        ctx.bridges.local().call(
             "physical.record_stop",
             json!({ "device": serial }),
             report(&w, "Saving the recording…"),
@@ -370,7 +370,7 @@ fn record(ctx: &Rc<Ctx>, serial: &str) {
     SCREEN.with(|s| s.borrow_mut().recording = Some(serial.to_string()));
     ctx.app.set_phone_recording(true);
     let w2 = w.clone();
-    ctx.bridge.run(
+    ctx.bridges.local().run(
         "physical.record",
         json!({ "device": serial }),
         |_| {},
@@ -394,7 +394,7 @@ fn install(ctx: &Rc<Ctx>, serial: &str, name: &str, apk: PathBuf) {
     let w = ctx.app.as_weak();
     let file = file_name(&apk);
     toast(&w, format!("Installing {file}…"));
-    ctx.bridge.call(
+    ctx.bridges.local().call(
         "physical.install",
         json!({ "device": serial, "apk": apk, "replace": true }),
         report(&w, &format!("Installed {file} on {name}")),
@@ -404,7 +404,7 @@ fn install(ctx: &Rc<Ctx>, serial: &str, name: &str, apk: PathBuf) {
 fn push(ctx: &Rc<Ctx>, serial: &str, file: PathBuf) {
     let w = ctx.app.as_weak();
     let name = file_name(&file);
-    ctx.bridge.call(
+    ctx.bridges.local().call(
         "physical.push",
         json!({ "device": serial, "local": file }),
         report(&w, &format!("Copied {name} to /sdcard/Download")),
@@ -465,7 +465,7 @@ fn pull_from(ctx: &Rc<Ctx>, serial: &str, input: &str) {
     };
     let Some(local) = save_as(&base) else { return };
     let w = ctx.app.as_weak();
-    ctx.bridge.call(
+    ctx.bridges.local().call(
         "physical.pull",
         json!({ "device": serial, "remote": remote, "local": local }),
         report(&w, &format!("Saved {}", local.display())),
@@ -477,7 +477,7 @@ fn pull_from(ctx: &Rc<Ctx>, serial: &str, input: &str) {
 fn in_terminal(ctx: &Rc<Ctx>, serial: &str, args: &str) {
     let w = ctx.app.as_weak();
     let args = args.to_string();
-    ctx.bridge.call(
+    ctx.bridges.local().call(
         "physical.connect_info",
         json!({ "device": serial }),
         move |r| match r.and_then(|v| {

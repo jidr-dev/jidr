@@ -195,7 +195,7 @@ pub fn refresh_map(ctx: &Rc<Ctx>) {
     let template = ctx.prefs.borrow().tiles().to_string();
     let cache = ctx.paths.cache.join("tiles");
     let weak = ctx.app.as_weak();
-    ctx.bridge.handle().spawn(async move {
+    ctx.bridges.local().handle().spawn(async move {
         let map = render_map(template, cache, lat, lon).await;
         let _ = slint::invoke_from_event_loop(move || {
             let Some(app) = weak.upgrade() else { return };
@@ -231,7 +231,7 @@ pub fn set_location(ctx: &Rc<Ctx>, device: uuid::Uuid) {
         p["bearing"] = json!(b);
     }
     let w = ctx.app.as_weak();
-    ctx.bridge.call("gps.set", p, move |r| {
+    ctx.bridges.local().call("gps.set", p, move |r| {
         if let Err(e) = r {
             toast(&w, e.message);
         }
@@ -308,7 +308,7 @@ pub fn start_route(ctx: &Rc<Ctx>, device: uuid::Uuid, path: PathBuf) {
     }
     let weak = ctx.app.as_weak();
     let w2 = weak.clone();
-    ctx.bridge.run(
+    ctx.bridges.local().run(
         "gps.route",
         json!({ "device": device, "path": path, "speed": speed, "loop": repeat }),
         move |job| {

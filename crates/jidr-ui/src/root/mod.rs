@@ -86,30 +86,32 @@ pub fn wire(ctx: &Rc<Ctx>) {
     // `root.cacert.install` arrive with a newer daemon; find out whether this
     // one has them.
     let w = ctx.app.as_weak();
-    ctx.bridge.call("commands.list", json!({}), move |r| {
-        let list = r.ok();
-        let has = list
-            .as_ref()
-            .is_some_and(|v| lists_command(v, "root.auto_grant"));
-        let props = list
-            .as_ref()
-            .is_some_and(|v| lists_command(v, "device.props.set"));
-        let certs = list
-            .as_ref()
-            .is_some_and(|v| lists_command(v, "root.cacert.install"));
-        let _ = slint::invoke_from_event_loop(move || {
-            AUTO_GRANT.with(|g| g.set(has));
-            if let Some(app) = w.upgrade() {
-                let ui = app.global::<RootUi>();
-                ui.set_tools_auto_grant_supported(has);
-                ui.set_props_supported(props);
-                ui.set_certs_supported(certs);
-            }
-            if let Some(c) = crate::app::ctx() {
-                sync(&c);
-            }
+    ctx.bridges
+        .local()
+        .call("commands.list", json!({}), move |r| {
+            let list = r.ok();
+            let has = list
+                .as_ref()
+                .is_some_and(|v| lists_command(v, "root.auto_grant"));
+            let props = list
+                .as_ref()
+                .is_some_and(|v| lists_command(v, "device.props.set"));
+            let certs = list
+                .as_ref()
+                .is_some_and(|v| lists_command(v, "root.cacert.install"));
+            let _ = slint::invoke_from_event_loop(move || {
+                AUTO_GRANT.with(|g| g.set(has));
+                if let Some(app) = w.upgrade() {
+                    let ui = app.global::<RootUi>();
+                    ui.set_tools_auto_grant_supported(has);
+                    ui.set_props_supported(props);
+                    ui.set_certs_supported(certs);
+                }
+                if let Some(c) = crate::app::ctx() {
+                    sync(&c);
+                }
+            });
         });
-    });
 }
 
 /// Whether a `commands.list` result has `id`.
@@ -138,7 +140,7 @@ pub fn start(ctx: &Rc<Ctx>, device: Uuid, mode: RootMode) {
             } else {
                 tr!("{} is now unrooted", name)
             };
-            ctx.bridge.run(
+            ctx.bridges.local().run(
                 "root.set",
                 json!({ "device": device, "mode": mode_name(mode) }),
                 |_| {},
@@ -204,7 +206,7 @@ fn full_root(ctx: &Rc<Ctx>, device: Uuid) {
     start_tick();
     if first_boot {
         if matches!(info.device.status, DeviceStatus::Stopped) {
-            ctx.bridge.call(
+            ctx.bridges.local().call(
                 "device.start",
                 json!({ "device": device }),
                 report(&ctx.app.as_weak(), ""),
@@ -218,7 +220,7 @@ fn full_root(ctx: &Rc<Ctx>, device: Uuid) {
 
 fn run_set(ctx: &Rc<Ctx>, device: Uuid) {
     render(ctx);
-    ctx.bridge.run(
+    ctx.bridges.local().run(
         "root.set",
         json!({ "device": device, "mode": "magisk" }),
         |job: &Job| {
@@ -615,7 +617,7 @@ fn sheet_action(ctx: &Rc<Ctx>, action: &str) {
                 SHEET.with(|s| s.borrow_mut().revert_after_cancel = true);
             }
             if let Some(job) = job {
-                ctx.bridge.call(
+                ctx.bridges.local().call(
                     "jobs.cancel",
                     json!({ "job": job }),
                     report(&ctx.app.as_weak(), ""),
@@ -682,7 +684,7 @@ fn tools_action(ctx: &Rc<Ctx>, action: &str, value: &str) {
         "auto-grant" => {
             let enabled = value == "true";
             let w = ctx.app.as_weak();
-            ctx.bridge.call(
+            ctx.bridges.local().call(
                 "root.auto_grant",
                 json!({ "device": device, "enabled": enabled }),
                 move |r| {

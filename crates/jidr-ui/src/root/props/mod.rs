@@ -230,7 +230,8 @@ pub fn sync(ctx: &Rc<Ctx>, info: Option<&DeviceInfo>) {
 }
 
 fn fetch(ctx: &Ctx, id: Uuid) {
-    ctx.bridge
+    ctx.bridges
+        .local()
         .call("device.props.get", json!({ "device": id }), move |r| {
             let values = r.ok().map(|v| values_of(&v["props"]));
             let _ = slint::invoke_from_event_loop(move || {
@@ -287,7 +288,7 @@ fn save(ctx: &Rc<Ctx>, id: Uuid, props: Value) {
     let running = ctx
         .info(id)
         .is_some_and(|i| matches!(i.device.status, DeviceStatus::Running));
-    ctx.bridge.call(
+    ctx.bridges.local().call(
         "device.props.set",
         json!({ "device": id, "props": props }),
         move |r: JidrResult<Value>| {
@@ -327,7 +328,8 @@ fn save(ctx: &Rc<Ctx>, id: Uuid, props: Value) {
 /// "Restart now": stop, then a start — the cold boot the props need.
 fn restart(ctx: &Rc<Ctx>, id: Uuid) {
     let w = ctx.app.as_weak();
-    ctx.bridge
+    ctx.bridges
+        .local()
         .call("device.stop", json!({ "device": id }), move |r| match r {
             Ok(_) => {
                 let _ = slint::invoke_from_event_loop(move || {

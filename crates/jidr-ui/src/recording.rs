@@ -86,7 +86,7 @@ pub fn copy_image(path: &str) {
 /// `media.screenshot`: saved to ~/Pictures/Jidr and copied.
 pub fn screenshot(ctx: &Rc<Ctx>, device: Uuid) {
     let w = ctx.app.as_weak();
-    ctx.bridge.call(
+    ctx.bridges.local().call(
         "media.screenshot",
         json!({ "device": device }),
         move |r| match r {
@@ -112,7 +112,8 @@ pub fn toggle(ctx: &Rc<Ctx>, device: Uuid) {
     let w = ctx.app.as_weak();
     if ACTIVE.with(|a| a.borrow().is_recording(device)) {
         // The job ends and reports the file.
-        ctx.bridge
+        ctx.bridges
+            .local()
             .call("media.record_stop", json!({ "device": device }), move |r| {
                 if let Err(e) = r {
                     toast(&w, e.message);
@@ -126,7 +127,7 @@ pub fn toggle(ctx: &Rc<Ctx>, device: Uuid) {
     });
     show(ctx, Some(device));
     let audio = ctx.prefs.borrow().record_audio;
-    ctx.bridge.run(
+    ctx.bridges.local().run(
         "media.record",
         json!({ "device": device, "audio": audio }),
         move |job| update(device, Some(clock_text(&job.message))),

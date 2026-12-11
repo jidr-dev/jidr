@@ -109,7 +109,7 @@ pub fn sync(ctx: &Rc<Ctx>) {
     let want_px = request_size(p.logical, scale, screen);
     drop(p);
     let weak = ctx.app.as_weak();
-    let handle = ctx.bridge.handle();
+    let handle = ctx.bridges.local().handle();
     let c = ctx.clone();
     let token = crate::app::defer(move |r: jidr_core::JidrResult<Session>| {
         let still_active = |id| active_device(&c).filter(|a| a.1).map(|a| a.0) == Some(id);
@@ -136,7 +136,8 @@ pub fn sync(ctx: &Rc<Ctx>) {
         }
         drop_bench_hooks(&c);
     });
-    ctx.bridge
+    ctx.bridges
+        .local()
         .call("device.connect_info", json!({ "device": id }), move |r| {
             let r = r.and_then(|v| {
                 serde_json::from_value::<ConnectInfo>(v)
@@ -170,7 +171,7 @@ fn current_screen(s: &Session) -> Screen {
 fn spawn_key(ctx: &Ctx, ev: pb::KeyboardEvent) {
     with_session(ctx, |s| {
         let mut c = s.ctl.clone();
-        ctx.bridge.handle().spawn(async move {
+        ctx.bridges.local().handle().spawn(async move {
             let _ = c.send_key(ev).await;
         });
     });
@@ -197,7 +198,7 @@ pub fn wire(ctx: &Rc<Ctx>) {
         with_session(&c, |s| {
             let mut ctl = s.ctl.clone();
             let ev = input::wheel(dx, dy);
-            c.bridge.handle().spawn(async move {
+            c.bridges.local().handle().spawn(async move {
                 let _ = ctl.inject_wheel(tokio_stream::iter(vec![ev])).await;
             });
         });
@@ -243,7 +244,8 @@ pub fn wire(ctx: &Rc<Ctx>) {
         c.player.borrow_mut().log_lines.clear();
         refresh_log(&c);
         if let Some((id, ..)) = active_device(&c) {
-            c.bridge
+            c.bridges
+                .local()
                 .call("logcat.clear", json!({ "device": id }), |_| {});
         }
     });
@@ -334,7 +336,7 @@ fn tool_action(ctx: &Rc<Ctx>, tool: &str) {
     if let Some(key) = input::tool_key(tool) {
         // Same path as the CLI and MCP (`key.press`): hardware buttons go
         // in as evdev codes there.
-        ctx.bridge.call(
+        ctx.bridges.local().call(
             "key.press",
             json!({ "device": id, "key": key }),
             report(&w, ""),
@@ -351,7 +353,7 @@ fn tool_action(ctx: &Rc<Ctx>, tool: &str) {
             let mut vm = ctx.app.get_widgets();
             vm.rotation = q;
             ctx.app.set_widgets(vm);
-            ctx.bridge.call(
+            ctx.bridges.local().call(
                 "sensor.rotate",
                 json!({ "device": id, "angle": 90 * q }),
                 report(&w, ""),
@@ -366,7 +368,7 @@ fn tool_action(ctx: &Rc<Ctx>, tool: &str) {
                     Some(s) => {
                         let on = !s.clipboard_sharing();
                         // The tasks run on the IO runtime.
-                        let _guard = ctx.bridge.handle().enter();
+                        let _guard = ctx.bridges.local().handle().enter();
                         s.set_clipboard_sharing(on);
                         on
                     }
@@ -472,7 +474,7 @@ fn follow_logcat(ctx: &Rc<Ctx>, device: Uuid) -> JoinHandle<()> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<LogLine>>();
     // UI side: drain batches on the event loop.
     let weak = ctx.app.as_weak();
-    let ui = ctx.bridge.handle().spawn(async move {
+    let ui = ctx.bridges.local().handle().spawn(async move {
         while let Some(batch) = rx.recv().await {
             let weak = weak.clone();
             let _ = slint::invoke_from_event_loop(move || {
@@ -495,7 +497,7 @@ fn follow_logcat(ctx: &Rc<Ctx>, device: Uuid) -> JoinHandle<()> {
         }
     });
     let _ = c;
-    ctx.bridge.handle().spawn(async move {
+    ctx.bridges.local().handle().spawn(async move {
         let _ui = AbortOnDrop(ui);
         let Ok(client) = jidr_client::Client::connect(&endpoint, "gui-logcat").await else {
             return;
@@ -574,7 +576,7 @@ pub fn handle_drop(ctx: &Rc<Ctx>, path: &Path) {
         drop::DropAction::FlashZip { path, .. } => {
             let w2 = w.clone();
             toast(&w, tr!("Flashing {}…", name));
-            ctx.bridge.run(
+            ctx.bridges.local().run(
                 "file.flash",
                 json!({ "device": id, "path": path }),
                 |_| {},
@@ -589,7 +591,7 @@ pub fn handle_drop(ctx: &Rc<Ctx>, path: &Path) {
                 Some(n) => tr!("Copied {} to Download. {}", name, n),
                 None => tr!("Copied {} to /sdcard/Download", name),
             };
-            ctx.bridge.call(
+            ctx.bridges.local().call(
                 "file.push",
                 json!({ "device": id, "local": path }),
                 report(&w, &msg),
@@ -616,7 +618,7 @@ fn install_apk(ctx: &Rc<Ctx>, id: Uuid, apk: PathBuf, reinstall: bool) {
     let w = ctx.app.as_weak();
     let name = file_name(&apk.to_string_lossy());
     toast(&w, tr!("Installing {}…", name));
-    let b = ctx.bridge.clone();
+    let b = ctx.bridges.local().clone();
     let apk2 = apk.clone();
     let token = crate::app::defer(move |r: jidr_core::JidrResult<()>| {
         let Some(c) = crate::app::ctx() else { return };
@@ -639,7 +641,7 @@ fn install_apk(ctx: &Rc<Ctx>, id: Uuid, apk: PathBuf, reinstall: bool) {
         }
     });
     let w2 = w.clone();
-    ctx.bridge.handle().spawn(async move {
+    ctx.bridges.local().handle().spawn(async move {
         let call = |method: &'static str, params: serde_json::Value| {
             let b = b.clone();
             async move {

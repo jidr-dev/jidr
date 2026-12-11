@@ -273,7 +273,8 @@ fn call_and_merge(ctx: &Rc<Ctx>, device: Uuid, method: &'static str, mut params:
             }
         }
     });
-    ctx.bridge
+    ctx.bridges
+        .local()
         .call(method, params, move |r| crate::app::fire(token, r));
 }
 
@@ -347,7 +348,8 @@ fn gamepad_action(ctx: &Rc<Ctx>, id: Uuid, action: &str, value: &str) -> bool {
     vm.gamepad = on;
     ctx.app.set_widgets(vm);
     if !on {
-        ctx.bridge
+        ctx.bridges
+            .local()
             .call("input.gamepad.disconnect", json!({ "device": id }), |_| {});
         return true;
     }
@@ -367,7 +369,7 @@ fn gamepad_action(ctx: &Rc<Ctx>, id: Uuid, action: &str, value: &str) -> bool {
         }
         load(&c);
     });
-    ctx.bridge.run(
+    ctx.bridges.local().run(
         "input.gamepad.connect",
         json!({ "device": id }),
         |_| {},
@@ -388,7 +390,7 @@ fn fingerprint_action(ctx: &Rc<Ctx>, id: Uuid, action: &str, value: &str) -> boo
             toast(&c.app.as_weak(), text);
         }
     });
-    ctx.bridge.call(
+    ctx.bridges.local().call(
         "fingerprint.scenario",
         json!({ "device": id, "scenario": value }),
         move |r| crate::app::fire(token, r),
@@ -434,7 +436,7 @@ fn gps_action(ctx: &Rc<Ctx>, id: Uuid, action: &str, value: &str) -> bool {
                 vm.route_paused = !vm.route_paused;
                 let paused = vm.route_paused;
                 ctx.app.set_widgets(vm);
-                ctx.bridge.call(
+                ctx.bridges.local().call(
                     "gps.route_control",
                     json!({ "device": id, "paused": paused }),
                     |_| {},
@@ -448,7 +450,7 @@ fn gps_action(ctx: &Rc<Ctx>, id: Uuid, action: &str, value: &str) -> bool {
             let i = value.parse::<usize>().unwrap_or(0).min(2);
             vm.route_speed = i as i32;
             if vm.route_active {
-                ctx.bridge.call(
+                ctx.bridges.local().call(
                     "gps.route_control",
                     json!({ "device": id, "speed": gps::SPEEDS[i] }),
                     |_| {},
@@ -458,7 +460,7 @@ fn gps_action(ctx: &Rc<Ctx>, id: Uuid, action: &str, value: &str) -> bool {
         "gps.route.loop" => {
             vm.route_loop = value == "true";
             if vm.route_active {
-                ctx.bridge.call(
+                ctx.bridges.local().call(
                     "gps.route_control",
                     json!({ "device": id, "loop": vm.route_loop }),
                     |_| {},

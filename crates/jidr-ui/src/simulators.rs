@@ -92,7 +92,7 @@ pub fn sync(ctx: &Rc<Ctx>) {
     ctx.app.set_sim_rate("".into());
     let Some(udid) = want else { return };
     let weak = ctx.app.as_weak();
-    let task = ctx.bridge.handle().spawn(frames(udid, weak));
+    let task = ctx.bridges.local().handle().spawn(frames(udid, weak));
     PREVIEW.with(|p| p.borrow_mut().task = Some(task));
 }
 
@@ -176,7 +176,7 @@ fn action(ctx: &Rc<Ctx>, a: &str) {
         }
         "screenshot" => {
             let w2 = w.clone();
-            ctx.bridge.call(
+            ctx.bridges.local().call(
                 "simulator.screenshot",
                 json!({ "device": udid }),
                 move |r| match r {
@@ -191,7 +191,7 @@ fn action(ctx: &Rc<Ctx>, a: &str) {
         "boot" => {
             toast(&w, tr!("Booting {}…", name.clone()));
             let w2 = w.clone();
-            ctx.bridge.run(
+            ctx.bridges.local().run(
                 "simulator.boot",
                 json!({ "device": udid }),
                 |_| {},
@@ -203,7 +203,7 @@ fn action(ctx: &Rc<Ctx>, a: &str) {
             );
         }
         "shutdown" => {
-            ctx.bridge.call(
+            ctx.bridges.local().call(
                 "simulator.shutdown",
                 json!({ "device": udid }),
                 report(&w, tr!("Shut down {}", name.clone())),
@@ -245,7 +245,7 @@ fn action(ctx: &Rc<Ctx>, a: &str) {
                     ("simulator.unslim", tr!("{} is back to stock", name.clone()))
                 };
                 let w2 = w.clone();
-                c2.bridge.run(
+                c2.bridges.local().run(
                     method,
                     json!({ "device": udid.clone() }),
                     |_| {},
@@ -279,7 +279,7 @@ fn action(ctx: &Rc<Ctx>, a: &str) {
                     }
                     c2.rerender();
                     sync(&c2);
-                    c2.bridge.call(
+                    c2.bridges.local().call(
                         "simulator.delete",
                         json!({ "device": udid.clone() }),
                         report(&w, tr!("Deleted {}", name.clone())),

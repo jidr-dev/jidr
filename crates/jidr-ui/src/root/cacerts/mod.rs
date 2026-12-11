@@ -116,7 +116,8 @@ pub fn sync(ctx: &Rc<Ctx>, info: Option<&DeviceInfo>) {
 }
 
 fn fetch(ctx: &Ctx, id: Uuid) {
-    ctx.bridge
+    ctx.bridges
+        .local()
         .call("root.cacert.list", json!({ "device": id }), move |r| {
             let rows = r.ok().map(|v| rows_of(&v));
             let _ = slint::invoke_from_event_loop(move || {
@@ -176,7 +177,7 @@ fn run(ctx: &Rc<Ctx>, id: Uuid, method: &'static str, params: Value) {
     });
     rerender();
     let w = ctx.app.as_weak();
-    ctx.bridge.run(
+    ctx.bridges.local().run(
         method,
         params,
         |job: &Job| {

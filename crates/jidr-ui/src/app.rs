@@ -3,6 +3,7 @@
 //! theme) stays here (plan: UI-only state is not a protocol command).
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use jidr_core::{JidrPaths, JidrResult};
@@ -10,7 +11,7 @@ use serde_json::Value;
 use slint::{ComponentHandle, ModelRc, VecModel, Weak};
 use uuid::Uuid;
 
-use crate::bridge::{Bridge, Conn, Data, Update};
+use crate::bridge::{Bridges, Conn, Data, HostKey, Update};
 use crate::i18n::tr;
 use crate::model::{self, Clock};
 use crate::{AppWindow, ConnState, Theme};
@@ -18,7 +19,12 @@ use crate::{AppWindow, ConnState, Theme};
 /// UI-thread state.
 #[derive(Default)]
 pub struct State {
+    /// The local daemon's data: what the window shows.
     pub data: Data,
+    /// Each saved host's latest data and connection, by host name; kept, not
+    /// shown yet (#140).
+    pub remote: BTreeMap<String, Data>,
+    pub remote_conn: BTreeMap<String, Conn>,
     pub selected: Option<Uuid>,
     pub tabs: Vec<Uuid>,
     pub active: Option<usize>,
@@ -173,7 +179,8 @@ pub fn report(
 /// Everything the UI-thread controllers share.
 pub struct Ctx {
     pub app: AppWindow,
-    pub bridge: std::sync::Arc<Bridge>,
+    /// One bridge per host: the local daemon and each saved host (D53).
+    pub bridges: Bridges,
     pub state: Shared,
     pub paths: JidrPaths,
     pub prefs: RefCell<crate::settings::Prefs>,
@@ -268,14 +275,15 @@ pub fn state() -> Shared {
     STATE.with(Rc::clone)
 }
 
-/// Feeds bridge updates into the window (called on the IO thread).
+/// Feeds bridge updates into the window (called on the IO thread). Only the
+/// local daemon's are shown; a saved host's are kept in [`State::remote`].
 pub fn sink(weak: Weak<AppWindow>) -> impl Fn(Update) + Send + Sync + 'static {
     move |u: Update| {
         let weak = weak.clone();
         let _ = slint::invoke_from_event_loop(move || {
             let Some(app) = weak.upgrade() else { return };
             match u {
-                Update::Conn(conn) => {
+                Update::Conn(HostKey::Local, conn) => {
                     if matches!(conn, Conn::Online)
                         && let Some(c) = ctx()
                     {
@@ -287,16 +295,24 @@ pub fn sink(weak: Weak<AppWindow>) -> impl Fn(Update) + Send + Sync + 'static {
                         }
                         Conn::Online => (ConnState::Online, String::new()),
                         Conn::Reconnecting(t) => (ConnState::Reconnecting, t),
+                        Conn::NeedsAttention(t) => (ConnState::NeedsAttention, t),
                     };
                     app.set_conn(s);
                     app.set_conn_text(text.into());
                 }
-                Update::Data(data) => apply_data(&app, data),
-                Update::Event(ev) => {
+                Update::Data(HostKey::Local, data) => apply_data(&app, data),
+                Update::Event(HostKey::Local, ev) => {
                     if let Some(c) = ctx() {
                         crate::widgets::on_event(&c, &ev);
                     }
                 }
+                Update::Conn(HostKey::Remote(name), conn) => {
+                    state().borrow_mut().remote_conn.insert(name, conn);
+                }
+                Update::Data(HostKey::Remote(name), data) => {
+                    state().borrow_mut().remote.insert(name, data);
+                }
+                Update::Event(HostKey::Remote(_), _) => {}
             }
         });
     }
@@ -335,13 +351,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .set_reduce_motion(system_reduce_motion());
 
     let paths = JidrPaths::discover()?;
-    let bridge = Bridge::new()?;
+    let bridges = Bridges::new(paths.clone(), sink(app.as_weak()))?;
     let ctx = Rc::new(Ctx {
         app: app.clone_strong(),
-        bridge: bridge.clone(),
+        bridges,
         state: state(),
         prefs: RefCell::new(crate::settings::Prefs::load(&paths.data)),
-        paths: paths.clone(),
+        paths,
         windows: RefCell::default(),
         catalog: RefCell::default(),
         pending_confirm: RefCell::default(),
@@ -360,7 +376,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     crate::phones::wire(&ctx);
     crate::simulators::wire(&ctx);
     auto_open(&ctx);
-    bridge.connect(paths, sink(app.as_weak()));
+    ctx.bridges.connect();
     app.run()?;
     Ok(())
 }
@@ -477,7 +493,7 @@ mod tests {
         let paths = JidrPaths::under(tmp.path());
         let ctx = Rc::new(Ctx {
             app: app.clone_strong(),
-            bridge: Bridge::new().unwrap(),
+            bridges: Bridges::new(paths.clone(), |_| {}).unwrap(),
             state: state(),
             prefs: RefCell::default(),
             paths,

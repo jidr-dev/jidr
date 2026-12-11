@@ -192,7 +192,8 @@ pub fn load(ctx: &Rc<Ctx>) {
         c.app.set_snap_banner_warning(warn);
         ENTRIES.with(|e| *e.borrow_mut() = entries);
     });
-    ctx.bridge
+    ctx.bridges
+        .local()
         .call("snapshot.list", json!({ "device": id }), move |r| {
             crate::app::fire(token, r)
         });
@@ -256,7 +257,7 @@ pub fn wire(ctx: &Rc<Ctx>) {
         }
         let w = c.app.as_weak();
         let label = if e.quick_boot { tr!("Quick boot") } else { e.name.clone() };
-        c.bridge.run(
+        c.bridges.local().run(
             "snapshot.load",
             json!({ "device": id, "name": e.name }),
             |_| {},
@@ -280,7 +281,7 @@ pub fn wire(ctx: &Rc<Ctx>) {
         };
         let w = c.app.as_weak();
         // root.set is Stream C's command (9c/9d).
-        c.bridge.run(
+        c.bridges.local().run(
             "root.set",
             json!({ "device": id, "mode": mode }),
             |_| {},
@@ -350,7 +351,7 @@ pub fn wire(ctx: &Rc<Ctx>) {
         toast(&w, tr!("Saving “{}”…", name));
         let w2 = w.clone();
         let n = name.to_string();
-        c.bridge.run(
+        c.bridges.local().run(
             "snapshot.save",
             json!({ "device": id, "name": name.as_str() }),
             |_| {},
@@ -390,7 +391,7 @@ pub fn wire(ctx: &Rc<Ctx>) {
                         }
                     }
                 });
-                c2.bridge.call(
+                c2.bridges.local().call(
                     "snapshot.delete",
                     json!({ "device": id, "name": e.name }),
                     move |r| crate::app::fire(token, r),

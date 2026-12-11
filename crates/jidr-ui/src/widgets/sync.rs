@@ -95,7 +95,8 @@ pub fn load(ctx: &Rc<Ctx>, device: Uuid) {
             Err(e) => tracing::debug!("file.sync.list: {}", e.message),
         }
     });
-    ctx.bridge
+    ctx.bridges
+        .local()
         .call("file.sync.list", json!({ "device": device }), move |r| {
             crate::app::fire(token, r)
         });
@@ -146,7 +147,8 @@ pub fn action(ctx: &Rc<Ctx>, device: Uuid, action: &str, value: &str) -> bool {
                 }
                 load(&c, device);
             });
-            ctx.bridge
+            ctx.bridges
+                .local()
                 .call("file.sync.stop", json!({ "id": value }), move |r| {
                     crate::app::fire(token, r)
                 });
@@ -172,7 +174,7 @@ fn start(ctx: &Rc<Ctx>, device: Uuid, folder: PathBuf) {
         }
         load(&c, device);
     });
-    ctx.bridge.call(
+    ctx.bridges.local().call(
         "file.sync.start",
         json!({ "device": device, "local": folder }),
         move |r| crate::app::fire(token, r),

@@ -124,7 +124,9 @@ export struct SnapshotVm {
     has-thumb: bool,
 }
 
-export enum ConnState { connecting, online, reconnecting, offline }
+/// `needs-attention`: a remote host refused in a way retrying can't fix
+/// (D53); nothing shows it yet.
+export enum ConnState { connecting, online, reconnecting, offline, needs-attention }
 
 /// Root mode choice in forms (`root_mode`: none | adb | magisk).
 export enum RootChoice { none, shell, full }

@@ -50,6 +50,8 @@ serde_json.workspace = true
 [dev-dependencies]
 jidr-daemon = { workspace = true, features = ["testing"] }
 jidr-backend.workspace = true
+# The fake `ssh` behind which a second test daemon stands for a saved host.
+jidr-testkit.workspace = true
 tempfile.workspace = true
 
 [lints]

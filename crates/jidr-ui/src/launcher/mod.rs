@@ -124,7 +124,7 @@ pub fn wire(ctx: &Rc<Ctx>) {
             .collect();
         let w = c.app.as_weak();
         toast(&w, tr!("Hibernating {} to make room", names.join(", ")));
-        let bridge = c.bridge.clone();
+        let bridge = c.bridges.local().clone();
         let b2 = bridge.clone();
         hibernate_all(&bridge, picks, move |r| match r {
             Ok(()) => start_device(&b2, &w, id, false),
@@ -135,7 +135,7 @@ pub fn wire(ctx: &Rc<Ctx>) {
     let c = ctx.clone();
     app.on_exhausted_force(move || {
         if let Some((id, _)) = c.pending_exhausted.borrow_mut().take() {
-            start_device(&c.bridge, &c.app.as_weak(), id, true);
+            start_device(c.bridges.local(), &c.app.as_weak(), id, true);
         }
     });
 
@@ -155,7 +155,7 @@ pub fn wire(ctx: &Rc<Ctx>) {
                 .map(|j| j.id)
         };
         if let Some(job) = job {
-            c.bridge.call(
+            c.bridges.local().call(
                 "jobs.cancel",
                 json!({ "job": job }),
                 report(&w, tr!("Cancelled")),
@@ -167,7 +167,7 @@ pub fn wire(ctx: &Rc<Ctx>) {
     let w = weak.clone();
     app.on_verify_root(move |i| {
         if let Some(id) = c.device_id(i) {
-            c.bridge.run(
+            c.bridges.local().run(
                 "root.verify",
                 json!({ "device": id }),
                 |_| {},
@@ -188,7 +188,7 @@ pub fn wire(ctx: &Rc<Ctx>) {
             &tr!("Revert"),
             move || {
                 let w = c2.app.as_weak();
-                c2.bridge.run(
+                c2.bridges.local().run(
                     "root.set",
                     json!({ "device": id, "mode": "none" }),
                     |_| {},
@@ -263,7 +263,7 @@ pub fn wire(ctx: &Rc<Ctx>) {
         else {
             return;
         };
-        let bridge = c.bridge.clone();
+        let bridge = c.bridges.local().clone();
         let w = c.app.as_weak();
         let b = bridge.clone();
         licenses::accept_all(bridge, lics, move |r| match r {
@@ -347,7 +347,7 @@ fn close_tab(c: &Rc<Ctx>, i: Option<usize>) {
 /// Starts (or resumes) a device. A start past the RAM budget opens the
 /// `resource_exhausted` dialog instead of a toast (D42).
 pub fn start(c: &Rc<Ctx>, id: Uuid) {
-    start_device(&c.bridge, &c.app.as_weak(), id, false);
+    start_device(c.bridges.local(), &c.app.as_weak(), id, false);
 }
 
 /// `device.start` from any thread; `force` starts past the budget.
@@ -437,7 +437,7 @@ fn hibernate_all(
 pub fn hibernate(c: &Rc<Ctx>, id: Uuid) {
     let name = c.info(id).map(|d| d.device.name).unwrap_or_default();
     let w = c.app.as_weak();
-    c.bridge.run(
+    c.bridges.local().run(
         "device.hibernate",
         json!({ "device": id }),
         |_| {},
@@ -471,7 +471,7 @@ pub fn save_as_base(c: &Rc<Ctx>, id: Uuid) {
         false,
         move || {
             let w = c2.app.as_weak();
-            c2.bridge.run(
+            c2.bridges.local().run(
                 "base.create",
                 json!({ "from_device": id, "name": base }),
                 |_| {},
@@ -483,7 +483,8 @@ pub fn save_as_base(c: &Rc<Ctx>, id: Uuid) {
 
 pub fn stop(c: &Rc<Ctx>, id: Uuid) {
     let w = c.app.as_weak();
-    c.bridge
+    c.bridges
+        .local()
         .call("device.stop", json!({ "device": id }), report(&w, ""));
 }
 
@@ -511,7 +512,7 @@ pub fn confirm_with(
 
 /// Loads profiles and images, then calls `then` on the UI thread.
 fn load_catalog(c: &Rc<Ctx>, then: impl FnOnce(&Rc<Ctx>) + 'static) {
-    let bridge = c.bridge.clone();
+    let bridge = c.bridges.local().clone();
     let b2 = bridge.clone();
     let c2 = c.clone();
     let token = crate::app::defer(
@@ -604,7 +605,7 @@ fn submit(c: &Rc<Ctx>, form: DeviceForm) {
                 let mode = crate::root::mode_of(form.root);
                 let changed = mode != info.device.root.mode;
                 let saved = report(&w, &tr!("Saved {}", form.name));
-                c.bridge.call("device.edit", params, move |r| {
+                c.bridges.local().call("device.edit", params, move |r| {
                     let ok = r.is_ok();
                     saved(r);
                     if ok && changed {
@@ -629,7 +630,7 @@ fn submit(c: &Rc<Ctx>, form: DeviceForm) {
         .cloned();
     drop(cat);
     c.app.set_sheet_open(false);
-    let bridge = c.bridge.clone();
+    let bridge = c.bridges.local().clone();
     let start = form.start_after;
     let name = form.name.to_string();
     // 9e: Full root runs `root.set magisk` after create (it boots the

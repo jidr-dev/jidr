@@ -73,7 +73,7 @@ fn apply(ctx: &Rc<Ctx>, id: Uuid, mut params: Value) {
         }
         c.app.set_widgets(vm);
     });
-    ctx.bridge.run(
+    ctx.bridges.local().run(
         "identity.set",
         params,
         |_| {},
