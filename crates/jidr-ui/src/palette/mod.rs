@@ -83,7 +83,8 @@ pub fn items(devices: &[DeviceVm], sdk_ready: bool) -> Vec<PaletteItem> {
                 format!("hibernate:{}", d.id),
             ));
         }
-        if d.can_base {
+        // Bases are made on this machine; a saved host's from a terminal (#140).
+        if d.can_base && d.host == 0 {
             v.push(item(
                 PaletteKind::Action,
                 &tr!("Save {} as a base…", d.name),
@@ -205,5 +206,27 @@ mod tests {
             .collect();
         assert!(!titles.contains(&"Start Shop base".to_string()));
         assert!(!titles.contains(&"Hibernate Shop base 1".to_string()));
+    }
+
+    /// #140: a saved host's bases are made from a terminal, so its devices
+    /// have no "Save … as a base" entry; this machine's keep theirs.
+    #[test]
+    fn a_saved_hosts_device_has_no_base_entry() {
+        let here = crate::fixtures::devices()
+            .into_iter()
+            .find(|d| d.can_base)
+            .expect("a device that can become a base");
+        let remote = DeviceVm {
+            host: 1,
+            id: format!("{}@mini", here.id).into(),
+            ..here.clone()
+        };
+        let base = |d: &DeviceVm| {
+            items(std::slice::from_ref(d), true)
+                .iter()
+                .any(|i| i.action.starts_with("base:"))
+        };
+        assert!(base(&here));
+        assert!(!base(&remote));
     }
 }

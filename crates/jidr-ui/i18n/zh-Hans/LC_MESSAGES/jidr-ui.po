@@ -1899,6 +1899,10 @@ msgid "Session"
 msgstr "会话"
 
 #: ui/launcher.slint
+msgid "To save a base on {}, run jidr --host {} base create"
+msgstr "要在 {} 上保存基础设备，请运行 jidr --host {} base create"
+
+#: ui/launcher.slint
 msgid "Save as base…"
 msgstr "存为基础设备…"
 
@@ -1979,6 +1983,10 @@ msgstr "手机"
 #: ui/phones.slint
 msgid "Plug in a phone with USB debugging on."
 msgstr "连接一部已开启 USB 调试的手机。"
+
+#: ui/phones.slint
+msgid "Logcat and Shell open on this computer only. In a terminal, run jidr phone shell {}"
+msgstr "Logcat 和 Shell 只能在这台电脑上打开。请在终端中运行 jidr phone shell {}"
 
 #: ui/phones.slint ui/simulators.slint
 msgid "Screenshot"
@@ -2068,6 +2076,10 @@ msgstr "详细信息"
 msgid "Connecting to the screen…"
 msgstr "正在连接屏幕…"
 
+#: ui/phones.slint ui/player.slint ui/simulators.slint
+msgid "This device runs on {}. Its screen comes in a later version."
+msgstr "此设备运行在 {} 上。它的屏幕将在以后的版本中提供。"
+
 #: ui/phones.slint
 msgid "Recording… press the record button again to save it"
 msgstr "正在录制…再次按录制按钮即可保存"
@@ -2083,6 +2095,10 @@ msgstr "手机上的路径"
 #: ui/phones.slint
 msgid "Pull"
 msgstr "拉取"
+
+#: ui/player.slint
+msgid "Clipboard sharing works only with devices on this computer"
+msgstr "剪贴板共享仅适用于这台电脑上的设备"
 
 #: ui/player.slint
 msgid "Filter tag, pid or text"
@@ -2451,6 +2467,10 @@ msgid "Open Settings"
 msgstr "打开设置"
 
 #: ui/shell.slint
+msgid "To create a device on {}, run jidr --host {} device create"
+msgstr "要在 {} 上创建设备，请运行 jidr --host {} device create"
+
+#: ui/shell.slint
 msgid "No devices on this host."
 msgstr "此主机上没有设备。"
 
@@ -2497,6 +2517,10 @@ msgstr "预览"
 #: ui/simulators.slint
 msgid "Open in Simulator"
 msgstr "在 Simulator 中打开"
+
+#: ui/simulators.slint
+msgid "Open in Simulator works only with simulators on this computer"
+msgstr "“在 Simulator 中打开”仅适用于这台电脑上的模拟器"
 
 #: ui/simulators.slint
 msgid "Boot"

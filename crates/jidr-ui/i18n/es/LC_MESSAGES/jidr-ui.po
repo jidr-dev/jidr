@@ -1918,6 +1918,10 @@ msgid "Session"
 msgstr "Sesión"
 
 #: ui/launcher.slint
+msgid "To save a base on {}, run jidr --host {} base create"
+msgstr "Para guardar una base en {}, ejecuta jidr --host {} base create"
+
+#: ui/launcher.slint
 msgid "Save as base…"
 msgstr "Guardar como base…"
 
@@ -1996,6 +2000,10 @@ msgstr "Teléfonos"
 #: ui/phones.slint
 msgid "Plug in a phone with USB debugging on."
 msgstr "Conecta un teléfono con la depuración USB activada."
+
+#: ui/phones.slint
+msgid "Logcat and Shell open on this computer only. In a terminal, run jidr phone shell {}"
+msgstr "Logcat y Shell solo se abren en este ordenador. En una terminal, ejecuta jidr phone shell {}"
 
 #: ui/phones.slint ui/simulators.slint
 msgid "Screenshot"
@@ -2085,6 +2093,10 @@ msgstr "Detalles"
 msgid "Connecting to the screen…"
 msgstr "Conectando con la pantalla…"
 
+#: ui/phones.slint ui/player.slint ui/simulators.slint
+msgid "This device runs on {}. Its screen comes in a later version."
+msgstr "Este dispositivo se ejecuta en {}. Su pantalla llegará en una versión posterior."
+
 #: ui/phones.slint
 msgid "Recording… press the record button again to save it"
 msgstr "Grabando… pulsa de nuevo el botón de grabar para guardarlo"
@@ -2100,6 +2112,10 @@ msgstr "Ruta en el teléfono"
 #: ui/phones.slint
 msgid "Pull"
 msgstr "Traer"
+
+#: ui/player.slint
+msgid "Clipboard sharing works only with devices on this computer"
+msgstr "Compartir el portapapeles solo funciona con dispositivos de este ordenador"
 
 #: ui/player.slint
 msgid "Filter tag, pid or text"
@@ -2469,6 +2485,10 @@ msgid "Open Settings"
 msgstr "Abrir Ajustes"
 
 #: ui/shell.slint
+msgid "To create a device on {}, run jidr --host {} device create"
+msgstr "Para crear un dispositivo en {}, ejecuta jidr --host {} device create"
+
+#: ui/shell.slint
 msgid "No devices on this host."
 msgstr "No hay dispositivos en este host."
 
@@ -2515,6 +2535,10 @@ msgstr "Vista previa"
 #: ui/simulators.slint
 msgid "Open in Simulator"
 msgstr "Abrir en Simulator"
+
+#: ui/simulators.slint
+msgid "Open in Simulator works only with simulators on this computer"
+msgstr "Abrir en Simulator solo funciona con simuladores de este ordenador"
 
 #: ui/simulators.slint
 msgid "Boot"

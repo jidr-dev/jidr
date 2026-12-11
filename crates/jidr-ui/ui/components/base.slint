@@ -269,6 +269,25 @@ export component Button inherits Rectangle {
     }
 }
 
+/// An info mark where a control isn't offered (on a remote host's device,
+/// #140); its tooltip (`Tooltip`, shown on hover) says why and what to run
+/// instead.
+export component InfoTip inherits Rectangle {
+    in property <string> text;
+    width: 24px;
+    height: 24px;
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.text;
+    Icon {
+        size: Theme.icon-sm;
+        source: Icons.info;
+        colorize: Theme.text-tertiary;
+    }
+    Tooltip {
+        text: @markdown("\{root.text}");
+    }
+}
+
 /// Icon button (`.ib`): 32 px, used in toolbars and the mini sidebar.
 export component IconButton inherits Rectangle {
     in property <image> icon;

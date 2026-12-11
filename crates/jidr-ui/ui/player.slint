@@ -5,7 +5,7 @@
 import { Platform } from "platform.slint";
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
-import { T, Role, Tone, Tones, Icon, IconButton, Button, ButtonKind, Pill, Kbd, Segmented, TextField, Scroll } from "components/base.slint";
+import { T, Role, Tone, Tones, Icon, IconButton, Button, ButtonKind, Pill, Kbd, Segmented, TextField, Scroll, InfoTip } from "components/base.slint";
 import { StatusPill } from "components/status.slint";
 import { DeviceVm, DevState, DevKind, FormFactor, LogLine } from "types.slint";
 
@@ -73,6 +73,8 @@ component Toolbar inherits Rectangle {
     in property <bool> panel-open;
     in property <bool> running;
     in property <bool> clipboard-shared;
+    /// The device runs on a saved host (#140): no clipboard sharing.
+    in property <bool> remote;
     callback tool(string);
     width: Theme.window-device-toolbar-width;
     background: Theme.surface-chrome;
@@ -102,13 +104,18 @@ component Toolbar inherits Rectangle {
             { id: "clipboard", icon: Icons.clipboard, sep: false },
         ]: Rectangle {
             height: t.sep ? 43px : 34px;
-            IconButton {
+            if t.id != "clipboard" || !root.remote: IconButton {
                 y: 1px;
                 icon: t.id == "fullscreen" && root.fullscreen ? Icons.minimize-2 : t.icon;
                 // Fullscreen is view state: it works before the device runs.
                 enabled: root.running || t.id == "fullscreen";
                 on: (t.id == "pixel-perfect" && root.pixel-perfect) || (t.id == "fullscreen" && root.fullscreen) || (t.id == "record" && root.recording) || (t.id == "clipboard" && root.clipboard-shared);
                 clicked => { root.tool(t.id); }
+            }
+            // Clipboard sharing talks to the emulator directly.
+            if t.id == "clipboard" && root.remote: InfoTip {
+                y: 5px;
+                text: @tr("Clipboard sharing works only with devices on this computer");
             }
             if t.id == "record" && root.recording: Rectangle {
                 x: parent.width / 2 - 5px;
@@ -275,6 +282,9 @@ export component DeviceView inherits Rectangle {
     in property <string> record-text;
     in-out property <bool> panel-open: true;
     in property <bool> clipboard-shared;
+    /// The saved host the device runs on (#140), "" on this machine. Its
+    /// screen isn't shown yet: a placeholder says so.
+    in property <string> host-name;
     in property <bool> overlay;
     in property <string> overlay-text;
     in property <bool> drop-hover;
@@ -371,6 +381,8 @@ export component DeviceView inherits Rectangle {
                         if !root.has-frame && !root.mock-screen: VerticalLayout {
                             alignment: center;
                             spacing: 10px;
+                            padding-left: root.host-name != "" ? 16px : 0px;
+                            padding-right: self.padding-left;
                             HorizontalLayout {
                                 alignment: center;
                                 StatusPill {
@@ -387,6 +399,13 @@ export component DeviceView inherits Rectangle {
                                     text: device.state == DevState.hibernated ? @tr("Resume") : @tr("Start");
                                     clicked => { root.start(); }
                                 }
+                            }
+                            if root.host-name != "": T {
+                                horizontal-alignment: center;
+                                wrap: word-wrap;
+                                text: @tr("This device runs on {}. Its screen comes in a later version.", root.host-name);
+                                role: Role.caption;
+                                color: #ffffffb0;
                             }
                         }
                         touch := TouchArea {
@@ -616,6 +635,7 @@ export component DeviceView inherits Rectangle {
             panel-open: root.panel-open;
             running: root.running;
             clipboard-shared: root.clipboard-shared;
+            remote: root.host-name != "";
             tool(t) => {
                 if (t == "pixel-perfect") {
                     root.pixel-perfect = !root.pixel-perfect;

@@ -1904,6 +1904,10 @@ msgid "Session"
 msgstr ""
 
 #: ui/launcher.slint
+msgid "To save a base on {}, run jidr --host {} base create"
+msgstr ""
+
+#: ui/launcher.slint
 msgid "Save as base…"
 msgstr ""
 
@@ -1981,6 +1985,10 @@ msgstr ""
 
 #: ui/phones.slint
 msgid "Plug in a phone with USB debugging on."
+msgstr ""
+
+#: ui/phones.slint
+msgid "Logcat and Shell open on this computer only. In a terminal, run jidr phone shell {}"
 msgstr ""
 
 #: ui/phones.slint ui/simulators.slint
@@ -2071,6 +2079,10 @@ msgstr ""
 msgid "Connecting to the screen…"
 msgstr ""
 
+#: ui/phones.slint ui/player.slint ui/simulators.slint
+msgid "This device runs on {}. Its screen comes in a later version."
+msgstr ""
+
 #: ui/phones.slint
 msgid "Recording… press the record button again to save it"
 msgstr ""
@@ -2085,6 +2097,10 @@ msgstr ""
 
 #: ui/phones.slint
 msgid "Pull"
+msgstr ""
+
+#: ui/player.slint
+msgid "Clipboard sharing works only with devices on this computer"
 msgstr ""
 
 #: ui/player.slint
@@ -2452,6 +2468,10 @@ msgid "Open Settings"
 msgstr ""
 
 #: ui/shell.slint
+msgid "To create a device on {}, run jidr --host {} device create"
+msgstr ""
+
+#: ui/shell.slint
 msgid "No devices on this host."
 msgstr ""
 
@@ -2497,6 +2517,10 @@ msgstr ""
 
 #: ui/simulators.slint
 msgid "Open in Simulator"
+msgstr ""
+
+#: ui/simulators.slint
+msgid "Open in Simulator works only with simulators on this computer"
 msgstr ""
 
 #: ui/simulators.slint

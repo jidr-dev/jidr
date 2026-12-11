@@ -133,11 +133,12 @@ impl State {
     }
 }
 
-/// Whether a device of `host` gets a screen, a log or a preview loop on
-/// this machine. Only this machine's do until remote screens (#140 part 3):
-/// the player's gRPC session, the logcat follower, the phone's `adb` loop
-/// and the simulator's `simctl` loop all run here and would reach this
-/// machine's emulators, `adb` and `simctl`, never the host's (GAPS RA-32).
+/// Whether a device of `host` gets a screen or a preview loop on this
+/// machine. Only this machine's do until remote screens (#140 part 3): the
+/// player's gRPC session, the phone's `adb` loop and the simulator's
+/// `simctl` loop all run here and would reach this machine's emulators,
+/// `adb` and `simctl`, never the host's (GAPS RA-32). A saved host's view
+/// shows a placeholder instead; its log follows on a connection to the host.
 pub fn screen_here(host: &HostKey) -> bool {
     *host == HostKey::Local
 }
@@ -789,7 +790,7 @@ pub fn fire<T: Send + 'static>(token: Token, value: T) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::RootUi;
     use jidr_core::RootMode;
@@ -917,7 +918,7 @@ mod tests {
     }
 
     /// A context on `app` whose bridges never connect (offscreen tests).
-    fn test_ctx(app: &AppWindow, dir: &std::path::Path) -> Rc<Ctx> {
+    pub(crate) fn test_ctx(app: &AppWindow, dir: &std::path::Path) -> Rc<Ctx> {
         let paths = JidrPaths::under(dir);
         let ctx = Rc::new(Ctx {
             app: app.clone_strong(),
@@ -1114,10 +1115,9 @@ mod tests {
         crate::player::sync(&ctx);
         crate::phones::sync(&ctx);
         crate::simulators::sync(&ctx);
-        assert!(
-            !ctx.player.borrow().is_live(),
-            "no gRPC session, no logcat here"
-        );
+        assert!(!ctx.player.borrow().screen_live(), "no gRPC session here");
+        // RB6: the log follows on a connection to mini, not this machine's.
+        assert_eq!(ctx.player.borrow().log_host(), Some(&mini));
         assert_eq!(crate::phones::following(), None, "no adb loop here");
         assert_eq!(crate::simulators::following(), None, "no simctl loop here");
 
@@ -1132,7 +1132,8 @@ mod tests {
         }
         crate::player::sync(&ctx);
         crate::phones::sync(&ctx);
-        assert!(ctx.player.borrow().is_live());
+        assert!(ctx.player.borrow().screen_live());
+        assert_eq!(ctx.player.borrow().log_host(), Some(&HostKey::Local));
         assert_eq!(crate::phones::following(), Some(phone.serial));
     }
 

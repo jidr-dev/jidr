@@ -1919,6 +1919,10 @@ msgid "Session"
 msgstr "Sessão"
 
 #: ui/launcher.slint
+msgid "To save a base on {}, run jidr --host {} base create"
+msgstr "Para salvar uma base em {}, execute jidr --host {} base create"
+
+#: ui/launcher.slint
 msgid "Save as base…"
 msgstr "Salvar como base…"
 
@@ -1997,6 +2001,10 @@ msgstr "Celulares"
 #: ui/phones.slint
 msgid "Plug in a phone with USB debugging on."
 msgstr "Conecte um celular com a depuração USB ativada."
+
+#: ui/phones.slint
+msgid "Logcat and Shell open on this computer only. In a terminal, run jidr phone shell {}"
+msgstr "Logcat e Shell só abrem neste computador. Em um terminal, execute jidr phone shell {}"
 
 #: ui/phones.slint ui/simulators.slint
 msgid "Screenshot"
@@ -2086,6 +2094,10 @@ msgstr "Detalhes"
 msgid "Connecting to the screen…"
 msgstr "Conectando à tela…"
 
+#: ui/phones.slint ui/player.slint ui/simulators.slint
+msgid "This device runs on {}. Its screen comes in a later version."
+msgstr "Este dispositivo roda em {}. A tela dele chega em uma versão futura."
+
 #: ui/phones.slint
 msgid "Recording… press the record button again to save it"
 msgstr "Gravando… pressione o botão de gravar de novo para salvar"
@@ -2101,6 +2113,10 @@ msgstr "Caminho no celular"
 #: ui/phones.slint
 msgid "Pull"
 msgstr "Copiar"
+
+#: ui/player.slint
+msgid "Clipboard sharing works only with devices on this computer"
+msgstr "O compartilhamento da área de transferência só funciona com dispositivos deste computador"
 
 #: ui/player.slint
 msgid "Filter tag, pid or text"
@@ -2472,6 +2488,10 @@ msgid "Open Settings"
 msgstr "Abrir Ajustes"
 
 #: ui/shell.slint
+msgid "To create a device on {}, run jidr --host {} device create"
+msgstr "Para criar um dispositivo em {}, execute jidr --host {} device create"
+
+#: ui/shell.slint
 msgid "No devices on this host."
 msgstr "Nenhum dispositivo neste host."
 
@@ -2518,6 +2538,10 @@ msgstr "Prévia"
 #: ui/simulators.slint
 msgid "Open in Simulator"
 msgstr "Abrir no Simulator"
+
+#: ui/simulators.slint
+msgid "Open in Simulator works only with simulators on this computer"
+msgstr "Abrir no Simulator só funciona com simuladores deste computador"
 
 #: ui/simulators.slint
 msgid "Boot"

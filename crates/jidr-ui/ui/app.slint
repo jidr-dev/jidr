@@ -164,6 +164,20 @@ export component AppWindow inherits Window {
     /// One sidebar section per host once a remote host is saved (#140,
     /// D53); `devices`, `phones` and `sims` list every host's, flat.
     in-out property <[HostVm]> hosts;
+    /// The saved host the open device tab, the selected phone and the
+    /// selected simulator run on, "" on this machine (#140): their views
+    /// show a placeholder in place of the screen, and hide what only works
+    /// here.
+    out property <string> player-host: root.active-device >= 0 && root.active-device < root.devices.length ? root.host-name(root.devices[root.active-device].host) : "";
+    out property <string> phone-host: root.selected-phone >= 0 && root.selected-phone < root.phones.length ? root.host-name(root.phones[root.selected-phone].host) : "";
+    out property <string> sim-host: root.selected-sim >= 0 && root.selected-sim < root.sims.length ? root.host-name(root.sims[root.selected-sim].host) : "";
+    /// The saved host of the device the Library shows, "" on this machine.
+    out property <string> detail-host: root.selected >= 0 && root.selected < root.devices.length ? root.host-name(root.devices[root.selected].host) : "";
+
+    /// A host's name by its index in `hosts`; "" for this machine (index 0).
+    pure function host-name(host: int) -> string {
+        return host > 0 && host < root.hosts.length ? root.hosts[host].name : "";
+    }
 
     callback select-device(int);
     callback open-device(int);
@@ -395,6 +409,7 @@ export component AppWindow inherits Window {
             property <bool> phone: sim || (library && root.selected-phone >= 0 && root.selected-phone < root.phones.length);
             if sim && !root.sim-open: SimDetail {
                 sim: root.sims[root.selected-sim];
+                host-name: root.sim-host;
                 action(a) => { root.sim-action(a); }
             }
             if sim && root.sim-open: SimView {
@@ -404,11 +419,13 @@ export component AppWindow inherits Window {
                 frame-w: root.sim-frame-w;
                 frame-h: root.sim-frame-h;
                 rate: root.sim-rate;
+                host-name: root.sim-host;
                 action(a) => { root.sim-action(a); }
             }
             if phone && !sim && !root.phone-open: PhoneDetail {
                 phone: root.phones[root.selected-phone];
                 recording: root.phone-recording;
+                host-name: root.phone-host;
                 action(a) => { root.phone-action(a); }
             }
             if phone && !sim && root.phone-open: PhoneView {
@@ -422,6 +439,7 @@ export component AppWindow inherits Window {
                 drop-hover: root.drop-hover;
                 drop-title: root.drop-title;
                 drop-body: root.drop-body;
+                host-name: root.phone-host;
                 action(a) => { root.phone-action(a); }
                 pointer(k, x, y) => { root.phone-pointer(k, x, y); }
             }
@@ -444,6 +462,7 @@ export component AppWindow inherits Window {
                 record-text: root.player-record-text;
                 panel-open <=> root.player-panel-open;
                 clipboard-shared: root.player-clipboard;
+                host-name: root.player-host;
                 overlay: root.player-overlay;
                 overlay-text: root.player-overlay-text;
                 drop-hover: root.drop-hover;
@@ -515,6 +534,7 @@ export component AppWindow inherits Window {
             if library && !phone && !root.snapshots-open && root.devices.length > 0 && root.selected >= 0: DeviceDetail {
                 device: root.devices[root.selected];
                 snapshots: root.snapshots;
+                host-name: root.detail-host;
                 open => { root.open-device(root.selected); }
                 start => { root.start-device(root.selected); }
                 stop => { root.stop-device(root.selected); }

@@ -553,6 +553,112 @@ mod remote {
         rt.block_on(local.stop());
         rt.block_on(mini.stop());
     }
+
+    /// RB6: a command with an `out` path, sent through a saved host's
+    /// bridge with a path on this machine (as the app's pulls, screenshots
+    /// and recordings are), writes the file at that path here; the server
+    /// keeps no copy. `file.pull` stands in for `media.screenshot`, which
+    /// needs the emulator's gRPC that the fake backend doesn't serve: both
+    /// are `out` paths moved by the same `with_files` (GAPS RA-46).
+    #[test]
+    fn a_remote_out_path_through_call_writes_the_file_here() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mini_root = tmp.path().join("mini");
+        let Endpoint::Unix(socket) = JidrPaths::under(mini_root.join("j")).endpoint() else {
+            panic!("a Unix socket");
+        };
+        let ssh = install_ssh(
+            &tmp.path().join("bin"),
+            &socket,
+            &tmp.path().join("stop-mini"),
+            false,
+        );
+        // SAFETY: no other thread runs yet; see the file's note.
+        unsafe { std::env::set_var("JIDR_SSH", &ssh) };
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let local = rt
+            .block_on(TestDaemon::start(&tmp.path().join("local")))
+            .unwrap();
+        let mini = rt.block_on(TestDaemon::start(&mini_root)).unwrap();
+        rt.block_on(async {
+            let c = Client::connect(&mini.paths.endpoint(), "test")
+                .await
+                .unwrap();
+            c.call("device.create", json!({"name": "P", "image": "35"}))
+                .await
+                .unwrap();
+            c.run("device.start", json!({"device": "P"}), |_| {})
+                .await
+                .unwrap();
+        });
+        // Mini's `adb pull` writes the device's file where it is told.
+        let adb = Arc::new(Adb::default());
+        let seen = adb.clone();
+        install_fake_fn(
+            &mini.studio.join("platform-tools"),
+            "adb",
+            move |call, reply| {
+                seen.calls.lock().unwrap().push(call.line());
+                if call.arg(0) == "pull" {
+                    std::fs::write(call.arg(2), b"from the device").unwrap();
+                }
+                reply.out("Success\n");
+                0
+            },
+        )
+        .unwrap();
+        let mut hosts = Hosts::default();
+        hosts.add("mini", &format!("ssh://{MINI}")).unwrap();
+        hosts.save(&local.paths).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let bridges = Bridges::new(local.paths.clone(), move |u| {
+            let _ = tx.send(u);
+        })
+        .unwrap();
+        bridges.connect_with(no_spawn());
+        let mut rx = Waiter {
+            rx,
+            backlog: Vec::new(),
+        };
+        rx.wait(
+            "mini's data",
+            |u| matches!(u, Update::Data(h, d) if is_mini(h) && d.devices.len() == 1),
+        );
+
+        let here = tmp.path().join("saved").join("report.txt");
+        std::fs::create_dir_all(here.parent().unwrap()).unwrap();
+        let (done, answer) = mpsc::channel();
+        bridges.get(&HostKey::Remote("mini".into())).unwrap().call(
+            "file.pull",
+            json!({"device": "P", "remote": "/sdcard/Download/report.txt", "local": here}),
+            move |r| {
+                let _ = done.send(r);
+            },
+        );
+        let result = answer
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(std::fs::read(&here).unwrap(), b"from the device");
+        let log = adb.calls.lock().unwrap().join("\n");
+        let pull = log.lines().find(|l| l.contains("pull")).expect(&log);
+        let inside = mini.paths.transfers_dir();
+        assert!(pull.contains(&*inside.to_string_lossy()), "{pull}");
+        assert!(!pull.contains(&*here.to_string_lossy()), "{pull}");
+        assert!(
+            !result.to_string().contains(&*inside.to_string_lossy()),
+            "the result names no server path: {result}"
+        );
+        let left = std::fs::read_dir(&inside).map_or(0, |d| d.count());
+        assert_eq!(left, 0, "the server's copy is removed once fetched");
+
+        drop(bridges);
+        rt.block_on(local.stop());
+        rt.block_on(mini.stop());
+    }
     /// RB5: Settings › Hosts › Add host with a bare `user@host` saves
     /// `ssh://user@host` in `hosts.json`, starts the host's bridge (which
     /// reaches the host's daemon through the fake `ssh`) and tests it. The

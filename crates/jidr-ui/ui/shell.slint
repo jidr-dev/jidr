@@ -4,7 +4,7 @@
 import { Platform } from "platform.slint";
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
-import { T, Role, Tone, Tones, Icon, IconButton, Button, ButtonKind, Kbd, Bar, SectionHeader, TrafficLights, Pill, Spinner } from "components/base.slint";
+import { T, Role, Tone, Tones, Icon, IconButton, Button, ButtonKind, Kbd, Bar, SectionHeader, TrafficLights, Pill, Spinner, InfoTip } from "components/base.slint";
 import { StatusText, StatusStyle, RootBadge } from "components/status.slint";
 import { DeviceVm, JobVm, TabVm, DevState, DevKind, RootKind, JobTone, ConnState, FormFactor, BudgetVm, BudgetLevel, PhoneVm, SimVm, HostVm } from "types.slint";
 import { PhonesGroup } from "phones.slint";
@@ -488,6 +488,12 @@ component HostSection inherits VerticalLayout {
                 kind: ButtonKind.tertiary;
                 icon: Icons.plus;
                 clicked => { root.new-device(); }
+            }
+            // A saved host has no "+": its devices are made in a terminal.
+            if !root.host.local: InfoTip {
+                x: Theme.rtl ? 2px : parent.width - 2px - self.width;
+                y: 5px;
+                text: @tr("To create a device on {}, run jidr --host {} device create", root.host.name, root.host.name);
             }
         }
         if root.host.devices.length == 0: T {

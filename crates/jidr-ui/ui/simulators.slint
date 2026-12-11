@@ -5,7 +5,7 @@
 
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
-import { T, Role, Tone, Icon, IconButton, Button, ButtonKind, Panel, Pill, KV, Scroll, SectionHeader } from "components/base.slint";
+import { T, Role, Tone, Icon, IconButton, Button, ButtonKind, Panel, Pill, KV, Scroll, SectionHeader, InfoTip } from "components/base.slint";
 import { SimVm, PhoneLook } from "types.slint";
 import { PhonePill } from "phones.slint";
 
@@ -93,6 +93,9 @@ component H inherits T {
 /// A selected simulator in the library.
 export component SimDetail inherits Rectangle {
     in property <SimVm> sim;
+    /// The saved host the simulator runs on (#140), "" on this machine:
+    /// Simulator.app opens here, so "Open in Simulator" isn't offered.
+    in property <string> host-name;
     /// "sim-open", "simulator", "screenshot", "boot", "shutdown", "slim",
     /// "unslim", "delete".
     callback action(string);
@@ -136,11 +139,14 @@ export component SimDetail inherits Rectangle {
                 kbd: "↵";
                 clicked => { root.action("sim-open"); }
             }
-            if sim.booted: Button {
+            if sim.booted && root.host-name == "": Button {
                 has-icon: true;
                 icon: Icons.external-link;
                 text: @tr("Open in Simulator");
                 clicked => { root.action("simulator"); }
+            }
+            if sim.booted && root.host-name != "": InfoTip {
+                text: @tr("Open in Simulator works only with simulators on this computer");
             }
             if !sim.booted && !sim.busy: Button {
                 kind: ButtonKind.primary;
@@ -266,6 +272,9 @@ export component SimView inherits Rectangle {
     in property <int> frame-w: 1320;
     in property <int> frame-h: 2868;
     in property <string> rate;
+    /// The saved host the simulator runs on (#140), "" on this machine: its
+    /// screen isn't shown yet, and "Open in Simulator" isn't offered.
+    in property <string> host-name;
     callback action(string);
     background: Theme.surface-sunken;
     bar := Rectangle {
@@ -298,13 +307,19 @@ export component SimView inherits Rectangle {
             y: 8px;
             height: 32px;
             spacing: 2px;
-            for k[j] in [
+            for k[j] in root.host-name == "" ? [
                 { a: "screenshot", i: Icons.camera },
                 { a: "simulator", i: Icons.external-link },
+            ] : [
+                { a: "screenshot", i: Icons.camera },
             ]: IconButton {
                 icon: k.i;
                 icon-size: Theme.icon-md;
                 clicked => { root.action(k.a); }
+            }
+            if root.host-name != "": Rectangle {
+                width: 32px;
+                InfoTip { text: @tr("Open in Simulator works only with simulators on this computer"); }
             }
         }
     }
@@ -326,10 +341,18 @@ export component SimView inherits Rectangle {
                 source: root.frame;
                 image-fit: fill;
             }
-            if !root.has-frame: T {
+            if !root.has-frame && root.host-name == "": T {
                 width: parent.width;
                 horizontal-alignment: center;
                 text: @tr("Connecting to the screen…");
+                color: #ffffffb0;
+            }
+            if root.host-name != "": T {
+                x: 16px;
+                width: parent.width - 32px;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+                text: @tr("This device runs on {}. Its screen comes in a later version.", root.host-name);
                 color: #ffffffb0;
             }
         }

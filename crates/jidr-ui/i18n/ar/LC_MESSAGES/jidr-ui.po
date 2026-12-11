@@ -1984,6 +1984,10 @@ msgid "Session"
 msgstr "الجلسة"
 
 #: ui/launcher.slint
+msgid "To save a base on {}, run jidr --host {} base create"
+msgstr "لحفظ قاعدة على ⁨{}⁩، شغّل jidr --host ⁨{}⁩ base create"
+
+#: ui/launcher.slint
 msgid "Save as base…"
 msgstr "حفظ كقاعدة…"
 
@@ -2062,6 +2066,10 @@ msgstr "الهواتف"
 #: ui/phones.slint
 msgid "Plug in a phone with USB debugging on."
 msgstr "وصّل هاتفًا مفعَّلًا عليه تصحيح أخطاء USB."
+
+#: ui/phones.slint
+msgid "Logcat and Shell open on this computer only. In a terminal, run jidr phone shell {}"
+msgstr "يفتح Logcat وShell على هذا الحاسوب فقط. في الطرفية، شغّل jidr phone shell ⁨{}⁩"
 
 #: ui/phones.slint ui/simulators.slint
 msgid "Screenshot"
@@ -2151,6 +2159,10 @@ msgstr "التفاصيل"
 msgid "Connecting to the screen…"
 msgstr "جارٍ الاتصال بالشاشة…"
 
+#: ui/phones.slint ui/player.slint ui/simulators.slint
+msgid "This device runs on {}. Its screen comes in a later version."
+msgstr "يعمل هذا الجهاز على ⁨{}⁩. ستأتي شاشته في إصدار لاحق."
+
 #: ui/phones.slint
 msgid "Recording… press the record button again to save it"
 msgstr "جارٍ التسجيل… اضغط زر التسجيل مرة أخرى لحفظه"
@@ -2166,6 +2178,10 @@ msgstr "المسار على الهاتف"
 #: ui/phones.slint
 msgid "Pull"
 msgstr "جلب"
+
+#: ui/player.slint
+msgid "Clipboard sharing works only with devices on this computer"
+msgstr "مشاركة الحافظة تعمل فقط مع الأجهزة على هذا الحاسوب"
 
 #: ui/player.slint
 msgid "Filter tag, pid or text"
@@ -2544,6 +2560,10 @@ msgid "Open Settings"
 msgstr "فتح الإعدادات"
 
 #: ui/shell.slint
+msgid "To create a device on {}, run jidr --host {} device create"
+msgstr "لإنشاء جهاز على ⁨{}⁩، شغّل jidr --host ⁨{}⁩ device create"
+
+#: ui/shell.slint
 msgid "No devices on this host."
 msgstr "لا أجهزة على هذا المضيف."
 
@@ -2590,6 +2610,10 @@ msgstr "معاينة"
 #: ui/simulators.slint
 msgid "Open in Simulator"
 msgstr "فتح في Simulator"
+
+#: ui/simulators.slint
+msgid "Open in Simulator works only with simulators on this computer"
+msgstr "يعمل «فتح في Simulator» فقط مع المحاكيات على هذا الحاسوب"
 
 #: ui/simulators.slint
 msgid "Boot"

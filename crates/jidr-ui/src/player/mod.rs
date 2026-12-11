@@ -35,7 +35,8 @@ pub struct Player {
     quarter: i32,
     logical: (f32, f32),
     overlay: Option<slint::Timer>,
-    log_device: Option<Uuid>,
+    /// The device whose log is followed, and its host.
+    log_device: Option<(HostKey, Uuid)>,
     log_task: Option<JoinHandle<()>>,
     pub log_lines: Vec<LogLine>,
     log_dirty: bool,
@@ -45,10 +46,18 @@ pub struct Player {
 }
 
 impl Player {
-    /// A screen session or a log follower runs or is opening (tests).
+    /// A screen session runs or is opening (tests).
     #[cfg(test)]
-    pub(crate) fn is_live(&self) -> bool {
-        self.session.is_some() || self.opening.is_some() || self.log_task.is_some()
+    pub(crate) fn screen_live(&self) -> bool {
+        self.session.is_some() || self.opening.is_some()
+    }
+
+    /// The host whose connection the log follower reads, if one runs (tests).
+    #[cfg(test)]
+    pub(crate) fn log_host(&self) -> Option<&HostKey> {
+        self.log_task
+            .as_ref()
+            .and(self.log_device.as_ref().map(|k| &k.0))
     }
 }
 
@@ -87,13 +96,16 @@ fn active_device(ctx: &Ctx) -> Option<(Uuid, bool, Screen, RootMode)> {
 }
 
 /// Makes the session match the active tab: open for a running device of
-/// this machine, close otherwise. A saved host's device gets no session and
-/// no log here ([`crate::app::screen_here`]). Called after every tab or data
-/// change.
+/// this machine, close otherwise. A saved host's device gets no screen here
+/// ([`crate::app::screen_here`]); its log follows on a connection to its
+/// host, and its panels load at once (a local device's load once its screen
+/// opens). Called after every tab or data change.
 pub fn sync(ctx: &Rc<Ctx>) {
     let active = active_device(ctx);
-    let here = active_id(ctx).is_some_and(|(h, _)| crate::app::screen_here(&h));
-    let live = active.filter(|a| a.1 && here);
+    let host = active_id(ctx).map(|(h, _)| h);
+    let here = host.as_ref().is_some_and(crate::app::screen_here);
+    let running = active.filter(|a| a.1);
+    let live = running.filter(|_| here);
     crate::recording::show(ctx, active.as_ref().map(|a| a.0));
     // Only a device tab is fullscreen: the Library leaves it.
     if active.is_none() && ctx.player.borrow().fullscreen.on {
@@ -106,7 +118,9 @@ pub fn sync(ctx: &Rc<Ctx>) {
         ctx.app.set_player_has_frame(false);
         ctx.app.set_player_clipboard(false);
     }
-    if p.log_device != want {
+    // The log follows a running device on any host.
+    let want_log = running.as_ref().zip(host).map(|(a, h)| (h, a.0));
+    if p.log_device != want_log {
         if let Some(t) = p.log_task.take() {
             t.abort();
         }
@@ -114,13 +128,21 @@ pub fn sync(ctx: &Rc<Ctx>) {
         p.log_dirty = true;
         p.log_device = None;
     }
+    let mut load_panels = false;
+    if p.log_device.is_none()
+        && let Some(key) = want_log
+    {
+        p.log_task = Some(follow_logcat(ctx, key.clone()));
+        p.log_device = Some(key);
+        load_panels = !here;
+    }
     let Some((id, _, screen, _)) = live else {
+        drop(p);
+        if load_panels {
+            crate::widgets::load(ctx);
+        }
         return;
     };
-    if p.log_device.is_none() {
-        p.log_device = Some(id);
-        p.log_task = Some(follow_logcat(ctx, id));
-    }
     if p.session.is_some() || p.opening == Some(id) {
         return;
     }
@@ -482,26 +504,29 @@ fn refresh_log(ctx: &Rc<Ctx>) {
     ctx.app.set_log_lines(ModelRc::new(VecModel::from(shown)));
 }
 
-/// Follows the device log on a connection of its own (`logcat.follow`
-/// pushes until the connection closes).
-fn follow_logcat(ctx: &Rc<Ctx>, device: Uuid) -> JoinHandle<()> {
+/// Follows the device log on a connection of its own to the device's host
+/// (`logcat.follow` pushes until the connection closes): this machine's
+/// daemon, or a saved host's (D53), where the follow is asked for again
+/// after the client reconnects.
+fn follow_logcat(ctx: &Rc<Ctx>, key: (HostKey, Uuid)) -> JoinHandle<()> {
     let endpoint = ctx.paths.endpoint();
+    let paths = ctx.paths.clone();
+    let (host, device) = key.clone();
     let c = ctx.clone();
-    let token_base = std::sync::Arc::new(());
-    let _ = token_base;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<LogLine>>();
     // UI side: drain batches on the event loop.
     let weak = ctx.app.as_weak();
     let ui = ctx.bridges.handle().spawn(async move {
         while let Some(batch) = rx.recv().await {
             let weak = weak.clone();
+            let key = key.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 if weak.upgrade().is_none() {
                     return;
                 }
                 if let Some(ctx) = crate::app::ctx() {
                     let mut p = ctx.player.borrow_mut();
-                    if p.log_device != Some(device) {
+                    if p.log_device.as_ref() != Some(&key) {
                         return;
                     }
                     p.log_lines.extend(batch);
@@ -517,21 +542,35 @@ fn follow_logcat(ctx: &Rc<Ctx>, device: Uuid) -> JoinHandle<()> {
     let _ = c;
     ctx.bridges.handle().spawn(async move {
         let _ui = AbortOnDrop(ui);
-        let Ok(client) = jidr_client::Client::connect(&endpoint, "gui-logcat").await else {
+        let client = match &host {
+            HostKey::Local => jidr_client::Client::connect(&endpoint, "gui-logcat").await,
+            HostKey::Remote(name) => {
+                jidr_client::Client::connect_host(&paths, name, "gui-logcat").await
+            }
+        };
+        let Ok(client) = client else {
             return;
         };
+        let remote = client.is_remote();
+        let mut reconnects = client.subscribe_reconnects();
+        reconnects.borrow_and_update();
         let mut events = client.events();
-        if client
-            .call("logcat.follow", json!({ "device": device }))
-            .await
-            .is_err()
-        {
+        let follow = json!({ "device": device });
+        if client.call("logcat.follow", follow.clone()).await.is_err() {
             return;
         }
         let mut batch = Vec::new();
         let mut tick = tokio::time::interval(Duration::from_millis(150));
         loop {
             tokio::select! {
+                // A saved host's client redialled: the old connection's
+                // follow ended with it.
+                changed = reconnects.changed(), if remote => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    let _ = client.call("logcat.follow", follow.clone()).await;
+                }
                 ev = events.recv() => match ev {
                     Ok(ev) if ev.topic == "logcat" => {
                         if let Some(l) = ev.data.get("line").and_then(|l| l.as_str()).and_then(logcat::parse) {
@@ -713,4 +752,119 @@ fn drop_bench_hooks(ctx: &Rc<Ctx>) {
     }
     ctx.player.borrow_mut().bench_started = true;
     bench::start(ctx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{State, render};
+    use crate::bridge::Data;
+    use slint::Model;
+
+    /// The window's pixels right of `x0` and below the title bar (the
+    /// sidebar is left out: a saved host adds its sections there).
+    fn content(app: &crate::AppWindow, x0: usize) -> Vec<u8> {
+        let buf = crate::offscreen::render(app.window(), 1440, 900).unwrap();
+        let w = buf.width() as usize;
+        buf.as_bytes()
+            .chunks(w * 4)
+            .skip(48)
+            .flat_map(|row| row[x0 * 4..].iter().copied())
+            .collect()
+    }
+
+    #[derive(Clone, Copy)]
+    enum View {
+        Tab,
+        Phone,
+        Sim,
+    }
+
+    /// Only `host` has `data` (this machine an empty list beside a saved
+    /// host), and its device's tab, its phone or its simulator is open.
+    fn open(ctx: &Ctx, host: &HostKey, data: &Data, view: View) {
+        let mut st = ctx.state.borrow_mut();
+        *st = State::default();
+        st.data.insert(HostKey::Local, Data::default());
+        st.data.insert(host.clone(), data.clone());
+        match view {
+            View::Tab => {
+                st.tabs = vec![(host.clone(), data.devices[0].device.id)];
+                st.active = Some(0);
+            }
+            View::Phone => {
+                st.selected_phone = Some((host.clone(), data.phones[0].serial.clone()));
+                st.phone_open = true;
+            }
+            View::Sim => {
+                st.selected_sim = Some((host.clone(), data.sims[0].udid.clone()));
+                st.sim_open = true;
+            }
+        }
+        render(&ctx.app, &st);
+    }
+
+    /// RB6 (#140): a saved host's running device opens its tab with the
+    /// panels and a placeholder in place of the screen, its phone and its
+    /// simulator show the same placeholder in place of their preview, and
+    /// none of them starts a screen, `adb` or `simctl` loop here (the log
+    /// follows on a connection to the host). The host's section offers no
+    /// "New device".
+    #[test]
+    fn a_saved_hosts_device_phone_and_simulator_show_a_placeholder_and_run_nothing_here() {
+        crate::offscreen::init().unwrap();
+        crate::i18n::set(crate::i18n::Lang::En);
+        let tmp = tempfile::tempdir().unwrap();
+        let app = crate::AppWindow::new().unwrap();
+        let ctx = crate::app::tests::test_ctx(&app, tmp.path());
+        let mini = HostKey::Remote("mini".into());
+        let mut running = crate::fixtures::device_infos()[0].clone();
+        assert_eq!(running.device.status, DeviceStatus::Running);
+        running.device.id = Uuid::from_u128(900);
+        let data = Data {
+            devices: vec![running],
+            phones: vec![crate::fixtures::phones()[0].clone()],
+            sims: vec![crate::fixtures::sims()[0].clone()],
+            ..Data::default()
+        };
+
+        // The device's tab, beside the mini sidebar.
+        open(&ctx, &HostKey::Local, &data, View::Tab);
+        assert_eq!(app.get_player_host(), "", "this machine's: no placeholder");
+        let here = content(&app, 60);
+        open(&ctx, &mini, &data, View::Tab);
+        sync(&ctx);
+        assert_eq!(app.get_player_host(), "mini");
+        assert!(content(&app, 60) != here, "the placeholder is drawn");
+        assert!(!ctx.player.borrow().screen_live(), "no gRPC session here");
+        assert_eq!(ctx.player.borrow().log_host(), Some(&mini));
+
+        // The phone and the simulator, beside the sidebar.
+        let sidebar = 260;
+        open(&ctx, &HostKey::Local, &data, View::Phone);
+        assert_eq!(app.get_phone_host(), "");
+        let here = content(&app, sidebar);
+        open(&ctx, &mini, &data, View::Phone);
+        crate::phones::sync(&ctx);
+        assert_eq!(app.get_phone_host(), "mini");
+        assert!(content(&app, sidebar) != here, "the placeholder is drawn");
+        assert_eq!(crate::phones::following(), None, "no adb loop here");
+
+        open(&ctx, &HostKey::Local, &data, View::Sim);
+        assert_eq!(app.get_sim_host(), "");
+        let here = content(&app, sidebar);
+        open(&ctx, &mini, &data, View::Sim);
+        crate::simulators::sync(&ctx);
+        assert_eq!(app.get_sim_host(), "mini");
+        assert!(content(&app, sidebar) != here, "the placeholder is drawn");
+        assert_eq!(crate::simulators::following(), None, "no simctl loop here");
+
+        // A section per host; only this machine's offers "New device" (the
+        // "+" of `HostSection` is drawn for `local` only).
+        let hosts = app.get_hosts();
+        assert_eq!(hosts.row_count(), 2);
+        assert!(hosts.row_data(0).unwrap().local);
+        let saved = hosts.row_data(1).unwrap();
+        assert_eq!((saved.name.as_str(), saved.local), ("mini", false));
+    }
 }
