@@ -2,9 +2,9 @@
 //! 400 px with the device's aspect ratio while Settings scrolls (a still
 //! screen sends no new frames), the emulator turned through gRPC (as
 //! `sensor.rotate` does) showing in the frames' `quarter`, a swipe down from the top through the stream pulling the
-//! notification shade (seen with `uiautomator dump`, not widgets commands:
-//! the emulator harness registers core providers only), and the device
-//! stopping closing the stream with `{}`.
+//! notification shade (seen with `dumpsys window` and `uiautomator dump`, not
+//! widgets commands: the emulator harness registers core providers only), and
+//! the device stopping closing the stream with `{}`.
 #![cfg(feature = "emulator")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -69,6 +69,21 @@ impl Adb {
             String::new()
         }
     }
+
+    /// The window manager's focus lines (`mCurrentFocus`, `mFocusedWindow`)
+    /// from `dumpsys window`, trimmed and without repeats.
+    fn focus(&self) -> Vec<String> {
+        let mut lines: Vec<String> = Vec::new();
+        for line in self.shell("dumpsys window").lines() {
+            let line = line.trim();
+            if (line.contains("mCurrentFocus") || line.contains("mFocusedWindow"))
+                && !lines.iter().any(|l| l == line)
+            {
+                lines.push(line.to_string());
+            }
+        }
+        lines
+    }
 }
 
 /// Swipes the screen up and down from another thread until dropped, so it
@@ -130,12 +145,12 @@ impl Drop for RestoreRotation {
 }
 
 /// Resource ids that only show while the notification shade or the quick
-/// settings are pulled down. They are the names of the SystemUI views from
-/// API 30 to 37: `quick_qs_panel`, `qs_frame`, `quick_settings_panel` and
+/// settings are pulled down. They are the names of SystemUI's views on API 30
+/// to 35: `quick_qs_panel`, `qs_frame`, `quick_settings_panel` and
 /// `qs_footer` for the quick settings, `notification_stack_scroller` and
-/// `notification_panel` for the shade itself (the last two exist on a closed
-/// shade too on some releases, so the check compares with a dump taken before
-/// the swipe).
+/// `qs_container` for the shade itself. On Android 17 CI none of them showed
+/// after the swipe, so they are one signal of [`ShadeState::signals`] among
+/// others.
 const SHADE_IDS: [&str; 6] = [
     "quick_qs_panel",
     "qs_frame",
@@ -151,6 +166,109 @@ fn shade_nodes(dump: &str) -> Vec<&'static str> {
         .into_iter()
         .filter(|id| dump.contains(&format!("com.android.systemui:id/{id}\"")))
         .collect()
+}
+
+/// The value of attribute `name` in one `<node ` of a dump.
+fn attr<'a>(node: &'a str, name: &str) -> Option<&'a str> {
+    let key = format!(" {name}=\"");
+    let start = node
+        .find(&key)
+        .map(|i| i + key.len())
+        .or_else(|| node.strip_prefix(&key[1..]).map(|_| key.len() - 1))?;
+    let end = node[start..].find('"')? + start;
+    Some(&node[start..end])
+}
+
+/// The nodes of a dump.
+fn nodes(dump: &str) -> impl Iterator<Item = &str> {
+    dump.split("<node ").skip(1)
+}
+
+/// A dump for a failure message: how many nodes each package has, then one
+/// line per node with an id, a text or a description (package, id, text,
+/// description, bounds).
+fn excerpt(dump: &str) -> String {
+    if dump.is_empty() {
+        return "(uiautomator dump failed)".to_string();
+    }
+    let mut packages: Vec<(&str, usize)> = Vec::new();
+    for node in nodes(dump) {
+        let pkg = attr(node, "package").unwrap_or_default();
+        match packages.iter_mut().find(|(p, _)| *p == pkg) {
+            Some((_, n)) => *n += 1,
+            None => packages.push((pkg, 1)),
+        }
+    }
+    let mut lines = vec![format!("nodes by package: {packages:?}")];
+    lines.extend(nodes(dump).filter_map(|node| {
+        let id = attr(node, "resource-id").unwrap_or_default();
+        let text = attr(node, "text").unwrap_or_default();
+        let desc = attr(node, "content-desc").unwrap_or_default();
+        if id.is_empty() && text.is_empty() && desc.is_empty() {
+            return None;
+        }
+        let pkg = attr(node, "package").unwrap_or_default();
+        let bounds = attr(node, "bounds").unwrap_or_default();
+        Some(format!(
+            "{pkg} id={id} text={text:?} desc={desc:?} {bounds}"
+        ))
+    }));
+    lines.join("\n").chars().take(8000).collect()
+}
+
+/// What the window manager and the UI dump show of the notification shade.
+struct ShadeState {
+    /// [`Adb::focus`].
+    focus: Vec<String>,
+    /// [`Adb::dump`]: the active window only, so the launcher on the home
+    /// screen and SystemUI once the shade is open and focused.
+    dump: String,
+}
+
+impl ShadeState {
+    /// Reads the state; up to `tries` dumps while `uiautomator` fails.
+    fn read(adb: &Adb, tries: u32) -> Self {
+        let focus = adb.focus();
+        let mut dump = String::new();
+        for _ in 0..tries {
+            dump = adb.dump();
+            if !dump.is_empty() {
+                break;
+            }
+        }
+        Self { focus, dump }
+    }
+
+    /// The signs of an open shade, any one enough; none on the home screen.
+    /// - The window manager's focus is SystemUI's `NotificationShade` window
+    ///   (the shade has its own window since API 30, focusable while
+    ///   expanded), whatever draws the shade.
+    /// - The dump, of the active window, has `com.android.systemui` nodes:
+    ///   the launcher's has none, an open shade's has only those, views or
+    ///   Compose.
+    /// - The dump has one of the [`SHADE_IDS`] (API 30 to 35).
+    fn signals(&self) -> Vec<String> {
+        let mut signals = Vec::new();
+        if let Some(line) = self.focus.iter().find(|l| l.contains("NotificationShade")) {
+            signals.push(format!("focus: {line}"));
+        }
+        let systemui = nodes(&self.dump)
+            .filter(|node| attr(node, "package") == Some("com.android.systemui"))
+            .count();
+        if systemui > 0 {
+            signals.push(format!("{systemui} com.android.systemui nodes in the dump"));
+        }
+        let ids = shade_nodes(&self.dump);
+        if !ids.is_empty() {
+            signals.push(format!("shade ids {ids:?}"));
+        }
+        signals
+    }
+
+    /// The focus lines and the dump's nodes, for a failure message.
+    fn report(&self) -> String {
+        format!("focus: {:?}\n{}", self.focus, excerpt(&self.dump))
+    }
 }
 
 /// One screen stream, read the way a client does: every data frame is
@@ -388,36 +506,49 @@ async fn a_screen_stream_follows_rotation_and_a_swipe_pulls_the_shade() {
     drop(scroller);
     drop(restore);
 
-    // Swipe down from the top centre through the stream.
+    // On the home screen nothing shows the shade open.
     adb.shell("input keyevent KEYCODE_HOME");
     screen.pump(1500).await;
-    let before = shade_nodes(&adb.dump());
-    screen.touch("down", 0.5, 0.01).await;
-    for step in 1..=5 {
-        screen.pump(60).await;
-        screen
-            .touch("move", 0.5, 0.01 + 0.18 * f64::from(step))
-            .await;
+    let before = ShadeState::read(&adb, 3);
+    assert!(
+        before.signals().is_empty(),
+        "the shade looks open on the home screen before the swipe: {:?}\n{}",
+        before.signals(),
+        before.report()
+    );
+
+    // Drag down from the very top centre through the stream, in small steps
+    // a few frames apart (a drag the status bar follows, not a fling),
+    // acknowledging frames throughout.
+    const STEPS: u32 = 20;
+    const FROM: f64 = 0.005;
+    const TO: f64 = 0.8;
+    screen.touch("down", 0.5, FROM).await;
+    for step in 1..=STEPS {
+        screen.pump(25).await;
+        let y = FROM + (TO - FROM) * f64::from(step) / f64::from(STEPS);
+        screen.touch("move", 0.5, y).await;
     }
-    screen.pump(60).await;
-    screen.touch("up", 0.5, 0.91).await;
+    screen.pump(100).await;
+    screen.touch("up", 0.5, TO).await;
     screen.pump(500).await;
 
     let start = Instant::now();
-    let mut after = Vec::new();
-    while after.is_empty() && start.elapsed() < Duration::from_secs(10) {
+    let mut after = ShadeState::read(&adb, 1);
+    while after.signals().is_empty() && start.elapsed() < Duration::from_secs(10) {
         screen.pump(500).await;
-        after = shade_nodes(&adb.dump())
-            .into_iter()
-            .filter(|id| !before.contains(id))
-            .collect();
+        after = ShadeState::read(&adb, 1);
     }
     adb.shell("cmd statusbar collapse");
     assert!(
-        !after.is_empty(),
-        "no new com.android.systemui shade node in `uiautomator dump` 10 s after the swipe \
-         (before: {before:?})"
+        !after.signals().is_empty(),
+        "no sign of an open shade (focus on NotificationShade, com.android.systemui nodes or \
+         shade ids in `uiautomator dump`) 10 s after the swipe\n\
+         before:\n{}\nafter:\n{}",
+        before.report(),
+        after.report()
     );
+    println!("the shade opened: {:?}", after.signals());
 
     // The device stopping ends the stream with `{}`, not a capture error,
     // though its gRPC stream usually ends with an error status.
