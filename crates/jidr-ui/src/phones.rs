@@ -13,6 +13,7 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use jidr_core::{PhoneConnectInfo, PhoneState, PhysicalDevice};
@@ -22,6 +23,7 @@ use tokio::task::JoinHandle;
 
 use crate::AppWindow;
 use crate::app::{Ctx, report, toast};
+use crate::bridge::Bridge;
 use crate::i18n::tr;
 
 /// Fastest the screen refreshes; screencap itself usually takes longer.
@@ -46,8 +48,19 @@ thread_local! {
 
 fn selected(ctx: &Rc<Ctx>) -> Option<PhysicalDevice> {
     let st = ctx.state.borrow();
-    let serial = st.selected_phone.as_ref()?;
-    st.data.phones.iter().find(|p| &p.serial == serial).cloned()
+    let (host, serial) = st.selected_phone.as_ref()?;
+    st.data
+        .get(host)?
+        .phones
+        .iter()
+        .find(|p| &p.serial == serial)
+        .cloned()
+}
+
+/// The bridge of the selected phone's host (D53): its actions go there.
+fn bridge(ctx: &Ctx) -> Option<Arc<Bridge>> {
+    let host = ctx.state.borrow().selected_phone.as_ref()?.0.clone();
+    ctx.bridges.get(&host)
 }
 
 pub fn wire(ctx: &Rc<Ctx>) {
@@ -55,13 +68,7 @@ pub fn wire(ctx: &Rc<Ctx>) {
 
     let c = ctx.clone();
     app.on_select_phone(move |i| {
-        let serial = {
-            let st = c.state.borrow();
-            usize::try_from(i)
-                .ok()
-                .and_then(|i| st.data.phones.get(i))
-                .map(|p| p.serial.clone())
-        };
+        let serial = c.state.borrow().phone_at(i);
         {
             let mut st = c.state.borrow_mut();
             if st.selected_phone != serial {
@@ -95,17 +102,30 @@ pub fn wire(ctx: &Rc<Ctx>) {
     });
 }
 
-/// Starts or stops the frame loop to match the view (UI thread).
+/// The phone the frame loop follows (tests).
+#[cfg(test)]
+pub(crate) fn following() -> Option<String> {
+    SCREEN.with(|s| s.borrow().serial.clone())
+}
+
+/// Starts or stops the frame loop to match the view (UI thread). A saved
+/// host's phone gets no loop here: `adb` runs on this machine
+/// ([`crate::app::screen_here`]).
 pub fn sync(ctx: &Rc<Ctx>) {
     let want = {
         let st = ctx.state.borrow();
+        let here = st
+            .selected_phone
+            .as_ref()
+            .is_some_and(|(h, _)| crate::app::screen_here(h));
         selected(ctx)
-            .filter(|p| st.phone_open && p.state == PhoneState::Ready)
+            .filter(|p| here && st.phone_open && p.state == PhoneState::Ready)
             .map(|p| p.serial)
     };
     let recording = SCREEN.with(|s| {
         let s = s.borrow();
-        s.recording.is_some() && s.recording == ctx.state.borrow().selected_phone
+        s.recording.is_some()
+            && s.recording.as_ref() == ctx.state.borrow().selected_phone.as_ref().map(|(_, s)| s)
     });
     ctx.app.set_phone_recording(recording);
     let same = SCREEN.with(|s| s.borrow().serial == want);
@@ -123,11 +143,11 @@ pub fn sync(ctx: &Rc<Ctx>) {
     ctx.app.set_phone_has_frame(false);
     ctx.app.set_phone_rate("".into());
     let Some(serial) = want else { return };
-    let Some(client) = ctx.bridge.client() else {
+    let Some(client) = bridge(ctx).and_then(|b| b.client()) else {
         return;
     };
     let weak = ctx.app.as_weak();
-    let task = ctx.bridge.handle().spawn(async move {
+    let task = ctx.bridges.handle().spawn(async move {
         let info: PhoneConnectInfo = match client
             .call_as("physical.connect_info", json!({ "device": serial }))
             .await
@@ -262,7 +282,9 @@ pub fn gesture(down: (f32, f32), up: (f32, f32), held: Duration, size: (u32, u32
 }
 
 fn pointer(ctx: &Rc<Ctx>, kind: i32, x: f32, y: f32) {
-    let Some(phone) = selected(ctx) else { return };
+    let (Some(phone), Some(b)) = (selected(ctx), bridge(ctx)) else {
+        return;
+    };
     if kind == 0 {
         SCREEN.with(|s| s.borrow_mut().press = Some((x, y, Instant::now())));
         return;
@@ -285,11 +307,13 @@ fn pointer(ctx: &Rc<Ctx>, kind: i32, x: f32, y: f32) {
             json!({ "device": phone.serial, "x1": from.0, "y1": from.1, "x2": to.0, "y2": to.1, "duration_ms": ms }),
         ),
     };
-    ctx.bridge.call(method, params, report(&w, ""));
+    b.call(method, params, report(&w, ""));
 }
 
 fn action(ctx: &Rc<Ctx>, a: &str) {
-    let Some(phone) = selected(ctx) else { return };
+    let (Some(phone), Some(b)) = (selected(ctx), bridge(ctx)) else {
+        return;
+    };
     let serial = phone.serial.clone();
     let name = phone.display_name().to_string();
     let w = ctx.app.as_weak();
@@ -301,7 +325,7 @@ fn action(ctx: &Rc<Ctx>, a: &str) {
             sync(ctx);
         }
         "back" | "home" | "recents" | "power" | "volume_up" | "volume_down" => {
-            ctx.bridge.call(
+            b.call(
                 "physical.key",
                 json!({ "device": serial, "key": a }),
                 report(&w, ""),
@@ -309,7 +333,7 @@ fn action(ctx: &Rc<Ctx>, a: &str) {
         }
         "screenshot" => {
             let w2 = w.clone();
-            ctx.bridge.call(
+            b.call(
                 "physical.screenshot",
                 json!({ "device": serial }),
                 move |r| match r {
@@ -321,20 +345,24 @@ fn action(ctx: &Rc<Ctx>, a: &str) {
                 },
             );
         }
-        "record" => record(ctx, &serial),
+        "record" => record(ctx, &b, &serial),
         "install" => {
             if let Some(apk) = choose("Choose an APK to install") {
-                install(ctx, &serial, &name, apk);
+                install(ctx, &b, &serial, &name, apk);
             }
         }
         "push" => {
             if let Some(file) = choose("Choose a file to copy to the phone's Download folder") {
-                push(ctx, &serial, file);
+                push(ctx, &b, &serial, file);
             }
         }
         "pull" => pull(ctx, &serial),
-        "logcat" => in_terminal(ctx, &serial, "logcat -v color"),
-        "shell" => in_terminal(ctx, &serial, "shell"),
+        // A terminal here runs the `adb` path the phone's host answers:
+        // only this machine's phones (the view hides them on a saved host).
+        "logcat" if crate::app::screen_here(b.host()) => {
+            in_terminal(ctx, &b, &serial, "logcat -v color");
+        }
+        "shell" if crate::app::screen_here(b.host()) => in_terminal(ctx, &b, &serial, "shell"),
         "reboot" => {
             let c2 = ctx.clone();
             crate::launcher::confirm(
@@ -344,7 +372,7 @@ fn action(ctx: &Rc<Ctx>, a: &str) {
                 "Reboot",
                 move || {
                     let w = c2.app.as_weak();
-                    c2.bridge.call(
+                    b.call(
                         "physical.reboot",
                         json!({ "device": serial }),
                         report(&w, &format!("Rebooting {name}")),
@@ -356,11 +384,11 @@ fn action(ctx: &Rc<Ctx>, a: &str) {
     }
 }
 
-fn record(ctx: &Rc<Ctx>, serial: &str) {
+fn record(ctx: &Rc<Ctx>, b: &Bridge, serial: &str) {
     let w = ctx.app.as_weak();
     let busy = SCREEN.with(|s| s.borrow().recording.is_some());
     if busy {
-        ctx.bridge.call(
+        b.call(
             "physical.record_stop",
             json!({ "device": serial }),
             report(&w, "Saving the recording…"),
@@ -370,7 +398,7 @@ fn record(ctx: &Rc<Ctx>, serial: &str) {
     SCREEN.with(|s| s.borrow_mut().recording = Some(serial.to_string()));
     ctx.app.set_phone_recording(true);
     let w2 = w.clone();
-    ctx.bridge.run(
+    b.run(
         "physical.record",
         json!({ "device": serial }),
         |_| {},
@@ -390,21 +418,21 @@ fn record(ctx: &Rc<Ctx>, serial: &str) {
     );
 }
 
-fn install(ctx: &Rc<Ctx>, serial: &str, name: &str, apk: PathBuf) {
+fn install(ctx: &Rc<Ctx>, b: &Bridge, serial: &str, name: &str, apk: PathBuf) {
     let w = ctx.app.as_weak();
     let file = file_name(&apk);
     toast(&w, format!("Installing {file}…"));
-    ctx.bridge.call(
+    b.call(
         "physical.install",
         json!({ "device": serial, "apk": apk, "replace": true }),
         report(&w, &format!("Installed {file} on {name}")),
     );
 }
 
-fn push(ctx: &Rc<Ctx>, serial: &str, file: PathBuf) {
+fn push(ctx: &Rc<Ctx>, b: &Bridge, serial: &str, file: PathBuf) {
     let w = ctx.app.as_weak();
     let name = file_name(&file);
-    ctx.bridge.call(
+    b.call(
         "physical.push",
         json!({ "device": serial, "local": file }),
         report(&w, &format!("Copied {name} to /sdcard/Download")),
@@ -463,9 +491,10 @@ fn pull_from(ctx: &Rc<Ctx>, serial: &str, input: &str) {
     let Some((remote, base)) = pull_target(input) else {
         return;
     };
+    let Some(b) = bridge(ctx) else { return };
     let Some(local) = save_as(&base) else { return };
     let w = ctx.app.as_weak();
-    ctx.bridge.call(
+    b.call(
         "physical.pull",
         json!({ "device": serial, "remote": remote, "local": local }),
         report(&w, &format!("Saved {}", local.display())),
@@ -474,10 +503,10 @@ fn pull_from(ctx: &Rc<Ctx>, serial: &str, input: &str) {
 
 /// Opens Terminal running adb on the phone (`logcat`, `shell`): a
 /// terminal session, not a device action.
-fn in_terminal(ctx: &Rc<Ctx>, serial: &str, args: &str) {
+fn in_terminal(ctx: &Rc<Ctx>, b: &Bridge, serial: &str, args: &str) {
     let w = ctx.app.as_weak();
     let args = args.to_string();
-    ctx.bridge.call(
+    b.call(
         "physical.connect_info",
         json!({ "device": serial }),
         move |r| match r.and_then(|v| {
@@ -557,11 +586,19 @@ pub fn hover(ctx: &Rc<Ctx>, path: Option<&Path>) {
 /// Installs a dropped APK, or copies any other file to Download.
 pub fn drop_file(ctx: &Rc<Ctx>, path: &Path) {
     ctx.app.set_drop_hover(false);
-    let Some(phone) = selected(ctx) else { return };
+    let (Some(phone), Some(b)) = (selected(ctx), bridge(ctx)) else {
+        return;
+    };
     if is_apk(path) {
-        install(ctx, &phone.serial, phone.display_name(), path.to_path_buf());
+        install(
+            ctx,
+            &b,
+            &phone.serial,
+            phone.display_name(),
+            path.to_path_buf(),
+        );
     } else {
-        push(ctx, &phone.serial, path.to_path_buf());
+        push(ctx, &b, &phone.serial, path.to_path_buf());
     }
 }
 

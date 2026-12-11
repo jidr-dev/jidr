@@ -128,7 +128,7 @@ pub fn open(ctx: &Rc<Ctx>) {
     {
         let weak = weak.clone();
         let state = state.clone();
-        let bridge = ctx.bridge.clone();
+        let bridge = ctx.bridges.local().clone();
         let b2 = bridge.clone();
         bridge.call("sdk.status", json!({}), move |status| {
             let status = status.unwrap_or(Value::Null);
@@ -215,7 +215,9 @@ pub fn open(ctx: &Rc<Ctx>) {
     let st = state.clone();
     win.on_cancel_download(move || {
         if let Some(job) = lock(&st).job {
-            c.bridge.call("jobs.cancel", json!({ "job": job }), |_| {});
+            c.bridges
+                .local()
+                .call("jobs.cancel", json!({ "job": job }), |_| {});
         }
     });
 
@@ -234,28 +236,30 @@ pub fn open(ctx: &Rc<Ctx>) {
                 win.set_error("".into());
                 let start = form.start_after;
                 let w2 = w.clone();
-                let bridge = c.bridge.clone();
+                let bridge = c.bridges.local().clone();
                 let app = c.app.as_weak();
-                c.bridge.call("device.create", params, move |r| match r {
-                    Ok(dev) => {
-                        if start && let Some(id) = dev.get("id").cloned() {
-                            bridge.run("device.start", json!({ "device": id }), |_| {}, |_| {});
+                c.bridges
+                    .local()
+                    .call("device.create", params, move |r| match r {
+                        Ok(dev) => {
+                            if start && let Some(id) = dev.get("id").cloned() {
+                                bridge.run("device.start", json!({ "device": id }), |_| {}, |_| {});
+                            }
+                            crate::app::toast(&app, tr!("Created your first device"));
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(win) = w2.upgrade() {
+                                    let _ = win.hide();
+                                }
+                            });
                         }
-                        crate::app::toast(&app, tr!("Created your first device"));
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(win) = w2.upgrade() {
-                                let _ = win.hide();
-                            }
-                        });
-                    }
-                    Err(e) => {
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(win) = w2.upgrade() {
-                                win.set_error(e.message.into());
-                            }
-                        });
-                    }
-                });
+                        Err(e) => {
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(win) = w2.upgrade() {
+                                    win.set_error(e.message.into());
+                                }
+                            });
+                        }
+                    });
             }
         }
     });
@@ -297,7 +301,8 @@ fn load_licenses(ctx: &Rc<Ctx>, win: &SetupWindow, st: &St) {
     let pkgs = packages(&lock(st));
     let weak = win.as_weak();
     let st = st.clone();
-    ctx.bridge
+    ctx.bridges
+        .local()
         .call("sdk.licenses", json!({ "packages": pkgs }), move |r| {
             let _ = slint::invoke_from_event_loop(move || {
                 let Some(win) = weak.upgrade() else { return };
@@ -351,7 +356,7 @@ fn accept_and_download(ctx: &Rc<Ctx>, win: &SetupWindow, st: &St) {
         .unwrap_or_else(|| tr!("Android Emulator"));
     let size = image.as_ref().map(|i| i.size).unwrap_or(0);
     set_download(win, &title, JobTone::Running, 0.0, size, "");
-    let bridge = ctx.bridge.clone();
+    let bridge = ctx.bridges.local().clone();
     let weak = win.as_weak();
     let st2 = st.clone();
     // Consent first (per license hash), then the install job.
@@ -490,36 +495,38 @@ fn to_first_device(ctx: &Rc<Ctx>, win: &SetupWindow, st: &St) {
     let taken: Vec<String> = ctx
         .state
         .borrow()
-        .data
+        .local()
         .devices
         .iter()
         .map(|d| d.device.name.clone())
         .collect();
     let preferred = ctx.prefs.borrow().root_choice();
-    ctx.bridge.call("profile.list", json!({}), move |r| {
-        let profiles: Vec<HardwareProfile> = r
-            .ok()
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
-        let _ = slint::invoke_from_event_loop(move || {
-            let Some(win) = weak.upgrade() else { return };
-            let mut s = lock(&st);
-            let images: Vec<SystemImage> = s.image.iter().cloned().collect();
-            let mut form = crate::device_form::new_form(&profiles, &images, &taken, preferred);
-            if form.root == RootChoice::None && preferred == RootChoice::Shell {
-                form.root = crate::device_form::default_root(images.first(), RootChoice::Shell);
-            }
-            win.set_profiles(models(crate::device_form::profile_options(&profiles)));
-            if let Some(i) = images.first() {
-                win.set_image_label(crate::device_form::image_label(i).into());
-                win.set_image_status(tr!("Installed · {}", model::gb(i.size)).into());
-                win.set_image_play_store(!i.image.allows_adb_root());
-            }
-            win.set_form(form);
-            s.profiles = profiles;
-            win.set_step(4);
+    ctx.bridges
+        .local()
+        .call("profile.list", json!({}), move |r| {
+            let profiles: Vec<HardwareProfile> = r
+                .ok()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(win) = weak.upgrade() else { return };
+                let mut s = lock(&st);
+                let images: Vec<SystemImage> = s.image.iter().cloned().collect();
+                let mut form = crate::device_form::new_form(&profiles, &images, &taken, preferred);
+                if form.root == RootChoice::None && preferred == RootChoice::Shell {
+                    form.root = crate::device_form::default_root(images.first(), RootChoice::Shell);
+                }
+                win.set_profiles(models(crate::device_form::profile_options(&profiles)));
+                if let Some(i) = images.first() {
+                    win.set_image_label(crate::device_form::image_label(i).into());
+                    win.set_image_status(tr!("Installed · {}", model::gb(i.size)).into());
+                    win.set_image_play_store(!i.image.allows_adb_root());
+                }
+                win.set_form(form);
+                s.profiles = profiles;
+                win.set_step(4);
+            });
         });
-    });
 }
 
 #[cfg(test)]

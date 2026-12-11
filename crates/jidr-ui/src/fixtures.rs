@@ -508,3 +508,158 @@ pub fn phones() -> Vec<jidr_core::PhysicalDevice> {
     };
     vec![ready, unauthorized]
 }
+
+/// iOS simulators (D50): a booted iPhone Jidr created.
+pub fn sims() -> Vec<jidr_core::Simulator> {
+    vec![jidr_core::Simulator {
+        udid: "5B3C9D2E-0000-4000-8000-000000000001".into(),
+        name: "Checkout iPhone".into(),
+        state: jidr_core::SimState::Booted,
+        platform: "iOS".into(),
+        runtime: "iOS 26.1".into(),
+        runtime_id: "com.apple.CoreSimulator.SimRuntime.iOS-26-1".into(),
+        device_type: "iPhone 17 Pro".into(),
+        device_type_id: "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro".into(),
+        jidr_owned: true,
+        agent_owned: false,
+        lease: None,
+        slim: false,
+        data_path: None,
+        hint: None,
+    }]
+}
+
+/// Remote hosts in the sidebar (#140, D53): this Mac with two devices and a
+/// phone; `mac-mini`, connected, with two devices, a simulator and 3 of
+/// 12 GB in use; `attic`, unreachable, keeping its last device.
+pub fn hosts_state() -> crate::app::State {
+    use crate::bridge::{Conn, Data, HostKey};
+    let infos = device_infos();
+    let moved = |i: usize, n: u128| {
+        let mut info = infos[i].clone();
+        info.device.id = Uuid::from_u128(n);
+        info
+    };
+    let mut st = crate::app::State::default();
+    st.data.insert(
+        HostKey::Local,
+        Data {
+            devices: infos[..2].to_vec(),
+            phones: phones()[..1].to_vec(),
+            sdk_ready: true,
+            budget: Some(budget(32)),
+            ..Data::default()
+        },
+    );
+    let mini = HostKey::Remote("mac-mini".into());
+    st.data.insert(
+        mini.clone(),
+        Data {
+            devices: vec![moved(2, 201), moved(3, 202)],
+            sims: sims(),
+            sdk_ready: true,
+            budget: Some(HostBudget {
+                used_mb: 3 * 1024,
+                ..budget(16)
+            }),
+            ..Data::default()
+        },
+    );
+    let attic = HostKey::Remote("attic".into());
+    let mut last = moved(1, 301);
+    last.device.name = "Release check".into();
+    st.data.insert(
+        attic.clone(),
+        Data {
+            devices: vec![last],
+            sdk_ready: true,
+            ..Data::default()
+        },
+    );
+    st.conn.insert(HostKey::Local, Conn::Online);
+    st.conn.insert(mini, Conn::Online);
+    st.conn.insert(
+        attic,
+        Conn::Reconnecting("Reconnecting to the daemon…".into()),
+    );
+    st.selected = Some((HostKey::Local, infos[0].device.id));
+    st
+}
+
+/// Settings › Hosts (#140, D53): `mac-mini` connected and tested, `attic`
+/// unreachable with a failed test, `lab` waiting on an unknown ssh host key
+/// (its fix shown), and `studio`, paired over TLS, being tested.
+pub fn host_rows() -> Vec<crate::HostRow> {
+    use std::collections::BTreeMap;
+
+    use crate::bridge::{Conn, HostKey};
+    use crate::settings::hosts::{Probe, cause, hint, rows};
+    use jidr_client::hosts::Host;
+    use jidr_client::probe::HostProbe;
+    use jidr_core::JidrError;
+    use serde_json::json;
+
+    let host = |name: &str, url: &str, pin: Option<&str>| Host {
+        name: name.into(),
+        url: url.into(),
+        added_at: now(),
+        pin: pin.map(str::to_owned),
+    };
+    let hosts = [
+        host("mac-mini", "ssh://dev@mac-mini.local", None),
+        host("attic", "ssh://dev@attic.local:2222", None),
+        host("lab", "ssh://ci@lab.example.com", None),
+        host(
+            "studio",
+            "jidr://studio.local:7444",
+            Some("sha256:abababababababababababababababababababababababababababababababab"),
+        ),
+    ];
+    let key = |n: &str| HostKey::Remote(n.into());
+    let mut conn = BTreeMap::new();
+    conn.insert(key("mac-mini"), Conn::Online);
+    conn.insert(
+        key("attic"),
+        Conn::Reconnecting("Reconnecting to the daemon…".into()),
+    );
+    let unknown_key = JidrError::unexpected(
+        "ssh does not trust the host key of 'lab'; run `ssh ci@lab.example.com` once in a terminal to check and accept it",
+    )
+    .with_data(json!({ "ssh": "host_key", "host": "lab" }));
+    conn.insert(
+        key("lab"),
+        Conn::NeedsAttention(unknown_key.message.clone()),
+    );
+    conn.insert(key("studio"), Conn::Online);
+    let mut probes = BTreeMap::new();
+    probes.insert(
+        "mac-mini".to_owned(),
+        Probe::Done(Box::new(HostProbe {
+            host: "mac-mini".into(),
+            transport: "ssh",
+            version: "0.9.0".into(),
+            protocol: "0.1".into(),
+            server: None,
+            devices: 2,
+            running: 1,
+            budget: Some(json!({ "budget_mb": 12 * 1024, "used_mb": 3 * 1024, "devices": [] })),
+        })),
+    );
+    probes.insert(
+        "attic".to_owned(),
+        Probe::Failed {
+            message: "cannot reach 'attic' over ssh: ssh: connect to host attic.local port 2222: Connection refused".into(),
+            hint: String::new(),
+        },
+    );
+    let lab_hint = hint(&unknown_key, &hosts[2].url);
+    probes.insert(
+        "lab".to_owned(),
+        Probe::Failed {
+            message: cause(&unknown_key.message, &lab_hint).to_owned(),
+            hint: lab_hint,
+        },
+    );
+    probes.insert("studio".to_owned(), Probe::Testing);
+    rows(&hosts, &conn, &probes)
+}

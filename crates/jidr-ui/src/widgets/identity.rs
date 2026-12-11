@@ -56,6 +56,7 @@ pub fn action(ctx: &Rc<Ctx>, id: Uuid, action: &str, value: &str) -> bool {
 }
 
 fn apply(ctx: &Rc<Ctx>, id: Uuid, mut params: Value) {
+    let Some(b) = ctx.bridge_of(id) else { return };
     params["device"] = json!(id);
     let mut vm = ctx.app.get_widgets();
     vm.identity_busy = true;
@@ -73,7 +74,7 @@ fn apply(ctx: &Rc<Ctx>, id: Uuid, mut params: Value) {
         }
         c.app.set_widgets(vm);
     });
-    ctx.bridge.run(
+    b.run(
         "identity.set",
         params,
         |_| {},

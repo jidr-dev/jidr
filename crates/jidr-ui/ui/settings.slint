@@ -3,10 +3,10 @@
 import { Theme } from "theme.slint";
 import { Platform } from "platform.slint";
 import { Icons } from "icons.slint";
-import { T, Role, Tone, Icon, Button, ButtonKind, Pill, Tag, TextField, Toggle, Segmented, TrafficLights, Hint, Panel } from "components/base.slint";
-import { Select } from "forms.slint";
+import { T, Role, Tone, Icon, Button, ButtonKind, Pill, Tag, TextField, Toggle, Segmented, TrafficLights, Hint, Panel, Scroll } from "components/base.slint";
+import { Select, Field, Sheet, SheetFooter, ConfirmDialog } from "forms.slint";
 import { RootModeSelector } from "../src/root/root.slint";
-import { RootChoice, UsageRow, OptionVm } from "types.slint";
+import { RootChoice, UsageRow, OptionVm, HostRow, ConnState } from "types.slint";
 
 component SetTab inherits Rectangle {
     in property <string> text;
@@ -169,6 +169,88 @@ component Cli inherits Rectangle {
     }
 }
 
+/// One saved host (Settings › Hosts, #140): name, state, URL, the last
+/// test, and how to fix its error; Test and Remove.
+component HostPanel inherits Panel {
+    in property <HostRow> host;
+    callback test();
+    callback remove();
+    property <Tone> tone: host.state == ConnState.online ? Tone.positive
+        : host.state == ConnState.offline ? Tone.negative
+        : host.state == ConnState.needs-attention ? Tone.warning
+        : Tone.transition;
+    property <bool> busy: host.state == ConnState.connecting || host.state == ConnState.reconnecting;
+    height: 96px;
+    name := T {
+        x: Theme.rtl ? parent.width - 16px - self.width : 16px;
+        y: 12px;
+        width: min(self.preferred-width, parent.width - 340px);
+        height: 18px;
+        text: root.host.name;
+        font-weight: 600;
+    }
+    Pill {
+        x: Theme.rtl ? name.x - 8px - self.width : name.x + name.width + 8px;
+        y: 11px;
+        small: true;
+        tone: root.tone;
+        dot: !root.busy;
+        spinning: root.busy;
+        has-icon: false;
+        text: root.host.state-text;
+    }
+    // Under the name, from the same edge, across the row; a URL reads
+    // left to right in either direction.
+    T {
+        x: 16px;
+        y: 34px;
+        width: parent.width - 32px;
+        height: 16px;
+        text: root.host.url;
+        role: Role.code;
+        font-size: 12px;
+        color: Theme.text-secondary;
+        ltr: true;
+        horizontal-alignment: Theme.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+    }
+    T {
+        x: 16px;
+        y: 56px;
+        width: parent.width - 32px;
+        height: 16px;
+        text: root.host.testing ? @tr("Testing…") : root.host.probe == "" ? @tr("Not tested yet.") : root.host.probe;
+        font-size: 12px;
+        color: root.host.probe-failed && !root.host.testing ? Theme.negative : Theme.text-secondary;
+        overflow: elide;
+    }
+    if root.host.hint != "" && !root.host.testing: Hint {
+        x: 16px;
+        y: 74px;
+        width: parent.width - 32px;
+        height: 15px;
+        text: root.host.hint;
+    }
+    HorizontalLayout {
+        x: Theme.rtl ? 16px : parent.width - 16px - self.preferred-width;
+        y: 10px;
+        width: self.preferred-width;
+        height: 26px;
+        spacing: 6px;
+        Button {
+            small: true;
+            text: @tr("Test");
+            enabled: !root.host.testing;
+            clicked => { root.test(); }
+        }
+        Button {
+            small: true;
+            kind: ButtonKind.tertiary;
+            text: @tr("Remove");
+            clicked => { root.remove(); }
+        }
+    }
+}
+
 export component SettingsWindow inherits Window {
     in-out property <int> tab: 0;
     in property <bool> draw-lights: true;
@@ -196,6 +278,22 @@ export component SettingsWindow inherits Window {
     // Agents
     in property <string> mcp-command: "claude mcp add jidr -- jidr mcp";
     in property <string> mcp-json: "{ \"mcpServers\": { \"jidr\": { \"command\": \"jidr\", \"args\": [\"mcp\"] } } }";
+    // Hosts (#140): the saved hosts, read again from hosts.json when the
+    // tab opens; an error reading it ("" when none).
+    in property <[HostRow]> hosts;
+    in property <string> hosts-error;
+    // The Add sheet: what was typed, whether it is pairing, and its error
+    // with the fix when there is one.
+    in-out property <bool> add-open;
+    in-out property <string> add-name;
+    in-out property <string> add-address;
+    in-out property <string> add-token;
+    in property <bool> add-busy;
+    in property <string> add-error;
+    in property <string> add-hint;
+    // The host the Remove dialog asks about.
+    in-out property <bool> remove-open;
+    in-out property <string> remove-name;
     // About
     in property <string> version;
     // Check for updates: the status line (empty = hidden), its button label
@@ -222,6 +320,19 @@ export component SettingsWindow inherits Window {
     callback sponsor();
     callback check-updates();
     callback update-action();
+    /// The Hosts tab was picked: read hosts.json again (the CLI shares it).
+    callback hosts-opened();
+    callback add-host(string, string, string);
+    callback test-host(string);
+    callback remove-host(string);
+    /// A `jidr://` address asks for the pairing token.
+    pure callback needs-token(string) -> bool;
+
+    changed tab => {
+        if self.tab == 3 {
+            root.hosts-opened();
+        }
+    }
 
     title: @tr("Settings");
     width: 820px;
@@ -243,7 +354,7 @@ export component SettingsWindow inherits Window {
         T {
             y: 10px;
             height: 24px;
-            text: root.tab == 0 ? @tr("General") : root.tab == 1 ? @tr("Storage") : root.tab == 2 ? @tr("Agents") : @tr("About");
+            text: root.tab == 0 ? @tr("General") : root.tab == 1 ? @tr("Storage") : root.tab == 2 ? @tr("Agents") : root.tab == 3 ? @tr("Hosts") : @tr("About");
             font-weight: 600;
             color: Theme.text-secondary;
             horizontal-alignment: center;
@@ -254,10 +365,10 @@ export component SettingsWindow inherits Window {
             width: self.preferred-width;
             height: 50px;
             spacing: 4px;
-            for slot[j] in 4: SetTab {
-                property <int> i: Theme.rtl ? 3 - j : j;
-                text: i == 0 ? @tr("General") : i == 1 ? @tr("Storage") : i == 2 ? @tr("Agents") : @tr("About");
-                icon: i == 0 ? Icons.sliders-horizontal : i == 1 ? Icons.hard-drive : i == 2 ? Icons.wand-sparkles : Icons.info;
+            for slot[j] in 5: SetTab {
+                property <int> i: Theme.rtl ? 4 - j : j;
+                text: i == 0 ? @tr("General") : i == 1 ? @tr("Storage") : i == 2 ? @tr("Agents") : i == 3 ? @tr("Hosts") : @tr("About");
+                icon: i == 0 ? Icons.sliders-horizontal : i == 1 ? Icons.hard-drive : i == 2 ? Icons.wand-sparkles : i == 3 ? Icons.globe : Icons.info;
                 on: root.tab == i;
                 clicked => { root.tab = i; }
             }
@@ -570,8 +681,87 @@ export component SettingsWindow inherits Window {
         }
     }
 
+    // Hosts.
+    if root.tab == 3: Rectangle {
+        x: bx;
+        y: by;
+        width: bw;
+        height: root.height - by - 20px;
+        T {
+            x: Theme.rtl ? parent.width - self.width : 0px;
+            y: 2px;
+            width: parent.width - 180px;
+            height: 20px;
+            text: @tr("Remote hosts");
+            role: Role.title;
+        }
+        Button {
+            x: Theme.rtl ? 0px : parent.width - self.width;
+            y: 0px;
+            kind: ButtonKind.primary;
+            has-icon: true;
+            icon: Icons.plus;
+            text: @tr("Add host…");
+            clicked => {
+                root.add-open = true;
+            }
+        }
+        T {
+            y: 30px;
+            height: 36px;
+            text: @tr("Devices on these computers show in the sidebar under each host's name. The jidr CLI shares this list (jidr remote).");
+            color: Theme.text-secondary;
+            wrap: word-wrap;
+            vertical-alignment: top;
+        }
+        if root.hosts-error != "": T {
+            y: 74px;
+            height: 32px;
+            text: root.hosts-error;
+            font-size: 12px;
+            color: Theme.negative;
+            wrap: word-wrap;
+            vertical-alignment: top;
+        }
+        if root.hosts.length == 0 && root.hosts-error == "": Panel {
+            y: 76px;
+            height: 72px;
+            T {
+                x: 16px;
+                y: 16px;
+                width: parent.width - 32px;
+                height: 18px;
+                text: @tr("No remote hosts yet.");
+                font-weight: 600;
+            }
+            Hint {
+                x: 16px;
+                y: 38px;
+                width: parent.width - 32px;
+                height: 15px;
+                text: @tr("Add one as user@host to reach it over ssh, or as jidr://host:port with a pairing token.");
+            }
+        }
+        Scroll {
+            y: 76px;
+            height: parent.height - 76px;
+            content-height: root.hosts.length * 106px;
+            for h[i] in root.hosts: HostPanel {
+                x: 0px;
+                y: i * 106px + 2px;
+                width: parent.width - 10px;
+                host: h;
+                test => { root.test-host(h.name); }
+                remove => {
+                    root.remove-name = h.name;
+                    root.remove-open = true;
+                }
+            }
+        }
+    }
+
     // About.
-    if root.tab == 3: VerticalLayout {
+    if root.tab == 4: VerticalLayout {
         x: bx;
         y: by;
         width: bw;
@@ -678,5 +868,112 @@ export component SettingsWindow inherits Window {
             height: 15px;
             text: @tr("Android is a trademark of Google LLC. Jidr is not affiliated with Google or Genymotion.");
         }
+    }
+    // Settings › Hosts › Add host: a name and an address; a jidr:// address
+    // also takes the pairing token (masked, never kept).
+    property <bool> pairing: root.needs-token(root.add-address);
+    property <length> add-body: root.pairing ? 300px : 220px;
+    if root.add-open: Sheet {
+        y: 0px;
+        height: root.height;
+        title: @tr("Add a host");
+        subtitle: @tr("Run devices on another computer that has jidr installed.");
+        sheet-width: 520px;
+        body-height: root.add-body;
+        dismiss => {
+            if !root.add-busy {
+                root.add-open = false;
+                root.add-token = "";
+            }
+        }
+        VerticalLayout {
+            x: 20px;
+            y: 0px;
+            width: 480px;
+            height: root.add-body - 12px;
+            spacing: 12px;
+            alignment: start;
+            Field {
+                label: @tr("Name");
+                hint: @tr("What the sidebar and the CLI call it, such as mac-mini.");
+                TextField {
+                    text <=> root.add-name;
+                    placeholder: "mac-mini";
+                    mono: true;
+                    enabled: !root.add-busy;
+                }
+            }
+            Field {
+                label: @tr("Address");
+                TextField {
+                    text <=> root.add-address;
+                    placeholder: "user@host  ·  ssh://user@host:22  ·  jidr://host:7444";
+                    mono: true;
+                    enabled: !root.add-busy;
+                }
+            }
+            if root.pairing: Field {
+                label: @tr("Pairing token");
+                hint: @tr("Run jidr server pair on the server and paste the token it prints.");
+                TextField {
+                    text <=> root.add-token;
+                    mono: true;
+                    secret: true;
+                    enabled: !root.add-busy;
+                }
+            }
+            if root.add-error != "": T {
+                height: 32px;
+                text: root.add-error;
+                font-size: 12px;
+                color: Theme.negative;
+                wrap: word-wrap;
+                vertical-alignment: top;
+                overflow: elide;
+            }
+            if root.add-hint != "": Hint {
+                height: 30px;
+                text: root.add-hint;
+                wrap: word-wrap;
+                vertical-alignment: top;
+            }
+        }
+        SheetFooter {
+            y: root.add-body;
+            width: 520px;
+            HorizontalLayout {
+                x: Theme.rtl ? 20px : parent.width - 20px - self.preferred-width;
+                width: self.preferred-width;
+                height: 30px;
+                spacing: 8px;
+                Button {
+                    text: @tr("Cancel");
+                    enabled: !root.add-busy;
+                    clicked => {
+                        root.add-open = false;
+                        root.add-token = "";
+                    }
+                }
+                Button {
+                    kind: ButtonKind.primary;
+                    text: root.add-busy ? @tr("Adding…") : @tr("Add host");
+                    enabled: !root.add-busy;
+                    clicked => { root.add-host(root.add-name, root.add-address, root.add-token); }
+                }
+            }
+        }
+    }
+
+    if root.remove-open: ConfirmDialog {
+        y: 0px;
+        height: root.height;
+        title: @tr("Remove {}?", root.remove-name);
+        body: @tr("Its devices stay on that computer; this one stops showing them, and their tabs close. You can add the host again later.");
+        action: @tr("Remove");
+        ok => {
+            root.remove-open = false;
+            root.remove-host(root.remove-name);
+        }
+        cancel => { root.remove-open = false; }
     }
 }

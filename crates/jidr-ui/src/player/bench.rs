@@ -50,14 +50,16 @@ pub fn start(ctx: &Rc<Ctx>) {
     else {
         return;
     };
-    let bridge = ctx.bridge.clone();
+    let Some(bridge) = ctx.bridge_of(device) else {
+        return;
+    };
     let scale = ctx.app.window().scale_factor();
     let drop_token = crate::app::defer(move |path: std::path::PathBuf| {
         if let Some(c) = crate::app::ctx() {
             super::handle_drop(&c, &path);
         }
     });
-    ctx.bridge.handle().spawn(async move {
+    ctx.bridges.handle().spawn(async move {
         // Wait for the first frame.
         for _ in 0..100 {
             if stats.received.load(Ordering::Relaxed) > 0 {

@@ -1,7 +1,8 @@
 //! Settings: GUI preferences (pure view state, kept in `gui-prefs.json`),
-//! storage rows from daemon data, the "Add Jidr to Claude" config merge and
-//! the update check.
+//! storage rows from daemon data, the "Add Jidr to Claude" config merge,
+//! the remote hosts (`hosts`) and the update check.
 
+pub mod hosts;
 pub mod update;
 
 use std::path::{Path, PathBuf};
@@ -149,7 +150,7 @@ fn relabel(win: &crate::SettingsWindow, ctx: &crate::app::Ctx) {
     win.set_language_choice(language_index(&prefs.language));
     win.set_tile_options(models(tile_options()));
     set_hibernate(win, prefs.auto_hibernate_minutes);
-    let devices = ctx.state.borrow().data.devices.clone();
+    let devices = ctx.state.borrow().local().devices.clone();
     win.set_device_usage(models(device_usage(&devices, &[])));
     win.set_sdk_state(
         if win.get_sdk_ready() {
@@ -159,6 +160,7 @@ fn relabel(win: &crate::SettingsWindow, ctx: &crate::app::Ctx) {
         }
         .into(),
     );
+    hosts::fill(win, ctx);
 }
 
 pub fn tile_options() -> Vec<OptionVm> {
@@ -289,7 +291,11 @@ fn models<T: Clone + 'static>(v: Vec<T>) -> slint::ModelRc<T> {
     slint::ModelRc::new(slint::VecModel::from(v))
 }
 
-/// Opens the Settings window on `tab` (0 General, 1 Storage, 2 Agents, 3 About).
+/// The Settings window's About tab.
+pub const ABOUT_TAB: i32 = 4;
+
+/// Opens the Settings window on `tab` (0 General, 1 Storage, 2 Agents,
+/// 3 Hosts, 4 About).
 pub fn open(ctx: &std::rc::Rc<crate::app::Ctx>, tab: i32) {
     let Ok(win) = crate::SettingsWindow::new() else {
         return;
@@ -313,14 +319,14 @@ pub fn open(ctx: &std::rc::Rc<crate::app::Ctx>, tab: i32) {
     win.set_quick_boot(prefs.quick_boot);
     set_hibernate(&win, prefs.auto_hibernate_minutes);
     win.set_record_audio(prefs.record_audio);
-    let devices = ctx.state.borrow().data.devices.clone();
+    let devices = ctx.state.borrow().local().devices.clone();
     win.set_device_usage(models(device_usage(&devices, &[])));
     let cache = dir_size(&ctx.paths.cache);
     win.set_cache_size(model::gb(cache).into());
 
     // SDK state and images come from the daemon.
     let weak = win.as_weak();
-    let b2 = ctx.bridge.clone();
+    let b2 = ctx.bridges.local().clone();
     let token = crate::app::defer(move |(status, images): (Value, Vec<SystemImage>)| {
         let Some(win) = weak.upgrade() else { return };
         let sdk = status
@@ -350,7 +356,7 @@ pub fn open(ctx: &std::rc::Rc<crate::app::Ctx>, tab: i32) {
         );
         win.set_image_usage(models(image_usage(&images, &devices)));
     });
-    ctx.bridge.call("sdk.status", json!({}), move |s| {
+    ctx.bridges.local().call("sdk.status", json!({}), move |s| {
         let status = s.unwrap_or(Value::Null);
         b2.call("image.list", json!({ "available": false }), move |i| {
             let images: Vec<SystemImage> = i
@@ -373,9 +379,11 @@ pub fn open(ctx: &std::rc::Rc<crate::app::Ctx>, tab: i32) {
         win.set_quick_boot(prefs.quick_boot);
         set_hibernate(&win, prefs.auto_hibernate_minutes);
     });
-    ctx.bridge.call("settings.get", json!({}), move |r| {
-        crate::app::fire(token, r.ok());
-    });
+    ctx.bridges
+        .local()
+        .call("settings.get", json!({}), move |r| {
+            crate::app::fire(token, r.ok());
+        });
 
     let c = ctx.clone();
     win.on_default_root_changed(move |choice| {
@@ -495,6 +503,7 @@ pub fn open(ctx: &std::rc::Rc<crate::app::Ctx>, tab: i32) {
         }
     });
     win.on_show_licences(move || crate::desktop::open_url(&format!("{repo}/blob/main/NOTICE")));
+    hosts::wire(&win, ctx);
 
     let _ = win.show();
     ctx.windows.borrow_mut().push(Box::new(win));
@@ -529,9 +538,11 @@ pub fn sync_from_daemon(ctx: &crate::app::Ctx) {
             c.prefs.borrow_mut().apply_daemon_settings(&v);
         }
     });
-    ctx.bridge.call("settings.get", json!({}), move |r| {
-        crate::app::fire(token, r.ok());
-    });
+    ctx.bridges
+        .local()
+        .call("settings.get", json!({}), move |r| {
+            crate::app::fire(token, r.ok());
+        });
 }
 
 /// Settings › About: asks GitHub for the latest release (IO thread) and shows
@@ -553,7 +564,7 @@ fn check_updates(ctx: &crate::app::Ctx, weak: slint::Weak<crate::SettingsWindow>
         win.set_update_label(action.into());
         win.set_update_url(url.into());
     });
-    ctx.bridge.handle().spawn(async move {
+    ctx.bridges.handle().spawn(async move {
         crate::app::fire(token, update::check(repo, current).await);
     });
 }
@@ -561,7 +572,7 @@ fn check_updates(ctx: &crate::app::Ctx, weak: slint::Weak<crate::SettingsWindow>
 /// `settings.set`; a failure is shown as a toast.
 fn set_daemon_setting(ctx: &crate::app::Ctx, params: Value) {
     let weak = ctx.app.as_weak();
-    ctx.bridge.call("settings.set", params, move |r| {
+    ctx.bridges.local().call("settings.set", params, move |r| {
         if let Err(e) = r {
             crate::app::toast(&weak, tr!("Couldn't save the setting: {}", e.message));
         }

@@ -2,7 +2,8 @@
 //! host a command runs on (`--host`, `JIDR_HOST`, or `host/device`).
 
 use jidr_client::Client;
-use jidr_client::hosts::Hosts;
+use jidr_client::hosts::{Hosts, transport};
+use jidr_client::probe::probe_host;
 use jidr_client::resolve::Resolved;
 use jidr_core::{ErrorCode, JidrError, JidrPaths, JidrResult};
 use serde_json::{Value, json};
@@ -227,15 +228,6 @@ fn not_paired_message(mut e: JidrError, host: &str) -> JidrError {
     e
 }
 
-/// `ssh` or `tls`: how a saved host is reached.
-fn transport(url: &str) -> &'static str {
-    if url.starts_with("jidr://") {
-        "tls"
-    } else {
-        "ssh"
-    }
-}
-
 /// A saved host's JSON with its `transport` added.
 fn with_transport(mut host: Value) -> Value {
     if let Some(url) = host["url"].as_str() {
@@ -424,34 +416,23 @@ fn tag_host(list: Value, host: Option<&str>) -> Vec<Value> {
         .collect()
 }
 
-/// Connects to a saved host (ssh and `dial`, or TLS; `hello`) and reads what
-/// `remote test` reports. The transport's own key (`ssh` or `tls`) says it
-/// connected.
+/// Probes a saved host and builds what `remote test` reports. The transport's
+/// own key (`ssh` or `tls`) says it connected.
 async fn probe(paths: &JidrPaths, name: &str) -> JidrResult<Value> {
-    let via = Hosts::load(paths)?
-        .get(name)
-        .map_or("ssh", |h| transport(&h.url));
-    let c = connect(paths, name).await?;
-    let hello = c.daemon();
-    let devices = c.call("device.list", json!({})).await?;
-    let list = devices.as_array().map(Vec::as_slice).unwrap_or_default();
-    let running = list
-        .iter()
-        .filter(|d| d["status"]["state"] == "running")
-        .count();
-    // An older server may lack it; the rest of the report still stands.
-    let budget = c.call("host.budget", json!({})).await.ok();
+    let p = probe_host(paths, name, "cli")
+        .await
+        .map_err(|e| not_paired_message(stale_message(e, name), name))?;
     let mut v = json!({
-        "host": name,
-        "transport": via,
-        "version": hello.version,
-        "protocol": hello.protocol,
-        "server": hello.host,
-        "devices": list.len(),
-        "running": running,
-        "budget": budget,
+        "host": p.host,
+        "transport": p.transport,
+        "version": p.version,
+        "protocol": p.protocol,
+        "server": p.server,
+        "devices": p.devices,
+        "running": p.running,
+        "budget": p.budget,
     });
-    v[via] = json!("ok");
+    v[p.transport] = json!("ok");
     Ok(v)
 }
 

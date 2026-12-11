@@ -4,7 +4,7 @@
 import { Platform } from "platform.slint";
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
-import { T, Role, Tone, Tones, Icon, Button, ButtonKind, Panel, Pill, Tag, KV, Kbd, Scroll } from "components/base.slint";
+import { T, Role, Tone, Tones, Icon, Button, ButtonKind, Panel, Pill, Tag, KV, Kbd, Scroll, InfoTip } from "components/base.slint";
 import { StatusPill, RootBadge } from "components/status.slint";
 import { DeviceVm, SnapshotVm, DevState, DevKind, RootKind, FormFactor } from "types.slint";
 
@@ -103,6 +103,9 @@ export component DeviceDetail inherits Rectangle {
     in property <DeviceVm> device;
     in property <[SnapshotVm]> snapshots;
     in property <string> driven-by: @tr("This window only");
+    /// The saved host the device runs on (#140), "" on this machine: bases
+    /// are made there from a terminal, not here.
+    in property <string> host-name;
     callback open();
     callback start();
     callback stop();
@@ -338,7 +341,12 @@ export component DeviceDetail inherits Rectangle {
             width: cw;
             text: @tr("Session");
         }
-        if device.can-base: Button {
+        if device.can-base && root.host-name != "": InfoTip {
+            x: Theme.rtl ? px : px + cw - self.width;
+            y: 471px;
+            text: @tr("To save a base on {}, run jidr --host {} base create <device> <name>", root.host-name, root.host-name);
+        }
+        if device.can-base && root.host-name == "": Button {
             x: Theme.rtl ? px : px + cw - self.width;
             y: 471px;
             small: true;

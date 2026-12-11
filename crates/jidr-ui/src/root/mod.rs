@@ -22,6 +22,7 @@ use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use uuid::Uuid;
 
 use crate::app::{Ctx, report, toast};
+use crate::bridge::Bridge;
 use crate::i18n::tr;
 use crate::model::{DeviceInfo, ago, root_labels};
 use crate::{RootLogLine, RootSheetState, RootStep, RootStepState, RootStepVm, RootUi};
@@ -86,30 +87,32 @@ pub fn wire(ctx: &Rc<Ctx>) {
     // `root.cacert.install` arrive with a newer daemon; find out whether this
     // one has them.
     let w = ctx.app.as_weak();
-    ctx.bridge.call("commands.list", json!({}), move |r| {
-        let list = r.ok();
-        let has = list
-            .as_ref()
-            .is_some_and(|v| lists_command(v, "root.auto_grant"));
-        let props = list
-            .as_ref()
-            .is_some_and(|v| lists_command(v, "device.props.set"));
-        let certs = list
-            .as_ref()
-            .is_some_and(|v| lists_command(v, "root.cacert.install"));
-        let _ = slint::invoke_from_event_loop(move || {
-            AUTO_GRANT.with(|g| g.set(has));
-            if let Some(app) = w.upgrade() {
-                let ui = app.global::<RootUi>();
-                ui.set_tools_auto_grant_supported(has);
-                ui.set_props_supported(props);
-                ui.set_certs_supported(certs);
-            }
-            if let Some(c) = crate::app::ctx() {
-                sync(&c);
-            }
+    ctx.bridges
+        .local()
+        .call("commands.list", json!({}), move |r| {
+            let list = r.ok();
+            let has = list
+                .as_ref()
+                .is_some_and(|v| lists_command(v, "root.auto_grant"));
+            let props = list
+                .as_ref()
+                .is_some_and(|v| lists_command(v, "device.props.set"));
+            let certs = list
+                .as_ref()
+                .is_some_and(|v| lists_command(v, "root.cacert.install"));
+            let _ = slint::invoke_from_event_loop(move || {
+                AUTO_GRANT.with(|g| g.set(has));
+                if let Some(app) = w.upgrade() {
+                    let ui = app.global::<RootUi>();
+                    ui.set_tools_auto_grant_supported(has);
+                    ui.set_props_supported(props);
+                    ui.set_certs_supported(certs);
+                }
+                if let Some(c) = crate::app::ctx() {
+                    sync(&c);
+                }
+            });
         });
-    });
 }
 
 /// Whether a `commands.list` result has `id`.
@@ -138,7 +141,10 @@ pub fn start(ctx: &Rc<Ctx>, device: Uuid, mode: RootMode) {
             } else {
                 tr!("{} is now unrooted", name)
             };
-            ctx.bridge.run(
+            let Some(b) = ctx.bridge_of(device) else {
+                return;
+            };
+            b.run(
                 "root.set",
                 json!({ "device": device, "mode": mode_name(mode) }),
                 |_| {},
@@ -186,7 +192,9 @@ fn play_store(info: &DeviceInfo) -> bool {
 /// Full root: open the sheet and run `root.set magisk`. A Play Store image
 /// on its first boot waits for Android first (the root design, beta frame).
 fn full_root(ctx: &Rc<Ctx>, device: Uuid) {
-    let Some(info) = ctx.info(device) else { return };
+    let (Some(info), Some(b)) = (ctx.info(device), ctx.bridge_of(device)) else {
+        return;
+    };
     FAILED.with(|f| f.borrow_mut().remove(&device));
     let now = Instant::now();
     let first_boot = play_store(&info) && !matches!(info.device.status, DeviceStatus::Running);
@@ -204,7 +212,7 @@ fn full_root(ctx: &Rc<Ctx>, device: Uuid) {
     start_tick();
     if first_boot {
         if matches!(info.device.status, DeviceStatus::Stopped) {
-            ctx.bridge.call(
+            b.call(
                 "device.start",
                 json!({ "device": device }),
                 report(&ctx.app.as_weak(), ""),
@@ -213,12 +221,12 @@ fn full_root(ctx: &Rc<Ctx>, device: Uuid) {
         render(ctx);
         return;
     }
-    run_set(ctx, device);
+    run_set(ctx, &b, device);
 }
 
-fn run_set(ctx: &Rc<Ctx>, device: Uuid) {
+fn run_set(ctx: &Rc<Ctx>, b: &Bridge, device: Uuid) {
     render(ctx);
-    ctx.bridge.run(
+    b.run(
         "root.set",
         json!({ "device": device, "mode": "magisk" }),
         |job: &Job| {
@@ -595,10 +603,8 @@ fn sheet_device(ctx: &Ctx) -> Option<(Uuid, Option<String>)> {
 
 fn device_index(ctx: &Ctx, id: Uuid) -> Option<i32> {
     let st = ctx.state.borrow();
-    st.data
-        .devices
-        .iter()
-        .position(|d| d.device.id == id)
+    st.devices()
+        .position(|(_, d)| d.device.id == id)
         .and_then(|i| i32::try_from(i).ok())
 }
 
@@ -614,8 +620,9 @@ fn sheet_action(ctx: &Rc<Ctx>, action: &str) {
             if action == "stop" {
                 SHEET.with(|s| s.borrow_mut().revert_after_cancel = true);
             }
-            if let Some(job) = job {
-                ctx.bridge.call(
+            // The job runs on the device's host.
+            if let (Some(job), Some(b)) = (job, ctx.bridge_of(device)) {
+                b.call(
                     "jobs.cancel",
                     json!({ "job": job }),
                     report(&ctx.app.as_weak(), ""),
@@ -664,7 +671,7 @@ fn sheet_action(ctx: &Rc<Ctx>, action: &str) {
 }
 
 fn tools_action(ctx: &Rc<Ctx>, action: &str, value: &str) {
-    let Some(device) = crate::player::active_id(ctx) else {
+    let Some((host, device)) = crate::player::active_id(ctx) else {
         return;
     };
     match action {
@@ -680,9 +687,12 @@ fn tools_action(ctx: &Rc<Ctx>, action: &str, value: &str) {
         }
         "set-up" => full_root(ctx, device),
         "auto-grant" => {
+            let Some(b) = ctx.bridges.get(&host) else {
+                return;
+            };
             let enabled = value == "true";
             let w = ctx.app.as_weak();
-            ctx.bridge.call(
+            b.call(
                 "root.auto_grant",
                 json!({ "device": device, "enabled": enabled }),
                 move |r| {
@@ -728,15 +738,15 @@ pub fn sync(ctx: &Rc<Ctx>) {
         let running = ctx
             .info(device)
             .is_some_and(|i| matches!(i.device.status, DeviceStatus::Running));
-        if running {
+        if running && let Some(b) = ctx.bridge_of(device) {
             SHEET.with(|s| s.borrow_mut().pending = false);
-            run_set(ctx, device);
+            run_set(ctx, &b, device);
         } else if ctx.app.global::<RootUi>().get_open() {
             render(ctx);
         }
     }
     let ui = ctx.app.global::<RootUi>();
-    let info = crate::player::active_id(ctx).and_then(|id| ctx.info(id));
+    let info = crate::player::active_id(ctx).and_then(|(_, id)| ctx.info(id));
     let failure = info
         .as_ref()
         .and_then(|i| FAILED.with(|f| f.borrow().get(&i.device.id).cloned()));

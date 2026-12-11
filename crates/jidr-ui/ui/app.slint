@@ -28,9 +28,9 @@ import { SetupWindow } from "wizard.slint";
 import { SettingsWindow } from "settings.slint";
 import { RootUi, RootLayer, RootSheetState, RootStep, RootStepState, RootStepVm, RootLogLine } from "../src/root/root.slint";
 export { RootUi, RootSheetState, RootStep, RootStepState, RootStepVm, RootLogLine }
-import { DeviceVm, JobVm, TabVm, SnapshotVm, DevState, DevKind, RootKind, FormFactor, JobTone, ConnState, RootChoice, ImageRowVm, OptionVm, DeviceForm, DetectRow, PlanRow, UsageRow, PaletteKind, PaletteItem, LogLine, WidgetsVm, SyncVm, BudgetVm, BudgetLevel, ExhaustedRow, PhoneVm, PhoneLook, SimVm } from "types.slint";
+import { DeviceVm, JobVm, TabVm, SnapshotVm, DevState, DevKind, RootKind, FormFactor, JobTone, ConnState, RootChoice, ImageRowVm, OptionVm, DeviceForm, DetectRow, PlanRow, UsageRow, PaletteKind, PaletteItem, LogLine, WidgetsVm, SyncVm, BudgetVm, BudgetLevel, ExhaustedRow, PhoneVm, PhoneLook, SimVm, HostVm, HostRow } from "types.slint";
 
-export { Theme, Platform, Icons, DeviceVm, JobVm, TabVm, SnapshotVm, DevState, DevKind, RootKind, FormFactor, JobTone, ConnState, RootChoice, ImageRowVm, OptionVm, DeviceForm, DetectRow, PlanRow, UsageRow, PaletteKind, PaletteItem, LogLine, WidgetsVm, SyncVm, BudgetVm, BudgetLevel, ExhaustedRow, PhoneVm, PhoneLook, SimVm, SetupWindow, SettingsWindow }
+export { Theme, Platform, Icons, DeviceVm, JobVm, TabVm, SnapshotVm, DevState, DevKind, RootKind, FormFactor, JobTone, ConnState, RootChoice, ImageRowVm, OptionVm, DeviceForm, DetectRow, PlanRow, UsageRow, PaletteKind, PaletteItem, LogLine, WidgetsVm, SyncVm, BudgetVm, BudgetLevel, ExhaustedRow, PhoneVm, PhoneLook, SimVm, HostVm, HostRow, SetupWindow, SettingsWindow }
 
 export component AppWindow inherits Window {
     in-out property <[DeviceVm]> devices;
@@ -161,6 +161,23 @@ export component AppWindow inherits Window {
     in-out property <int> sim-frame-w: 1320;
     in-out property <int> sim-frame-h: 2868;
     in-out property <string> sim-rate;
+    /// One sidebar section per host once a remote host is saved (#140,
+    /// D53); `devices`, `phones` and `sims` list every host's, flat.
+    in-out property <[HostVm]> hosts;
+    /// The saved host the open device tab, the selected phone and the
+    /// selected simulator run on, "" on this machine (#140): their views
+    /// show a placeholder in place of the screen, and hide what only works
+    /// here.
+    out property <string> player-host: root.active-device >= 0 && root.active-device < root.devices.length ? root.host-name(root.devices[root.active-device].host) : "";
+    out property <string> phone-host: root.selected-phone >= 0 && root.selected-phone < root.phones.length ? root.host-name(root.phones[root.selected-phone].host) : "";
+    out property <string> sim-host: root.selected-sim >= 0 && root.selected-sim < root.sims.length ? root.host-name(root.sims[root.selected-sim].host) : "";
+    /// The saved host of the device the Library shows, "" on this machine.
+    out property <string> detail-host: root.selected >= 0 && root.selected < root.devices.length ? root.host-name(root.devices[root.selected].host) : "";
+
+    /// A host's name by its index in `hosts`; "" for this machine (index 0).
+    pure function host-name(host: int) -> string {
+        return host > 0 && host < root.hosts.length ? root.hosts[host].name : "";
+    }
 
     callback select-device(int);
     callback open-device(int);
@@ -223,6 +240,11 @@ export component AppWindow inherits Window {
     callback pull-submit(string) -> bool;
     callback select-sim(int);
     callback sim-action(string);
+    /// A host header: fold it, try an unreachable host again, open Settings
+    /// for one that needs attention (index into `hosts`).
+    callback toggle-host(int);
+    callback retry-host(int);
+    callback host-settings(int);
 
     title: "Jidr";
     icon: @image-url("../../../apps/jidr-gui/assets/icons/app-icon-256.png");
@@ -361,6 +383,10 @@ export component AppWindow inherits Window {
             selected-sim: root.selected-sim;
             select-sim(i) => { root.select-sim(i); }
             open-sim(i) => { root.select-sim(i); root.sim-action("sim-open"); }
+            hosts: root.hosts;
+            toggle-host(i) => { root.toggle-host(i); }
+            retry-host(i) => { root.retry-host(i); }
+            host-settings(i) => { root.host-settings(i); }
             select(i) => { root.select-device(i); }
             open(i) => { root.open-device(i); }
             new-device => { root.new-device(); }
@@ -383,6 +409,7 @@ export component AppWindow inherits Window {
             property <bool> phone: sim || (library && root.selected-phone >= 0 && root.selected-phone < root.phones.length);
             if sim && !root.sim-open: SimDetail {
                 sim: root.sims[root.selected-sim];
+                host-name: root.sim-host;
                 action(a) => { root.sim-action(a); }
             }
             if sim && root.sim-open: SimView {
@@ -392,11 +419,13 @@ export component AppWindow inherits Window {
                 frame-w: root.sim-frame-w;
                 frame-h: root.sim-frame-h;
                 rate: root.sim-rate;
+                host-name: root.sim-host;
                 action(a) => { root.sim-action(a); }
             }
             if phone && !sim && !root.phone-open: PhoneDetail {
                 phone: root.phones[root.selected-phone];
                 recording: root.phone-recording;
+                host-name: root.phone-host;
                 action(a) => { root.phone-action(a); }
             }
             if phone && !sim && root.phone-open: PhoneView {
@@ -410,6 +439,7 @@ export component AppWindow inherits Window {
                 drop-hover: root.drop-hover;
                 drop-title: root.drop-title;
                 drop-body: root.drop-body;
+                host-name: root.phone-host;
                 action(a) => { root.phone-action(a); }
                 pointer(k, x, y) => { root.phone-pointer(k, x, y); }
             }
@@ -432,6 +462,7 @@ export component AppWindow inherits Window {
                 record-text: root.player-record-text;
                 panel-open <=> root.player-panel-open;
                 clipboard-shared: root.player-clipboard;
+                host-name: root.player-host;
                 overlay: root.player-overlay;
                 overlay-text: root.player-overlay-text;
                 drop-hover: root.drop-hover;
@@ -503,6 +534,7 @@ export component AppWindow inherits Window {
             if library && !phone && !root.snapshots-open && root.devices.length > 0 && root.selected >= 0: DeviceDetail {
                 device: root.devices[root.selected];
                 snapshots: root.snapshots;
+                host-name: root.detail-host;
                 open => { root.open-device(root.selected); }
                 start => { root.start-device(root.selected); }
                 stop => { root.stop-device(root.selected); }

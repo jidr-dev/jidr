@@ -9,6 +9,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use jidr_core::{SimState, Simulator};
@@ -18,6 +19,7 @@ use tokio::task::JoinHandle;
 
 use crate::AppWindow;
 use crate::app::{Ctx, report, toast};
+use crate::bridge::Bridge;
 use crate::i18n::tr;
 
 /// Fastest the preview refreshes; a screenshot itself takes longer.
@@ -36,8 +38,19 @@ thread_local! {
 
 fn selected(ctx: &Rc<Ctx>) -> Option<Simulator> {
     let st = ctx.state.borrow();
-    let udid = st.selected_sim.as_ref()?;
-    st.data.sims.iter().find(|s| &s.udid == udid).cloned()
+    let (host, udid) = st.selected_sim.as_ref()?;
+    st.data
+        .get(host)?
+        .sims
+        .iter()
+        .find(|s| &s.udid == udid)
+        .cloned()
+}
+
+/// The bridge of the selected simulator's host (D53): its actions go there.
+fn bridge(ctx: &Ctx) -> Option<Arc<Bridge>> {
+    let host = ctx.state.borrow().selected_sim.as_ref()?.0.clone();
+    ctx.bridges.get(&host)
 }
 
 pub fn wire(ctx: &Rc<Ctx>) {
@@ -45,13 +58,7 @@ pub fn wire(ctx: &Rc<Ctx>) {
 
     let c = ctx.clone();
     app.on_select_sim(move |i| {
-        let udid = {
-            let st = c.state.borrow();
-            usize::try_from(i)
-                .ok()
-                .and_then(|i| st.data.sims.get(i))
-                .map(|s| s.udid.clone())
-        };
+        let udid = c.state.borrow().sim_at(i);
         {
             let mut st = c.state.borrow_mut();
             if st.selected_sim != udid {
@@ -70,12 +77,24 @@ pub fn wire(ctx: &Rc<Ctx>) {
     app.on_sim_action(move |a| action(&c, a.as_str()));
 }
 
-/// Starts or stops the preview loop to match the view (UI thread).
+/// The simulator the preview loop follows (tests).
+#[cfg(test)]
+pub(crate) fn following() -> Option<String> {
+    PREVIEW.with(|p| p.borrow().udid.clone())
+}
+
+/// Starts or stops the preview loop to match the view (UI thread). A saved
+/// host's simulator gets no loop here: `simctl` runs on this machine
+/// ([`crate::app::screen_here`]).
 pub fn sync(ctx: &Rc<Ctx>) {
     let want = {
         let st = ctx.state.borrow();
+        let here = st
+            .selected_sim
+            .as_ref()
+            .is_some_and(|(h, _)| crate::app::screen_here(h));
         selected(ctx)
-            .filter(|s| st.sim_open && s.state == SimState::Booted)
+            .filter(|s| here && st.sim_open && s.state == SimState::Booted)
             .map(|s| s.udid)
     };
     if PREVIEW.with(|p| p.borrow().udid == want) {
@@ -92,7 +111,7 @@ pub fn sync(ctx: &Rc<Ctx>) {
     ctx.app.set_sim_rate("".into());
     let Some(udid) = want else { return };
     let weak = ctx.app.as_weak();
-    let task = ctx.bridge.handle().spawn(frames(udid, weak));
+    let task = ctx.bridges.handle().spawn(frames(udid, weak));
     PREVIEW.with(|p| p.borrow_mut().task = Some(task));
 }
 
@@ -159,7 +178,9 @@ fn open_in_simulator(udid: &str) -> bool {
 }
 
 fn action(ctx: &Rc<Ctx>, a: &str) {
-    let Some(sim) = selected(ctx) else { return };
+    let (Some(sim), Some(b)) = (selected(ctx), bridge(ctx)) else {
+        return;
+    };
     let udid = sim.udid.clone();
     let name = sim.name.clone();
     let w = ctx.app.as_weak();
@@ -169,14 +190,15 @@ fn action(ctx: &Rc<Ctx>, a: &str) {
             ctx.rerender();
             sync(ctx);
         }
-        "simulator" => {
+        // This machine's Simulator app: only this machine's simulators.
+        "simulator" if crate::app::screen_here(b.host()) => {
             if !open_in_simulator(&udid) {
                 toast(&w, tr!("Couldn't open Simulator; is Xcode installed?"));
             }
         }
         "screenshot" => {
             let w2 = w.clone();
-            ctx.bridge.call(
+            b.call(
                 "simulator.screenshot",
                 json!({ "device": udid }),
                 move |r| match r {
@@ -191,7 +213,7 @@ fn action(ctx: &Rc<Ctx>, a: &str) {
         "boot" => {
             toast(&w, tr!("Booting {}…", name.clone()));
             let w2 = w.clone();
-            ctx.bridge.run(
+            b.run(
                 "simulator.boot",
                 json!({ "device": udid }),
                 |_| {},
@@ -203,7 +225,7 @@ fn action(ctx: &Rc<Ctx>, a: &str) {
             );
         }
         "shutdown" => {
-            ctx.bridge.call(
+            b.call(
                 "simulator.shutdown",
                 json!({ "device": udid }),
                 report(&w, tr!("Shut down {}", name.clone())),
@@ -245,7 +267,7 @@ fn action(ctx: &Rc<Ctx>, a: &str) {
                     ("simulator.unslim", tr!("{} is back to stock", name.clone()))
                 };
                 let w2 = w.clone();
-                c2.bridge.run(
+                b.run(
                     method,
                     json!({ "device": udid.clone() }),
                     |_| {},
@@ -279,7 +301,7 @@ fn action(ctx: &Rc<Ctx>, a: &str) {
                     }
                     c2.rerender();
                     sync(&c2);
-                    c2.bridge.call(
+                    b.call(
                         "simulator.delete",
                         json!({ "device": udid.clone() }),
                         report(&w, tr!("Deleted {}", name.clone())),

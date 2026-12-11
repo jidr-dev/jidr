@@ -116,20 +116,20 @@ pub fn sync(ctx: &Rc<Ctx>, info: Option<&DeviceInfo>) {
 }
 
 fn fetch(ctx: &Ctx, id: Uuid) {
-    ctx.bridge
-        .call("root.cacert.list", json!({ "device": id }), move |r| {
-            let rows = r.ok().map(|v| rows_of(&v));
-            let _ = slint::invoke_from_event_loop(move || {
-                STATE.with(|s| {
-                    let mut s = s.borrow_mut();
-                    s.asked = None;
-                    if let Some(rows) = rows {
-                        s.listed.insert(id, rows);
-                    }
-                });
-                rerender();
+    let Some(b) = ctx.bridge_of(id) else { return };
+    b.call("root.cacert.list", json!({ "device": id }), move |r| {
+        let rows = r.ok().map(|v| rows_of(&v));
+        let _ = slint::invoke_from_event_loop(move || {
+            STATE.with(|s| {
+                let mut s = s.borrow_mut();
+                s.asked = None;
+                if let Some(rows) = rows {
+                    s.listed.insert(id, rows);
+                }
             });
+            rerender();
         });
+    });
 }
 
 fn rerender() {
@@ -139,7 +139,7 @@ fn rerender() {
 }
 
 fn action(ctx: &Rc<Ctx>, action: &str, value: &str) {
-    let Some(id) = crate::player::active_id(ctx) else {
+    let Some((_, id)) = crate::player::active_id(ctx) else {
         return;
     };
     match action {
@@ -168,6 +168,7 @@ fn action(ctx: &Rc<Ctx>, action: &str, value: &str) {
 
 /// Runs an add or remove (a job that restarts the device) and lists again.
 fn run(ctx: &Rc<Ctx>, id: Uuid, method: &'static str, params: Value) {
+    let Some(b) = ctx.bridge_of(id) else { return };
     STATE.with(|s| {
         let mut s = s.borrow_mut();
         s.working = Some(id);
@@ -176,7 +177,7 @@ fn run(ctx: &Rc<Ctx>, id: Uuid, method: &'static str, params: Value) {
     });
     rerender();
     let w = ctx.app.as_weak();
-    ctx.bridge.run(
+    b.run(
         method,
         params,
         |job: &Job| {

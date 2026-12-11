@@ -83,7 +83,8 @@ pub fn items(devices: &[DeviceVm], sdk_ready: bool) -> Vec<PaletteItem> {
                 format!("hibernate:{}", d.id),
             ));
         }
-        if d.can_base {
+        // Bases are made on this machine; a saved host's from a terminal (#140).
+        if d.can_base && d.host == 0 {
             v.push(item(
                 PaletteKind::Action,
                 &tr!("Save {} as a base…", d.name),
@@ -115,6 +116,13 @@ pub fn items(devices: &[DeviceVm], sdk_ready: bool) -> Vec<PaletteItem> {
         &tr!("MCP setup"),
         "",
         "settings:agents".into(),
+    ));
+    v.push(item(
+        PaletteKind::Setting,
+        &tr!("Remote hosts"),
+        &tr!("Add, test and remove hosts"),
+        "",
+        "settings:hosts".into(),
     ));
     v.push(item(
         PaletteKind::Setting,
@@ -176,6 +184,8 @@ mod tests {
         assert!(f.iter().all(|i| i.title.to_lowercase().contains("tablet")
             || i.subtitle.to_lowercase().contains("tablet")));
         assert_eq!(filter(&all, "").len(), all.len());
+        // Settings › Hosts (#140).
+        assert!(all.iter().any(|i| i.action == "settings:hosts"));
     }
 
     #[test]
@@ -196,5 +206,29 @@ mod tests {
             .collect();
         assert!(!titles.contains(&"Start Shop base".to_string()));
         assert!(!titles.contains(&"Hibernate Shop base 1".to_string()));
+    }
+
+    /// #140: a saved host's bases are made from a terminal, so its devices
+    /// have no "Save … as a base" entry; this machine's keep theirs.
+    #[test]
+    fn a_saved_hosts_device_has_no_base_entry() {
+        let first = crate::fixtures::devices().remove(0);
+        let here = DeviceVm {
+            can_base: true,
+            host: 0,
+            ..first
+        };
+        let remote = DeviceVm {
+            host: 1,
+            id: format!("{}@mini", here.id).into(),
+            ..here.clone()
+        };
+        let base = |d: &DeviceVm| {
+            items(std::slice::from_ref(d), true)
+                .iter()
+                .any(|i| i.action.starts_with("base:"))
+        };
+        assert!(base(&here));
+        assert!(!base(&remote));
     }
 }

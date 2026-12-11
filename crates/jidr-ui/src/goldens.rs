@@ -650,12 +650,12 @@ pub fn cases() -> Vec<Case> {
         },
         Case {
             name: "settings-about",
-            render: |v| settings_tab(v, 3),
+            render: |v| settings_tab(v, settings::ABOUT_TAB),
         },
         Case {
             name: "settings-about-update",
             render: |v| {
-                let w = settings_window(v, 3)?;
+                let w = settings_window(v, settings::ABOUT_TAB)?;
                 let available = settings::update::Check::Available {
                     version: "0.2.0".into(),
                     url: String::new(),
@@ -665,6 +665,14 @@ pub fn cases() -> Vec<Case> {
                 w.set_update_status(status.into());
                 w.set_update_label(label.into());
                 w.set_update_url(url.into());
+                shot(&w, 820, 700)
+            },
+        },
+        Case {
+            name: "settings-hosts",
+            render: |v| {
+                let w = settings_window(v, settings::hosts::TAB)?;
+                w.set_hosts(model(fixtures::host_rows()));
                 shot(&w, 820, 700)
             },
         },
@@ -739,6 +747,16 @@ pub fn cases() -> Vec<Case> {
         Case {
             name: "phones-unauthorized",
             render: |v| shot(&with_phones(v, 1)?, 1440, 900),
+        },
+        Case {
+            // A section per host (#140): this Mac, a connected saved host
+            // with its budget, and an unreachable one with Try again.
+            name: "sidebar-hosts",
+            render: |v| {
+                let app = app(v)?;
+                crate::app::render_at(&app, &fixtures::hosts_state(), &fixtures::clock());
+                shot(&app, 1440, 900)
+            },
         },
         Case {
             name: "launcher-reconnecting",

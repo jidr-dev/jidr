@@ -12,7 +12,7 @@ use slint::{ComponentHandle, ModelRc, VecModel, Weak};
 use uuid::Uuid;
 
 use crate::app::{Ctx, report, toast};
-use crate::bridge::Bridge;
+use crate::bridge::{Bridge, HostKey};
 use crate::device_form;
 use crate::i18n::tr;
 use crate::licenses::{self, PendingLicense};
@@ -29,10 +29,10 @@ pub fn wire(ctx: &Rc<Ctx>) {
 
     let c = ctx.clone();
     app.on_select_device(move |i| {
-        let id = c.device_id(i);
+        let key = c.device_id(i);
         {
             let mut st = c.state.borrow_mut();
-            st.selected = id;
+            st.selected = key;
             st.selected_phone = None;
             st.phone_open = false;
             st.selected_sim = None;
@@ -46,8 +46,8 @@ pub fn wire(ctx: &Rc<Ctx>) {
 
     let c = ctx.clone();
     app.on_open_device(move |i| {
-        if let Some(id) = c.device_id(i) {
-            open_tab(&c, id);
+        if let Some(key) = c.device_id(i) {
+            open_tab(&c, key);
         }
     });
 
@@ -84,28 +84,28 @@ pub fn wire(ctx: &Rc<Ctx>) {
 
     let c = ctx.clone();
     app.on_start_device(move |i| {
-        if let Some(id) = c.device_id(i) {
+        if let Some((_, id)) = c.device_id(i) {
             start(&c, id);
         }
     });
 
     let c = ctx.clone();
     app.on_stop_device(move |i| {
-        if let Some(id) = c.device_id(i) {
+        if let Some((_, id)) = c.device_id(i) {
             stop(&c, id);
         }
     });
 
     let c = ctx.clone();
     app.on_hibernate_device(move |i| {
-        if let Some(id) = c.device_id(i) {
+        if let Some((_, id)) = c.device_id(i) {
             hibernate(&c, id);
         }
     });
 
     let c = ctx.clone();
     app.on_save_base(move |i| {
-        if let Some(id) = c.device_id(i) {
+        if let Some((_, id)) = c.device_id(i) {
             save_as_base(&c, id);
         }
     });
@@ -122,9 +122,12 @@ pub fn wire(ctx: &Rc<Ctx>) {
             .filter(|d| picks.contains(&d.id))
             .map(|d| d.name.clone())
             .collect();
+        // The budget is the refused device's host's: hibernate there.
+        let Some(bridge) = c.bridge_of(id) else {
+            return;
+        };
         let w = c.app.as_weak();
         toast(&w, tr!("Hibernating {} to make room", names.join(", ")));
-        let bridge = c.bridge.clone();
         let b2 = bridge.clone();
         hibernate_all(&bridge, picks, move |r| match r {
             Ok(()) => start_device(&b2, &w, id, false),
@@ -134,8 +137,11 @@ pub fn wire(ctx: &Rc<Ctx>) {
 
     let c = ctx.clone();
     app.on_exhausted_force(move || {
-        if let Some((id, _)) = c.pending_exhausted.borrow_mut().take() {
-            start_device(&c.bridge, &c.app.as_weak(), id, true);
+        let Some((id, _)) = c.pending_exhausted.borrow_mut().take() else {
+            return;
+        };
+        if let Some(b) = c.bridge_of(id) {
+            start_device(&b, &c.app.as_weak(), id, true);
         }
     });
 
@@ -151,11 +157,11 @@ pub fn wire(ctx: &Rc<Ctx>) {
             let st = c.state.borrow();
             usize::try_from(i)
                 .ok()
-                .and_then(|i| st.data.jobs.get(i))
+                .and_then(|i| st.local().jobs.get(i))
                 .map(|j| j.id)
         };
         if let Some(job) = job {
-            c.bridge.call(
+            c.bridges.local().call(
                 "jobs.cancel",
                 json!({ "job": job }),
                 report(&w, tr!("Cancelled")),
@@ -166,8 +172,10 @@ pub fn wire(ctx: &Rc<Ctx>) {
     let c = ctx.clone();
     let w = weak.clone();
     app.on_verify_root(move |i| {
-        if let Some(id) = c.device_id(i) {
-            c.bridge.run(
+        if let Some((_, id)) = c.device_id(i)
+            && let Some(b) = c.bridge_of(id)
+        {
+            b.run(
                 "root.verify",
                 json!({ "device": id }),
                 |_| {},
@@ -178,7 +186,7 @@ pub fn wire(ctx: &Rc<Ctx>) {
 
     let c = ctx.clone();
     app.on_revert_root(move |i| {
-        let Some(id) = c.device_id(i) else { return };
+        let Some((_, id)) = c.device_id(i) else { return };
         let name = c.info(id).map(|d| d.device.name).unwrap_or_default();
         let c2 = c.clone();
         confirm(
@@ -187,8 +195,9 @@ pub fn wire(ctx: &Rc<Ctx>) {
             &tr!("Removes root and cold boots the device (about 40 s). Apps and data stay. Snapshots taken with root can't be restored until root is set up again."),
             &tr!("Revert"),
             move || {
+                let Some(b) = c2.bridge_of(id) else { return };
                 let w = c2.app.as_weak();
-                c2.bridge.run(
+                b.run(
                     "root.set",
                     json!({ "device": id, "mode": "none" }),
                     |_| {},
@@ -203,7 +212,7 @@ pub fn wire(ctx: &Rc<Ctx>) {
         // The palette, narrowed to this device, lists everything it can do.
         let name = c
             .device_id(i)
-            .and_then(|id| c.info(id))
+            .and_then(|(_, id)| c.info(id))
             .map(|d| d.device.name)
             .unwrap_or_default();
         open_palette(&c, &name);
@@ -263,7 +272,7 @@ pub fn wire(ctx: &Rc<Ctx>) {
         else {
             return;
         };
-        let bridge = c.bridge.clone();
+        let bridge = c.bridges.local().clone();
         let w = c.app.as_weak();
         let b = bridge.clone();
         licenses::accept_all(bridge, lics, move |r| match r {
@@ -315,14 +324,15 @@ pub fn wire(ctx: &Rc<Ctx>) {
     });
 }
 
-pub fn open_tab(c: &Rc<Ctx>, id: Uuid) {
+/// Opens (or brings to the front) the tab of the device `key` (its host and id).
+pub fn open_tab(c: &Rc<Ctx>, key: (HostKey, Uuid)) {
     {
         let mut st = c.state.borrow_mut();
-        st.selected = Some(id);
-        let pos = match st.tabs.iter().position(|t| *t == id) {
+        st.selected = Some(key.clone());
+        let pos = match st.tabs.iter().position(|t| *t == key) {
             Some(p) => p,
             None => {
-                st.tabs.push(id);
+                st.tabs.push(key);
                 st.tabs.len() - 1
             }
         };
@@ -347,7 +357,9 @@ fn close_tab(c: &Rc<Ctx>, i: Option<usize>) {
 /// Starts (or resumes) a device. A start past the RAM budget opens the
 /// `resource_exhausted` dialog instead of a toast (D42).
 pub fn start(c: &Rc<Ctx>, id: Uuid) {
-    start_device(&c.bridge, &c.app.as_weak(), id, false);
+    if let Some(b) = c.bridge_of(id) {
+        start_device(&b, &c.app.as_weak(), id, false);
+    }
 }
 
 /// `device.start` from any thread; `force` starts past the budget.
@@ -435,9 +447,10 @@ fn hibernate_all(
 
 /// `device.hibernate`: saves the whole state and frees its RAM.
 pub fn hibernate(c: &Rc<Ctx>, id: Uuid) {
+    let Some(b) = c.bridge_of(id) else { return };
     let name = c.info(id).map(|d| d.device.name).unwrap_or_default();
     let w = c.app.as_weak();
-    c.bridge.run(
+    b.run(
         "device.hibernate",
         json!({ "device": id }),
         |_| {},
@@ -449,14 +462,15 @@ pub fn hibernate(c: &Rc<Ctx>, id: Uuid) {
 pub fn save_as_base(c: &Rc<Ctx>, id: Uuid) {
     let Some(info) = c.info(id) else { return };
     let name = info.device.name.clone();
-    let taken: Vec<String> = c
-        .state
-        .borrow()
-        .data
-        .devices
-        .iter()
-        .map(|d| d.device.name.clone())
-        .collect();
+    // The base is made on the device's host: its names are the ones taken.
+    let taken: Vec<String> = {
+        let st = c.state.borrow();
+        let host = st.host_of(id).unwrap_or(HostKey::Local);
+        st.devices()
+            .filter(|(h, _)| **h == host)
+            .map(|(_, d)| d.device.name.clone())
+            .collect()
+    };
     let base = device_form::free_name(&format!("{name} base"), &taken);
     let c2 = c.clone();
     confirm_with(
@@ -470,8 +484,9 @@ pub fn save_as_base(c: &Rc<Ctx>, id: Uuid) {
         &tr!("Save as base"),
         false,
         move || {
+            let Some(b) = c2.bridge_of(id) else { return };
             let w = c2.app.as_weak();
-            c2.bridge.run(
+            b.run(
                 "base.create",
                 json!({ "from_device": id, "name": base }),
                 |_| {},
@@ -482,9 +497,9 @@ pub fn save_as_base(c: &Rc<Ctx>, id: Uuid) {
 }
 
 pub fn stop(c: &Rc<Ctx>, id: Uuid) {
+    let Some(b) = c.bridge_of(id) else { return };
     let w = c.app.as_weak();
-    c.bridge
-        .call("device.stop", json!({ "device": id }), report(&w, ""));
+    b.call("device.stop", json!({ "device": id }), report(&w, ""));
 }
 
 /// Shows the confirmation dialog; `ok` runs on confirm.
@@ -509,9 +524,9 @@ pub fn confirm_with(
     c.app.set_confirm_open(true);
 }
 
-/// Loads profiles and images, then calls `then` on the UI thread.
-fn load_catalog(c: &Rc<Ctx>, then: impl FnOnce(&Rc<Ctx>) + 'static) {
-    let bridge = c.bridge.clone();
+/// Loads `bridge`'s host's profiles and images, then calls `then` on the
+/// UI thread.
+fn load_catalog(c: &Rc<Ctx>, bridge: Arc<Bridge>, then: impl FnOnce(&Rc<Ctx>) + 'static) {
     let b2 = bridge.clone();
     let c2 = c.clone();
     let token = crate::app::defer(
@@ -539,18 +554,19 @@ fn load_catalog(c: &Rc<Ctx>, then: impl FnOnce(&Rc<Ctx>) + 'static) {
     });
 }
 
+/// The create sheet: a new device on this machine.
 fn new_device(c: &Rc<Ctx>) {
-    load_catalog(c, |c| {
+    load_catalog(c, c.bridges.local().clone(), |c| {
         let taken: Vec<String> = c
             .state
             .borrow()
-            .data
+            .local()
             .devices
             .iter()
             .map(|d| d.device.name.clone())
             .collect();
         let preferred = c.prefs.borrow().root_choice();
-        let jobs = c.state.borrow().data.jobs.clone();
+        let jobs = c.state.borrow().local().jobs.clone();
         let cat = c.catalog.borrow();
         let form = device_form::new_form(&cat.profiles, &cat.images, &taken, preferred);
         c.app
@@ -565,7 +581,8 @@ fn new_device(c: &Rc<Ctx>) {
 }
 
 pub fn edit_device(c: &Rc<Ctx>, id: Uuid) {
-    load_catalog(c, move |c| {
+    let Some(b) = c.bridge_of(id) else { return };
+    load_catalog(c, b, move |c| {
         let Some(info) = c.info(id) else { return };
         let global = c.prefs.borrow().auto_hibernate_minutes;
         let hib = device_form::HibernateChoices::device(global, info.device.auto_hibernate_minutes);
@@ -593,7 +610,9 @@ fn submit(c: &Rc<Ctx>, form: DeviceForm) {
     let editing = c.catalog.borrow().editing;
     let w = c.app.as_weak();
     if let Some(id) = editing {
-        let Some(info) = c.info(id) else { return };
+        let (Some(info), Some(b)) = (c.info(id), c.bridge_of(id)) else {
+            return;
+        };
         let params = device_form::edit_params(&form, &info, &c.catalog.borrow().hibernate);
         match params {
             Err(e) => set_form_error(c, e),
@@ -604,7 +623,7 @@ fn submit(c: &Rc<Ctx>, form: DeviceForm) {
                 let mode = crate::root::mode_of(form.root);
                 let changed = mode != info.device.root.mode;
                 let saved = report(&w, &tr!("Saved {}", form.name));
-                c.bridge.call("device.edit", params, move |r| {
+                b.call("device.edit", params, move |r| {
                     let ok = r.is_ok();
                     saved(r);
                     if ok && changed {
@@ -629,7 +648,7 @@ fn submit(c: &Rc<Ctx>, form: DeviceForm) {
         .cloned();
     drop(cat);
     c.app.set_sheet_open(false);
-    let bridge = c.bridge.clone();
+    let bridge = c.bridges.local().clone();
     let start = form.start_after;
     let name = form.name.to_string();
     // 9e: Full root runs `root.set magisk` after create (it boots the
@@ -769,9 +788,13 @@ fn open_palette(c: &Rc<Ctx>, query: &str) {
 fn run_palette(c: &Rc<Ctx>, item: &PaletteItem) {
     let action = item.action.to_string();
     let (verb, arg) = action.split_once(':').unwrap_or((action.as_str(), ""));
-    let id = Uuid::parse_str(arg).ok();
+    // A saved host's device is listed as `<id>@<host>` (`app::tab_id`).
+    let id = Uuid::parse_str(arg.split('@').next().unwrap_or(arg)).ok();
     match (verb, id) {
-        ("open", Some(id)) => open_tab(c, id),
+        ("open", Some(id)) => {
+            let host = c.state.borrow().host_of(id).unwrap_or(HostKey::Local);
+            open_tab(c, (host, id));
+        }
         ("start", Some(id)) => start(c, id),
         ("stop", Some(id)) => stop(c, id),
         ("hibernate", Some(id)) => hibernate(c, id),
@@ -779,7 +802,14 @@ fn run_palette(c: &Rc<Ctx>, item: &PaletteItem) {
         ("edit", Some(id)) => edit_device(c, id),
         ("new", _) => new_device(c),
         ("setup", _) => crate::wizard::open(c),
-        ("settings", _) => crate::settings::open(c, if arg == "agents" { 2 } else { 0 }),
+        ("settings", _) => {
+            let tab = match arg {
+                "agents" => 2,
+                "hosts" => crate::settings::hosts::TAB,
+                _ => 0,
+            };
+            crate::settings::open(c, tab);
+        }
         ("appearance", _) => {
             let dark = c.app.global::<crate::Theme>().get_dark();
             c.prefs.borrow_mut().appearance = if dark { 1 } else { 2 };

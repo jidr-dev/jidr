@@ -5,10 +5,10 @@ Jidr can run its devices on another Mac or Linux machine and drive them from thi
 ## How it works
 
 ```
-laptop: jidr (CLI) or jidr mcp  --ssh-->  server: jidr daemon dial  -->  jidr daemon --server  -->  emulators, simulators
+laptop: jidr (CLI), the app or jidr mcp  --ssh-->  server: jidr daemon dial  -->  jidr daemon --server  -->  emulators, simulators
 ```
 
-The server runs one Jidr daemon that owns its devices. Your laptop never talks to a port on the server: the CLI and `jidr mcp` start `ssh <host> jidr daemon dial`, which bridges the SSH session to the daemon's socket, and the same JSON-RPC protocol the local CLI uses runs over it. Authentication is your own `ssh` key; nothing listens for strangers. (A server can also listen for paired clients over TLS instead: see [Without SSH](#without-ssh-the-tls-listener).) A remote connection is confined to the server's transfers folder, and files named on the command line (an APK, a screenshot path) are copied for you. Phase 1 has no Jidr app for hosts yet: it is the CLI and MCP.
+The server runs one Jidr daemon that owns its devices. Your laptop never talks to a port on the server: the CLI, the app and `jidr mcp` start `ssh <host> jidr daemon dial`, which bridges the SSH session to the daemon's socket, and the same JSON-RPC protocol the local CLI uses runs over it. Authentication is your own `ssh` key; nothing listens for strangers. (A server can also listen for paired clients over TLS instead: see [Without SSH](#without-ssh-the-tls-listener).) A remote connection is confined to the server's transfers folder, and files named on the command line (an APK, a screenshot path) are copied for you. The Jidr app lists saved hosts and their devices too (see [In the app](#in-the-app)).
 
 ## Prerequisites
 
@@ -166,6 +166,30 @@ A plain upload (an input file, `transfer.upload`) isn't tied to a client: it is 
 
 An agent doesn't have to pick the host. `hosts_list` shows this machine and every saved host with its connection, OS, Jidr version and free RAM budget (a host that doesn't answer in 10 s has an `error`). `pool_get {base, host: "any"}` asks every host at once for its budget and its bases and leases on the one that has the base and the most free room (`simulator_lease {host: "any"}`: the Mac with the most free room); a host that can't be reached is skipped. Its result's `placed` says where it went and what every host said, and if that host filled up meanwhile, the next one that fits is tried once. The ranking is in [mcp.md](mcp.md#placement-host-any).
 
+## In the app
+
+The Jidr app connects to every saved host in the background when it starts, and the sidebar shows one section per host under its name, state and RAM budget ("mac-mini · connected · 3 of 12 GB"), this machine first. With no saved host the sidebar looks as it always did.
+
+**Settings › Hosts** (also in the command palette as "Remote hosts", and behind the "Open Settings" link of a host that needs attention) manages the same `hosts.json` as `jidr remote`:
+
+- **Add host…** takes a name and an address. `user@host` (made `ssh://user@host`) or `ssh://user@host:port` is saved at once. `jidr://host:port` asks for the pairing token from `jidr server pair` on the server and pairs first (see [Pairing a client](#pairing-a-client)); nothing is saved if pairing fails. The token field is masked, and the app neither keeps nor logs the token. Names follow the CLI's rules (`any` and `local` are reserved), and a refused name or address shows the CLI's error. Then the app starts the host's connection and tests it. Unlike `jidr remote add`, a host whose first test fails stays saved, so you can fix the cause and press Test again, or remove it.
+- Each host shows its URL, its state (connecting, connected, unreachable, or needs attention) and its last test: Jidr version, protocol, devices and RAM budget, or the error. An error with a known fix says it: an unknown host key (run `ssh <host>` once in a terminal to accept it), `jidr` not on the server's non-interactive `PATH`, or a server that no longer trusts this machine (`not_paired`: pair again with a new token).
+- **Test** runs the same check as `jidr remote test`; a host that was unreachable or needed attention and now answers is connected again at once.
+- **Remove** asks first, then stops the host's connection, removes it from `hosts.json` and closes its devices' tabs. Nothing changes on the server.
+
+The page reads `hosts.json` again each time it opens, so hosts added or removed with `jidr remote` show up (and are connected or dropped) without restarting the app.
+
+**A saved host's devices** are driven through the host's connection, like this machine's: start, stop, hibernate, edit, snapshots, root, the widget panels, a phone's keys, taps and tools, and a simulator's boot, shutdown, slim and delete all run on the host. A device's tab opens with its toolbar, widget panels and logcat (followed over a second connection to the host), and a placeholder where the screen goes: "This device runs on mini. Its screen comes in a later version." A phone's and a simulator's views show the same placeholder in place of their preview. Files move for you, as with `--host`: an APK, a file to push, a GPX route or a certificate you pick is uploaded first; a file you pull is saved where you chose on this machine; screenshots and recordings are saved on this machine, in `~/Pictures/Jidr` and `~/Movies/Jidr` (`~/Videos/Jidr` off macOS).
+
+A few things only work with this machine's devices. On a saved host they are hidden, and an ⓘ mark in their place says why on hover:
+
+- **New devices and bases.** A host's section has no "+", and its devices have no "Save as base…": run `jidr --host mini device create …` or `jidr --host mini base create …` in a terminal. The New device sheet, and the image downloads it starts (with their SDK licence prompt), make devices on this machine only.
+- **Clipboard sharing**, which talks to the emulator directly.
+- **A phone's Logcat and Shell**, which open a terminal with this machine's `adb`: run `jidr phone logcat mini/<serial>` or `jidr phone shell mini/<serial> <command>` instead (`phone shell` without a command needs a macOS or Linux client).
+- **Open in Simulator**, which opens this machine's Simulator app.
+
+A folder synced from the widget panel needs a device on this machine too: on a saved host's device the host answers that `file.sync.start` is not available on remote hosts yet. Use `jidr --host mini sync start …` (see [Synced folders](#what-doesnt-work-yet)).
+
 ## Without SSH: the TLS listener
 
 A server can also take clients directly, without `ssh` accounts or `authorized_keys` lines (D57). The server's daemon listens on a TCP address you choose, over TLS 1.3, and only accepts clients you have paired with a one-time token. Once a client is paired, everything above works the same way: `--host`, `host/device`, file moves, `jidr remote adb`, the shells and `jidr mcp --host`.
@@ -244,9 +268,9 @@ The protocol details are under "TLS listener" in [control-protocol.md](control-p
 
 ## What doesn't work yet
 
-What is not there yet (the CLI and MCP only; no desktop app):
+What is not there yet:
 
-- **No desktop app.** Jidr.app doesn't show remote hosts or their devices yet (phase 2, [#140](https://github.com/jidr-dev/jidr/issues/140)), so there is no remote player. The daemon already streams a device's screen (an emulator, a USB phone or, on a Mac, an iOS simulator) as JPEG frames over a `stream.open` connection (`kind: "screen"`, see [Screen streams](control-protocol.md#screen-streams)); the app will use it.
+- **No remote player in the app yet.** The app lists saved hosts and their devices and drives them through the host ([In the app](#in-the-app)), but shows a placeholder where a remote device's, phone's or simulator's screen goes (phase 2, [#140](https://github.com/jidr-dev/jidr/issues/140)). The daemon already streams a device's screen (an emulator, a USB phone or, on a Mac, an iOS simulator) as JPEG frames over a `stream.open` connection (`kind: "screen"`, see [Screen streams](control-protocol.md#screen-streams)); the app will use it. Until then the app hides what needs this machine (new devices and bases, clipboard sharing, a phone's Logcat and Shell, Open in Simulator) on a saved host, and the widget panel's synced folders work only with this machine's devices (a host answers that `file.sync.start` is not available on remote hosts yet): use `jidr --host mini sync start …`. The Windows app (a preview build) connects to hosts the same way, but those connections are untested: no CI job connects a Windows client to a host.
 - **Interactive shells need a macOS or Linux client.** `jidr phone shell mini/<serial>` without a command opens a shell on the phone through a stream (raw terminal, window resizes, the shell's exit code); on a Windows client it is a usage error (exit 2), give it a command. `jidr device shell mini/<name>` (an emulator) works the same way through a `shell` stream; with a command (`jidr device shell mini/<name> echo hi`) it runs with no PTY and no stdin, like `phone shell … <command…>`, on every client. Neither interactive form runs inside `jidr shell`.
 - **Synced folders run in the foreground.** `jidr --host mini sync start Pixel ./dist` keeps running while it syncs and Ctrl-C stops it (a second Ctrl-C, or 10 seconds without an answer, quits at once; the server ends the sync when the connection closes); there is no `--no-wait`, and the sync ends when the connection is gone for good. After a dropped connection the sync starts again and keeps the server's copy, so files you deleted meanwhile are deleted on the device too. The server takes only names Windows could hold too: a name with `:`, `\`, `"<>|?*` or a control character, one ending in `.` or a space, or a Windows device name (`CON`, `NUL`, `AUX`, `COM1`, `LPT1`…, with any extension, so `aux.c` too) isn't synced (each change prints "Couldn't sync …"), though a local sync takes it. See [cli.md](cli.md#remote-hosts).
 - **adb forwarding is for emulators.** `jidr remote adb` reaches a running emulator's adb port, not its console or gRPC ports, and not a USB phone (use `jidr phone shell` for a phone).

@@ -5,7 +5,7 @@
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { Platform } from "platform.slint";
-import { T, Role, Tone, Tones, Icon, IconButton, Button, ButtonKind, Panel, Pill, KV, Scroll, SectionHeader, TextField, FieldLabel } from "components/base.slint";
+import { T, Role, Tone, Tones, Icon, IconButton, Button, ButtonKind, Panel, Pill, KV, Scroll, SectionHeader, TextField, FieldLabel, InfoTip } from "components/base.slint";
 import { Sheet, SheetFooter } from "forms.slint";
 import { PhoneVm, PhoneLook } from "types.slint";
 
@@ -132,6 +132,10 @@ component H inherits T {
 export component PhoneDetail inherits Rectangle {
     in property <PhoneVm> phone;
     in property <bool> recording;
+    /// The saved host the phone is plugged into (#140), "" on this machine.
+    /// Logcat and Shell open a terminal with this machine's adb: not there.
+    in property <string> host-name;
+    property <string> terminal-tip: @tr("Logcat and Shell open on this computer only. In a terminal, run jidr phone logcat {} or jidr phone shell {} <command>", root.host-name + "/" + root.phone.serial, root.host-name + "/" + root.phone.serial);
     /// "phone-open", "screenshot", "record", "install", "push", "pull",
     /// "logcat", "shell", "reboot".
     callback action(string);
@@ -306,9 +310,10 @@ export component PhoneDetail inherits Rectangle {
             y: 422px;
             height: 30px;
             spacing: 8px;
-            Button { has-icon: true; icon: Icons.scroll-text; text: @tr("Logcat"); clicked => { root.action("logcat"); } }
-            Button { has-icon: true; icon: Icons.square-terminal; text: @tr("Shell"); clicked => { root.action("shell"); } }
+            if root.host-name == "": Button { has-icon: true; icon: Icons.scroll-text; text: @tr("Logcat"); clicked => { root.action("logcat"); } }
+            if root.host-name == "": Button { has-icon: true; icon: Icons.square-terminal; text: @tr("Shell"); clicked => { root.action("shell"); } }
             Button { has-icon: true; kind: ButtonKind.tertiary; icon: Icons.rotate-ccw; text: @tr("Reboot…"); clicked => { root.action("reboot"); } }
+            if root.host-name != "": InfoTip { text: root.terminal-tip; }
         }
         if phone.ready: T {
             x: px;
@@ -334,6 +339,10 @@ export component PhoneView inherits Rectangle {
     in property <bool> drop-hover;
     in property <string> drop-title;
     in property <string> drop-body;
+    /// The saved host the phone is plugged into (#140), "" on this machine:
+    /// its screen isn't shown yet, and Logcat and Shell aren't offered.
+    in property <string> host-name;
+    property <string> terminal-tip: @tr("Logcat and Shell open on this computer only. In a terminal, run jidr phone logcat {} or jidr phone shell {} <command>", root.host-name + "/" + root.phone.serial, root.host-name + "/" + root.phone.serial);
     callback action(string);
     /// 0 = press, 1 = release; x and y are fractions of the screen.
     callback pointer(int, float, float);
@@ -368,7 +377,9 @@ export component PhoneView inherits Rectangle {
             y: 8px;
             height: 32px;
             spacing: 2px;
-            for k[j] in [
+            // A saved host's phone: no Logcat or Shell, which open a
+            // terminal with this machine's adb.
+            for k[j] in root.host-name == "" ? [
                 { a: "back", i: Icons.arrow-left },
                 { a: "home", i: Icons.circle },
                 { a: "recents", i: Icons.square },
@@ -380,11 +391,25 @@ export component PhoneView inherits Rectangle {
                 { a: "install", i: Icons.download },
                 { a: "logcat", i: Icons.scroll-text },
                 { a: "shell", i: Icons.square-terminal },
+            ] : [
+                { a: "back", i: Icons.arrow-left },
+                { a: "home", i: Icons.circle },
+                { a: "recents", i: Icons.square },
+                { a: "volume_down", i: Icons.volume-1 },
+                { a: "volume_up", i: Icons.volume-2 },
+                { a: "power", i: Icons.power },
+                { a: "screenshot", i: Icons.camera },
+                { a: "record", i: Icons.video },
+                { a: "install", i: Icons.download },
             ]: IconButton {
                 icon: k.i;
                 icon-size: Theme.icon-md;
                 on: k.a == "record" && root.recording;
                 clicked => { root.action(k.a); }
+            }
+            if root.host-name != "": Rectangle {
+                width: 32px;
+                InfoTip { text: root.terminal-tip; }
             }
         }
     }
@@ -406,10 +431,18 @@ export component PhoneView inherits Rectangle {
                 source: root.frame;
                 image-fit: fill;
             }
-            if !root.has-frame: T {
+            if !root.has-frame && root.host-name == "": T {
                 width: parent.width;
                 horizontal-alignment: center;
                 text: @tr("Connecting to the screen…");
+                color: #ffffffb0;
+            }
+            if root.host-name != "": T {
+                x: 16px;
+                width: parent.width - 32px;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+                text: @tr("This device runs on {}. Its screen comes in a later version.", root.host-name);
                 color: #ffffffb0;
             }
             TouchArea {

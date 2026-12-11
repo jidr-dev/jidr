@@ -383,6 +383,42 @@ msgid "Today, {}"
 msgstr "Hoy, {}"
 
 #: src/model.rs
+msgid "This Mac"
+msgstr "Este Mac"
+
+#: src/model.rs
+msgid "This computer"
+msgstr "Este ordenador"
+
+#: src/model.rs
+msgid "connecting"
+msgstr "conectando"
+
+#: src/model.rs
+msgid "connected"
+msgstr "conectado"
+
+#: src/model.rs
+msgid "reconnecting"
+msgstr "reconectando"
+
+#: src/model.rs
+msgid "unreachable"
+msgstr "inaccesible"
+
+#: src/model.rs
+msgid "needs attention"
+msgstr "requiere atención"
+
+#: src/model.rs
+msgid "{} · {} · {} of {} GB"
+msgstr "{} · {} · {} de {} GB"
+
+#: src/model.rs
+msgid "{} · {}"
+msgstr "{} · {}"
+
+#: src/model.rs
 msgid "Idle {} · {}"
 msgstr "Inactivo {} · {}"
 
@@ -568,6 +604,14 @@ msgstr "Añadir Jidr a Claude"
 msgid "MCP setup"
 msgstr "Configuración de MCP"
 
+#: src/palette/mod.rs ui/settings.slint
+msgid "Remote hosts"
+msgstr "Hosts remotos"
+
+#: src/palette/mod.rs
+msgid "Add, test and remove hosts"
+msgstr "Añadir, probar y quitar hosts"
+
 #: src/palette/mod.rs
 msgid "Toggle light and dark"
 msgstr "Alternar claro y oscuro"
@@ -706,7 +750,7 @@ msgstr "De confianza"
 msgid "After restart"
 msgstr "Tras reiniciar"
 
-#: src/root/cacerts/cacerts.slint
+#: src/root/cacerts/cacerts.slint ui/settings.slint
 msgid "Remove"
 msgstr "Quitar"
 
@@ -852,7 +896,7 @@ msgstr "Guardando…"
 msgid "Save"
 msgstr "Guardar"
 
-#: src/root/props/props.slint src/root/root.slint ui/device_form.slint ui/forms.slint ui/phones.slint ui/snapshots.slint ui/wizard.slint
+#: src/root/props/props.slint src/root/root.slint ui/device_form.slint ui/forms.slint ui/phones.slint ui/settings.slint ui/snapshots.slint ui/wizard.slint
 msgid "Cancel"
 msgstr "Cancelar"
 
@@ -1072,7 +1116,7 @@ msgstr "Guardar instantánea…"
 msgid "Revert to unrooted"
 msgstr "Quitar root"
 
-#: src/root/root.slint
+#: src/root/root.slint ui/shell.slint
 msgid "Try again"
 msgstr "Reintentar"
 
@@ -1189,6 +1233,48 @@ msgstr "falló la instalación de la app de Magisk"
 msgid "verification failed"
 msgstr "falló la verificación"
 
+#: src/settings/hosts.rs
+msgid "Run {} once in a terminal to check and accept the server's key, then test again."
+msgstr "Ejecuta {} una vez en una terminal para comprobar y aceptar la clave del servidor, y vuelve a probar."
+
+#: src/settings/hosts.rs
+msgid "Install jidr on the server and make sure it is on the PATH of a non-interactive ssh session."
+msgstr "Instala jidr en el servidor y asegúrate de que esté en el PATH de una sesión ssh no interactiva."
+
+#: src/settings/hosts.rs
+msgid "The server no longer trusts this computer: run {} on the server for a new token, then remove this host and add it again."
+msgstr "El servidor ya no confía en este ordenador: ejecuta {} en el servidor para obtener un token nuevo, quita este host y vuelve a añadirlo."
+
+#: src/settings/hosts.rs
+msgid "jidr {} · protocol {}"
+msgstr "jidr {} · protocolo {}"
+
+#: src/settings/hosts.rs
+msgid "{}, {}"
+msgstr "{}, {}"
+
+#: src/settings/hosts.rs
+msgid "{} running"
+msgstr "{} en ejecución"
+
+#: src/settings/hosts.rs
+msgid "{} of {} GB in use"
+msgstr "{} de {} GB en uso"
+
+#: src/settings/hosts.rs
+msgid "Can't read the saved hosts: {}"
+msgstr "No se pueden leer los hosts guardados: {}"
+
+#: src/settings/hosts.rs
+msgid "Couldn't remove the host: {}"
+msgstr "No se pudo quitar el host: {}"
+
+#: src/settings/hosts.rs src/settings/mod.rs
+msgid "{n} device"
+msgid_plural "{n} devices"
+msgstr[0] "{n} dispositivo"
+msgstr[1] "{n} dispositivos"
+
 #: src/settings/mod.rs ui/settings.slint
 msgid "System"
 msgstr "Sistema"
@@ -1256,12 +1342,6 @@ msgstr "Comprobando…"
 #: src/settings/mod.rs
 msgid "Couldn't save the setting: {}"
 msgstr "No se pudo guardar el ajuste: {}"
-
-#: src/settings/mod.rs
-msgid "{n} device"
-msgid_plural "{n} devices"
-msgstr[0] "{n} dispositivo"
-msgstr[1] "{n} dispositivos"
 
 #: src/settings/update.rs
 msgid "You're up to date ({})"
@@ -1591,7 +1671,7 @@ msgstr "Los cambios se aplican la próxima vez que se inicie el dispositivo."
 msgid "Defaults are filled in. Change what you need, then create."
 msgstr "Los valores predeterminados ya están puestos. Cambia lo que necesites y luego crea el dispositivo."
 
-#: ui/device_form.slint ui/snapshots.slint ui/wizard.slint
+#: ui/device_form.slint ui/settings.slint ui/snapshots.slint ui/wizard.slint
 msgid "Name"
 msgstr "Nombre"
 
@@ -1842,6 +1922,10 @@ msgid "Session"
 msgstr "Sesión"
 
 #: ui/launcher.slint
+msgid "To save a base on {}, run jidr --host {} base create <device> <name>"
+msgstr "Para guardar una base en {}, ejecuta jidr --host {} base create <device> <name>"
+
+#: ui/launcher.slint
 msgid "Save as base…"
 msgstr "Guardar como base…"
 
@@ -1920,6 +2004,10 @@ msgstr "Teléfonos"
 #: ui/phones.slint
 msgid "Plug in a phone with USB debugging on."
 msgstr "Conecta un teléfono con la depuración USB activada."
+
+#: ui/phones.slint
+msgid "Logcat and Shell open on this computer only. In a terminal, run jidr phone logcat {} or jidr phone shell {} <command>"
+msgstr "Logcat y Shell solo se abren en este ordenador. En una terminal, ejecuta jidr phone logcat {} o jidr phone shell {} <command>"
 
 #: ui/phones.slint ui/simulators.slint
 msgid "Screenshot"
@@ -2009,6 +2097,10 @@ msgstr "Detalles"
 msgid "Connecting to the screen…"
 msgstr "Conectando con la pantalla…"
 
+#: ui/phones.slint ui/player.slint ui/simulators.slint
+msgid "This device runs on {}. Its screen comes in a later version."
+msgstr "Este dispositivo se ejecuta en {}. Su pantalla llegará en una versión posterior."
+
 #: ui/phones.slint
 msgid "Recording… press the record button again to save it"
 msgstr "Grabando… pulsa de nuevo el botón de grabar para guardarlo"
@@ -2024,6 +2116,10 @@ msgstr "Ruta en el teléfono"
 #: ui/phones.slint
 msgid "Pull"
 msgstr "Traer"
+
+#: ui/player.slint
+msgid "Clipboard sharing works only with devices on this computer"
+msgstr "Compartir el portapapeles solo funciona con dispositivos de este ordenador"
 
 #: ui/player.slint
 msgid "Filter tag, pid or text"
@@ -2072,6 +2168,18 @@ msgid "Copy"
 msgstr "Copiar"
 
 #: ui/settings.slint
+msgid "Testing…"
+msgstr "Probando…"
+
+#: ui/settings.slint
+msgid "Not tested yet."
+msgstr "Aún sin probar."
+
+#: ui/settings.slint
+msgid "Test"
+msgstr "Probar"
+
+#: ui/settings.slint
 msgid "General"
 msgstr "General"
 
@@ -2082,6 +2190,10 @@ msgstr "Almacenamiento"
 #: ui/settings.slint
 msgid "Agents"
 msgstr "Agentes"
+
+#: ui/settings.slint
+msgid "Hosts"
+msgstr "Hosts"
 
 #: ui/settings.slint
 msgid "About"
@@ -2218,6 +2330,22 @@ msgid "mcp config (JSON)"
 msgstr "Configuración de MCP (JSON)"
 
 #: ui/settings.slint
+msgid "Add host…"
+msgstr "Añadir host…"
+
+#: ui/settings.slint
+msgid "Devices on these computers show in the sidebar under each host's name. The jidr CLI shares this list (jidr remote)."
+msgstr "Los dispositivos de estos ordenadores aparecen en la barra lateral bajo el nombre de cada host. La CLI de jidr comparte esta lista (jidr remote)."
+
+#: ui/settings.slint
+msgid "No remote hosts yet."
+msgstr "Aún no hay hosts remotos."
+
+#: ui/settings.slint
+msgid "Add one as user@host to reach it over ssh, or as jidr://host:port with a pairing token."
+msgstr "Añade uno como user@host para llegar a él por ssh, o como jidr://host:port con un token de emparejamiento."
+
+#: ui/settings.slint
 msgid "Version {} · macOS 14+ · Apple Silicon"
 msgstr "Versión {} · macOS 14+ · Apple Silicon"
 
@@ -2293,6 +2421,46 @@ msgstr "Patrocinar Jidr"
 msgid "Android is a trademark of Google LLC. Jidr is not affiliated with Google or Genymotion."
 msgstr "Android es una marca comercial de Google LLC. Jidr no está afiliado a Google ni a Genymotion."
 
+#: ui/settings.slint
+msgid "Add a host"
+msgstr "Añadir un host"
+
+#: ui/settings.slint
+msgid "Run devices on another computer that has jidr installed."
+msgstr "Ejecuta dispositivos en otro ordenador que tenga jidr instalado."
+
+#: ui/settings.slint
+msgid "What the sidebar and the CLI call it, such as mac-mini."
+msgstr "Cómo lo llaman la barra lateral y la CLI, por ejemplo mac-mini."
+
+#: ui/settings.slint
+msgid "Address"
+msgstr "Dirección"
+
+#: ui/settings.slint
+msgid "Pairing token"
+msgstr "Token de emparejamiento"
+
+#: ui/settings.slint
+msgid "Run jidr server pair on the server and paste the token it prints."
+msgstr "Ejecuta jidr server pair en el servidor y pega el token que muestra."
+
+#: ui/settings.slint
+msgid "Adding…"
+msgstr "Añadiendo…"
+
+#: ui/settings.slint
+msgid "Add host"
+msgstr "Añadir host"
+
+#: ui/settings.slint
+msgid "Remove {}?"
+msgstr "¿Quitar {}?"
+
+#: ui/settings.slint
+msgid "Its devices stay on that computer; this one stops showing them, and their tabs close. You can add the host again later."
+msgstr "Sus dispositivos siguen en ese ordenador; este deja de mostrarlos y se cierran sus pestañas. Puedes volver a añadir el host más tarde."
+
 #: ui/shell.slint
 msgid "Library"
 msgstr "Biblioteca"
@@ -2317,8 +2485,16 @@ msgid "{} of {} RAM budget in use"
 msgstr "{} de {} del presupuesto de RAM en uso"
 
 #: ui/shell.slint
-msgid "Commands and devices"
-msgstr "Comandos y dispositivos"
+msgid "Open Settings"
+msgstr "Abrir Ajustes"
+
+#: ui/shell.slint
+msgid "To create a device on {}, run jidr --host {} device create <name> --image <api>"
+msgstr "Para crear un dispositivo en {}, ejecuta jidr --host {} device create <name> --image <api>"
+
+#: ui/shell.slint
+msgid "No devices on this host."
+msgstr "No hay dispositivos en este host."
 
 #: ui/shell.slint
 msgid "No devices yet. Create one with {}."
@@ -2335,6 +2511,10 @@ msgstr "Grupo de agentes"
 #: ui/shell.slint
 msgid "Bases"
 msgstr "Bases"
+
+#: ui/shell.slint
+msgid "Commands and devices"
+msgstr "Comandos y dispositivos"
 
 #: ui/shell.slint
 msgid "Jobs"
@@ -2359,6 +2539,10 @@ msgstr "Vista previa"
 #: ui/simulators.slint
 msgid "Open in Simulator"
 msgstr "Abrir en Simulator"
+
+#: ui/simulators.slint
+msgid "Open in Simulator works only with simulators on this computer"
+msgstr "Abrir en Simulator solo funciona con simuladores de este ordenador"
 
 #: ui/simulators.slint
 msgid "Boot"
