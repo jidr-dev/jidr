@@ -788,7 +788,8 @@ fn open_palette(c: &Rc<Ctx>, query: &str) {
 fn run_palette(c: &Rc<Ctx>, item: &PaletteItem) {
     let action = item.action.to_string();
     let (verb, arg) = action.split_once(':').unwrap_or((action.as_str(), ""));
-    let id = Uuid::parse_str(arg).ok();
+    // A saved host's device is listed as `<id>@<host>` (`app::tab_id`).
+    let id = Uuid::parse_str(arg.split('@').next().unwrap_or(arg)).ok();
     match (verb, id) {
         ("open", Some(id)) => {
             let host = c.state.borrow().host_of(id).unwrap_or(HostKey::Local);

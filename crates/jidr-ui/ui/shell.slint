@@ -4,9 +4,9 @@
 import { Platform } from "platform.slint";
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
-import { T, Role, Tone, Tones, Icon, IconButton, Button, ButtonKind, Kbd, Bar, SectionHeader, TrafficLights, Pill } from "components/base.slint";
+import { T, Role, Tone, Tones, Icon, IconButton, Button, ButtonKind, Kbd, Bar, SectionHeader, TrafficLights, Pill, Spinner } from "components/base.slint";
 import { StatusText, StatusStyle, RootBadge } from "components/status.slint";
-import { DeviceVm, JobVm, TabVm, DevState, DevKind, RootKind, JobTone, ConnState, FormFactor, BudgetVm, BudgetLevel, PhoneVm, SimVm } from "types.slint";
+import { DeviceVm, JobVm, TabVm, DevState, DevKind, RootKind, JobTone, ConnState, FormFactor, BudgetVm, BudgetLevel, PhoneVm, SimVm, HostVm } from "types.slint";
 import { PhonesGroup } from "phones.slint";
 import { SimulatorsGroup } from "simulators.slint";
 
@@ -351,6 +351,181 @@ export component JobRow inherits Rectangle {
     }
 }
 
+/// A host's sidebar header (#140, D53): a fold chevron, its state, and
+/// "mini · connected · 3 of 12 GB". An unreachable saved host offers a
+/// retry; one that needs attention shows why and a link to Settings.
+export component HostHeader inherits Rectangle {
+    in property <HostVm> host;
+    callback toggle();
+    callback retry();
+    callback settings();
+    property <bool> unreachable: host.state == ConnState.offline;
+    property <bool> attention: host.state == ConnState.needs-attention;
+    property <Tone> tone: host.state == ConnState.online ? Tone.positive
+        : host.state == ConnState.offline ? Tone.negative
+        : host.state == ConnState.needs-attention ? Tone.warning
+        : Tone.transition;
+    height: 30px + (unreachable ? 28px : 0px) + (attention ? 54px : 0px);
+    head := Rectangle {
+        y: 0px;
+        height: 30px;
+        border-radius: Theme.radius-md;
+        background: ta.has-hover ? Theme.surface-control-hover.with-alpha(0.4) : transparent;
+        Icon {
+            x: Theme.rtl ? parent.width - 6px - self.width : 6px;
+            y: 9px;
+            size: 12px;
+            source: root.host.collapsed ? (Theme.rtl ? Icons.chevron-left : Icons.chevron-right) : Icons.chevron-down;
+            colorize: Theme.text-tertiary;
+        }
+        if root.host.state == ConnState.connecting || root.host.state == ConnState.reconnecting: Spinner {
+            x: Theme.rtl ? parent.width - 24px - self.width : 24px;
+            y: 9px;
+            size: 12px;
+            tint: Tones.on(root.tone);
+        }
+        if root.host.state != ConnState.connecting && root.host.state != ConnState.reconnecting: Rectangle {
+            x: Theme.rtl ? parent.width - 26px - self.width : 26px;
+            y: 11px;
+            width: 8px;
+            height: 8px;
+            border-radius: 4px;
+            background: Tones.on(root.tone);
+        }
+        T {
+            x: Theme.rtl ? 8px : 42px;
+            y: 8px;
+            width: parent.width - 50px;
+            height: 14px;
+            text: root.host.text;
+            font-size: 11px;
+            font-weight: 600;
+            color: Theme.text-secondary;
+        }
+        ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.toggle(); }
+        }
+    }
+    if root.unreachable: Button {
+        x: Theme.rtl ? parent.width - 34px - self.width : 34px;
+        y: 31px;
+        small: true;
+        kind: ButtonKind.tertiary;
+        has-icon: true;
+        icon: Icons.refresh-cw;
+        text: @tr("Try again");
+        clicked => { root.retry(); }
+    }
+    if root.attention: T {
+        x: Theme.rtl ? 8px : 42px;
+        y: 31px;
+        width: parent.width - 50px;
+        height: 30px;
+        text: root.host.attention;
+        role: Role.caption;
+        color: Theme.text-secondary;
+        wrap: word-wrap;
+        overflow: elide;
+        vertical-alignment: top;
+    }
+    if root.attention: Rectangle {
+        x: Theme.rtl ? parent.width - 42px - self.width : 42px;
+        y: 63px;
+        width: link.preferred-width;
+        height: 18px;
+        link := T {
+            width: self.preferred-width;
+            text: @tr("Open Settings");
+            role: Role.label;
+            font-size: 12px;
+            color: Theme.accent-text;
+        }
+        TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.settings(); }
+        }
+    }
+}
+
+/// One host's part of the sidebar: its header, then (unless folded) its
+/// devices, phones and simulators, as the sidebar shows them without hosts.
+/// Indexes are flat over every host (`first-*`), as the window's are.
+component HostSection inherits VerticalLayout {
+    in property <HostVm> host;
+    in property <int> selected: -1;
+    in property <int> selected-phone: -1;
+    in property <int> selected-sim: -1;
+    in property <bool> sdk-ready: true;
+    callback select(int);
+    callback open(int);
+    callback select-phone(int);
+    callback open-phone(int);
+    callback select-sim(int);
+    callback open-sim(int);
+    callback new-device();
+    callback toggle();
+    callback retry();
+    callback settings();
+    spacing: 2px;
+    HostHeader {
+        host: root.host;
+        toggle => { root.toggle(); }
+        retry => { root.retry(); }
+        settings => { root.settings(); }
+    }
+    if !root.host.collapsed: VerticalLayout {
+        spacing: 2px;
+        SectionHeader {
+            text: @tr("Devices");
+            // New devices are made on this machine.
+            if root.host.local: Button {
+                x: Theme.rtl ? 2px : parent.width - 2px - self.width;
+                y: 5px;
+                small: true;
+                icon-only: true;
+                has-icon: true;
+                kind: ButtonKind.tertiary;
+                icon: Icons.plus;
+                clicked => { root.new-device(); }
+            }
+        }
+        if root.host.devices.length == 0: T {
+            height: 40px;
+            x: 8px;
+            width: parent.width - 16px;
+            text: !root.host.local ? @tr("No devices on this host.")
+                : root.sdk-ready ? @tr("No devices yet. Create one with {}.", Platform.cmd("N")) : @tr("No devices yet. They appear here once the SDK is ready.");
+            font-size: 12px;
+            color: Theme.text-secondary;
+            wrap: word-wrap;
+            vertical-alignment: top;
+        }
+        for d[i] in root.host.devices: SidebarDevice {
+            device: d;
+            header: (i == 0 && d.kind != DevKind.device) || (i > 0 && d.kind != root.host.devices[i - 1].kind)
+                ? (d.kind == DevKind.pool ? @tr("Agent pool") : d.kind == DevKind.base ? @tr("Bases") : "")
+                : "";
+            selected: root.host.first-device + i == root.selected;
+            clicked => { root.select(root.host.first-device + i); }
+            double-clicked => { root.open(root.host.first-device + i); }
+        }
+        // A saved host's phones show only when it has some.
+        if root.host.local || root.host.phones.length > 0: PhonesGroup {
+            phones: root.host.phones;
+            selected: root.selected-phone - root.host.first-phone;
+            select(i) => { root.select-phone(root.host.first-phone + i); }
+            open(i) => { root.open-phone(root.host.first-phone + i); }
+        }
+        SimulatorsGroup {
+            sims: root.host.sims;
+            selected: root.selected-sim - root.host.first-sim;
+            select(i) => { root.select-sim(root.host.first-sim + i); }
+            open(i) => { root.open-sim(root.host.first-sim + i); }
+        }
+    }
+}
+
 /// The 248 px sidebar: command field, devices, jobs, SDK state, settings.
 export component Sidebar inherits Rectangle {
     in property <[DeviceVm]> devices;
@@ -363,6 +538,9 @@ export component Sidebar inherits Rectangle {
     in property <int> selected-phone: -1;
     in property <[SimVm]> sims;
     in property <int> selected-sim: -1;
+    /// One section per host once a remote host is saved (#140); empty
+    /// otherwise, and the lists above show this machine's as before.
+    in property <[HostVm]> hosts;
     callback select(int);
     callback open(int);
     callback select-phone(int);
@@ -373,6 +551,9 @@ export component Sidebar inherits Rectangle {
     callback open-palette();
     callback open-settings();
     callback cancel-job(int);
+    callback toggle-host(int);
+    callback retry-host(int);
+    callback host-settings(int);
     width: Theme.window-sidebar-width;
     background: Theme.surface-chrome;
     Rectangle {
@@ -418,50 +599,72 @@ export component Sidebar inherits Rectangle {
         height: foot.y - self.y - 4px - (root.budget.known ? meter.height + 8px : 0px);
         spacing: 2px;
         alignment: start;
-        SectionHeader {
-            text: @tr("Devices");
-            Button {
-                x: Theme.rtl ? 2px : parent.width - 2px - self.width;
-                y: 5px;
-                small: true;
-                icon-only: true;
-                has-icon: true;
-                kind: ButtonKind.tertiary;
-                icon: Icons.plus;
-                clicked => { root.new-device(); }
+        // No saved host: this machine's lists, as before hosts.
+        if root.hosts.length == 0: VerticalLayout {
+            spacing: 2px;
+            SectionHeader {
+                text: @tr("Devices");
+                Button {
+                    x: Theme.rtl ? 2px : parent.width - 2px - self.width;
+                    y: 5px;
+                    small: true;
+                    icon-only: true;
+                    has-icon: true;
+                    kind: ButtonKind.tertiary;
+                    icon: Icons.plus;
+                    clicked => { root.new-device(); }
+                }
+            }
+            if root.devices.length == 0: T {
+                height: 40px;
+                x: 8px;
+                width: parent.width - 16px;
+                text: root.sdk-ready ? @tr("No devices yet. Create one with {}.", Platform.cmd("N")) : @tr("No devices yet. They appear here once the SDK is ready.");
+                font-size: 12px;
+                color: Theme.text-secondary;
+                wrap: word-wrap;
+                vertical-alignment: top;
+            }
+            for d[i] in root.devices: SidebarDevice {
+                device: d;
+                // Devices come grouped (Rust sorts them); a new group gets a header.
+                header: (i == 0 && d.kind != DevKind.device) || (i > 0 && d.kind != root.devices[i - 1].kind)
+                    ? (d.kind == DevKind.pool ? @tr("Agent pool") : d.kind == DevKind.base ? @tr("Bases") : "")
+                    : "";
+                selected: i == root.selected;
+                clicked => { root.select(i); }
+                double-clicked => { root.open(i); }
+            }
+            PhonesGroup {
+                phones: root.phones;
+                selected: root.selected-phone;
+                select(i) => { root.select-phone(i); }
+                open(i) => { root.open-phone(i); }
+            }
+            SimulatorsGroup {
+                sims: root.sims;
+                selected: root.selected-sim;
+                select(i) => { root.select-sim(i); }
+                open(i) => { root.open-sim(i); }
             }
         }
-        if root.devices.length == 0: T {
-            height: 40px;
-            x: 8px;
-            width: parent.width - 16px;
-            text: root.sdk-ready ? @tr("No devices yet. Create one with {}.", Platform.cmd("N")) : @tr("No devices yet. They appear here once the SDK is ready.");
-            font-size: 12px;
-            color: Theme.text-secondary;
-            wrap: word-wrap;
-            vertical-alignment: top;
-        }
-        for d[i] in root.devices: SidebarDevice {
-            device: d;
-            // Devices come grouped (Rust sorts them); a new group gets a header.
-            header: (i == 0 && d.kind != DevKind.device) || (i > 0 && d.kind != root.devices[i - 1].kind)
-                ? (d.kind == DevKind.pool ? @tr("Agent pool") : d.kind == DevKind.base ? @tr("Bases") : "")
-                : "";
-            selected: i == root.selected;
-            clicked => { root.select(i); }
-            double-clicked => { root.open(i); }
-        }
-        PhonesGroup {
-            phones: root.phones;
-            selected: root.selected-phone;
-            select(i) => { root.select-phone(i); }
-            open(i) => { root.open-phone(i); }
-        }
-        SimulatorsGroup {
-            sims: root.sims;
-            selected: root.selected-sim;
-            select(i) => { root.select-sim(i); }
-            open(i) => { root.open-sim(i); }
+        // A saved host: one section per host, this machine first (#140).
+        for h[hi] in root.hosts: HostSection {
+            host: h;
+            selected: root.selected;
+            selected-phone: root.selected-phone;
+            selected-sim: root.selected-sim;
+            sdk-ready: root.sdk-ready;
+            select(i) => { root.select(i); }
+            open(i) => { root.open(i); }
+            select-phone(i) => { root.select-phone(i); }
+            open-phone(i) => { root.open-phone(i); }
+            select-sim(i) => { root.select-sim(i); }
+            open-sim(i) => { root.open-sim(i); }
+            new-device => { root.new-device(); }
+            toggle => { root.toggle-host(hi); }
+            retry => { root.retry-host(hi); }
+            settings => { root.host-settings(hi); }
         }
         if root.jobs.length > 0: SectionHeader {
             text: @tr("Jobs");
@@ -519,7 +722,8 @@ export component Sidebar inherits Rectangle {
     }
 }
 
-/// Mini sidebar in a device tab (`.j-side.mini`): one button per device.
+/// Mini sidebar in a device tab (`.j-side.mini`): one button per device,
+/// with a divider where the next host's devices start (#140).
 export component MiniSidebar inherits Rectangle {
     in property <[DeviceVm]> devices;
     in property <string> active-id;
@@ -535,9 +739,18 @@ export component MiniSidebar inherits Rectangle {
         padding-top: 10px;
         spacing: 4px;
         alignment: start;
-        for d[i] in root.devices: Rectangle {
-            height: 34px;
+        for d[i] in root.devices: cell := Rectangle {
+            property <length> divider: i > 0 && d.host != root.devices[i - 1].host ? 9px : 0px;
+            height: 34px + self.divider;
+            if cell.divider > 0px: Rectangle {
+                x: 12px;
+                y: 3px;
+                width: parent.width - 24px;
+                height: 1px;
+                background: Theme.border-default;
+            }
             IconButton {
+                y: cell.divider + 1px;
                 icon: d.form == FormFactor.tablet ? Icons.tablet : Icons.smartphone;
                 icon-size: Theme.icon-md;
                 on: d.id == root.active-id;
@@ -545,7 +758,7 @@ export component MiniSidebar inherits Rectangle {
             }
             Rectangle {
                 x: parent.width / 2 + 8px;
-                y: 6px;
+                y: cell.divider + 6px;
                 width: 6px;
                 height: 6px;
                 border-radius: 3px;

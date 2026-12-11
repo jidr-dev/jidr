@@ -383,6 +383,42 @@ msgid "Today, {}"
 msgstr "Hoy, {}"
 
 #: src/model.rs
+msgid "This Mac"
+msgstr "Este Mac"
+
+#: src/model.rs
+msgid "This computer"
+msgstr "Este ordenador"
+
+#: src/model.rs
+msgid "connecting"
+msgstr "conectando"
+
+#: src/model.rs
+msgid "connected"
+msgstr "conectado"
+
+#: src/model.rs
+msgid "reconnecting"
+msgstr "reconectando"
+
+#: src/model.rs
+msgid "unreachable"
+msgstr "inaccesible"
+
+#: src/model.rs
+msgid "needs attention"
+msgstr "requiere atención"
+
+#: src/model.rs
+msgid "{} · {} · {} of {} GB"
+msgstr "{} · {} · {} de {} GB"
+
+#: src/model.rs
+msgid "{} · {}"
+msgstr "{} · {}"
+
+#: src/model.rs
 msgid "Idle {} · {}"
 msgstr "Inactivo {} · {}"
 
@@ -1072,7 +1108,7 @@ msgstr "Guardar instantánea…"
 msgid "Revert to unrooted"
 msgstr "Quitar root"
 
-#: src/root/root.slint
+#: src/root/root.slint ui/shell.slint
 msgid "Try again"
 msgstr "Reintentar"
 
@@ -2317,8 +2353,12 @@ msgid "{} of {} RAM budget in use"
 msgstr "{} de {} del presupuesto de RAM en uso"
 
 #: ui/shell.slint
-msgid "Commands and devices"
-msgstr "Comandos y dispositivos"
+msgid "Open Settings"
+msgstr "Abrir Ajustes"
+
+#: ui/shell.slint
+msgid "No devices on this host."
+msgstr "No hay dispositivos en este host."
 
 #: ui/shell.slint
 msgid "No devices yet. Create one with {}."
@@ -2335,6 +2375,10 @@ msgstr "Grupo de agentes"
 #: ui/shell.slint
 msgid "Bases"
 msgstr "Bases"
+
+#: ui/shell.slint
+msgid "Commands and devices"
+msgstr "Comandos y dispositivos"
 
 #: ui/shell.slint
 msgid "Jobs"

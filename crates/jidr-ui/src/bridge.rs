@@ -145,8 +145,10 @@ impl Bridge {
         self.rt.clone()
     }
 
-    /// Tries a remote host again after [`Conn::NeedsAttention`] (the person
-    /// fixed the key, the host key or the pairing). Nothing otherwise.
+    /// Tries a remote host again now: after [`Conn::NeedsAttention`] (the
+    /// person fixed the key, the host key or the pairing), or while it waits
+    /// to connect again to a host it couldn't reach (the sidebar's "Try
+    /// again"). Nothing for this machine, which retries every 2 s.
     pub fn retry(&self) {
         self.retry.notify_one();
     }
@@ -254,8 +256,14 @@ impl Bridge {
                     continue;
                 }
                 tracing::warn!("cannot reach host {name}: {}", error.message);
-                tokio::time::sleep(delay).await;
-                delay = (delay * 2).min(RETRY_MAX);
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => delay = (delay * 2).min(RETRY_MAX),
+                    // "Try again": connect now, from the first wait.
+                    _ = me.retry.notified() => {
+                        first = true;
+                        delay = RETRY_EVERY;
+                    }
+                }
             }
         });
         self.keep(task);

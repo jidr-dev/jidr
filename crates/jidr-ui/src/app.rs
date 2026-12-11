@@ -3,7 +3,7 @@
 //! theme) stays here (plan: UI-only state is not a protocol command).
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -15,14 +15,14 @@ use uuid::Uuid;
 use crate::bridge::{Bridge, Bridges, Conn, Data, HostKey, Update};
 use crate::i18n::tr;
 use crate::model::{self, Clock, DeviceInfo};
-use crate::{AppWindow, ConnState, TabVm, Theme};
+use crate::{AppWindow, ConnState, DeviceVm, HostVm, PhoneVm, SimVm, Theme};
 
 /// UI-thread state. Devices, phones and simulators are keyed by their host
 /// and their id (D53): ids are only unique on one host.
 #[derive(Default)]
 pub struct State {
     /// Each host's latest data, this machine first, then saved hosts by
-    /// name. Only this machine's is shown so far (#140).
+    /// name; the sidebar shows them in this order (#140).
     pub data: BTreeMap<HostKey, Data>,
     /// Each host's connection (this machine's is also the title bar's pill).
     pub conn: BTreeMap<HostKey, Conn>,
@@ -37,6 +37,8 @@ pub struct State {
     pub selected_sim: Option<(HostKey, String)>,
     /// The selected simulator's preview is open.
     pub sim_open: bool,
+    /// Hosts whose sidebar section is folded (view state).
+    pub collapsed: BTreeSet<HostKey>,
 }
 
 /// A host's data before its first load.
@@ -114,6 +116,30 @@ impl State {
     pub fn active_tab(&self) -> Option<&(HostKey, Uuid)> {
         self.active.and_then(|i| self.tabs.get(i))
     }
+
+    /// Every host the sidebar knows, in its order: this machine, then saved
+    /// hosts by name, including one that hasn't loaded yet (connecting or
+    /// unreachable, so it has no devices in the flat index).
+    pub fn hosts(&self) -> Vec<HostKey> {
+        let mut all: BTreeSet<HostKey> =
+            self.data.keys().chain(self.conn.keys()).cloned().collect();
+        all.insert(HostKey::Local);
+        all.into_iter().collect()
+    }
+
+    /// A remote host is saved: the sidebar gets one section per host.
+    pub fn grouped(&self) -> bool {
+        self.hosts().iter().any(|h| matches!(h, HostKey::Remote(_)))
+    }
+}
+
+/// Whether a device of `host` gets a screen, a log or a preview loop on
+/// this machine. Only this machine's do until remote screens (#140 part 3):
+/// the player's gRPC session, the logcat follower, the phone's `adb` loop
+/// and the simulator's `simctl` loop all run here and would reach this
+/// machine's emulators, `adb` and `simctl`, never the host's (GAPS RA-32).
+pub fn screen_here(host: &HostKey) -> bool {
+    *host == HostKey::Local
 }
 
 /// A tab's id in the view: the device's id on this machine (as before
@@ -137,31 +163,123 @@ pub fn system_reduce_motion() -> bool {
     crate::desktop::system_reduce_motion()
 }
 
-/// Pushes `state` into the window's models: this machine's devices,
-/// phones and simulators (saved hosts' come with their sidebar sections).
+/// Every host's devices, phones and simulators as the window lists them,
+/// flat and in the sidebar's order (this machine first, then saved hosts by
+/// name; [`State::device_at`] counts the same way), with the host sections
+/// when a remote host is saved.
+#[derive(Default)]
+pub struct Lists {
+    /// One per host, only when [`State::grouped`]; empty otherwise, so the
+    /// sidebar looks as it did before hosts.
+    pub hosts: Vec<HostVm>,
+    pub devices: Vec<DeviceVm>,
+    /// Each device's host and id, in `devices`' order.
+    pub keys: Vec<(HostKey, Uuid)>,
+    pub phones: Vec<PhoneVm>,
+    pub phone_keys: Vec<(HostKey, String)>,
+    pub sims: Vec<SimVm>,
+    pub sim_keys: Vec<(HostKey, String)>,
+}
+
+/// Builds [`Lists`] from `state`. A saved host's device ids are its tab ids
+/// (`<id>@<host>`), so the mini sidebar matches the active tab; this
+/// machine's stay bare UUIDs.
+pub fn lists(state: &State, clock: &Clock) -> Lists {
+    fn rc<T: Clone + 'static>(v: &[T]) -> ModelRc<T> {
+        ModelRc::new(VecModel::from(v.to_vec()))
+    }
+    let mut out = Lists::default();
+    for (i, host) in state.hosts().iter().enumerate() {
+        let index = i32::try_from(i).unwrap_or(i32::MAX);
+        let data = state.data.get(host);
+        let devices: Vec<DeviceVm> = data
+            .map(|d| d.devices.as_slice())
+            .unwrap_or_default()
+            .iter()
+            .map(|info| DeviceVm {
+                id: tab_id(host, info.device.id).into(),
+                host: index,
+                ..model::device_vm(info, clock)
+            })
+            .collect();
+        let phones: Vec<PhoneVm> = data
+            .map(|d| d.phones.as_slice())
+            .unwrap_or_default()
+            .iter()
+            .map(|p| PhoneVm {
+                host: index,
+                ..model::phone_vm(p)
+            })
+            .collect();
+        let sims: Vec<SimVm> = data
+            .map(|d| d.sims.as_slice())
+            .unwrap_or_default()
+            .iter()
+            .map(|s| SimVm {
+                host: index,
+                ..model::sim_vm(s)
+            })
+            .collect();
+        let local = *host == HostKey::Local;
+        let name = match host {
+            HostKey::Local => model::local_host_name(),
+            HostKey::Remote(n) => n.clone(),
+        };
+        let budget = data.and_then(|d| d.budget.as_ref());
+        let typical = model::typical_mb(data.map(|d| d.devices.as_slice()).unwrap_or_default());
+        let first = |n: usize| i32::try_from(n).unwrap_or(i32::MAX);
+        out.hosts.push(HostVm {
+            collapsed: state.collapsed.contains(host),
+            first_device: first(out.devices.len()),
+            first_phone: first(out.phones.len()),
+            first_sim: first(out.sims.len()),
+            devices: rc(&devices),
+            phones: rc(&phones),
+            sims: rc(&sims),
+            ..model::host_vm(&name, local, state.conn.get(host), budget, typical)
+        });
+        if let Some(d) = data {
+            out.keys
+                .extend(d.devices.iter().map(|i| (host.clone(), i.device.id)));
+            out.phone_keys
+                .extend(d.phones.iter().map(|p| (host.clone(), p.serial.clone())));
+            out.sim_keys
+                .extend(d.sims.iter().map(|s| (host.clone(), s.udid.clone())));
+        }
+        out.devices.extend(devices);
+        out.phones.extend(phones);
+        out.sims.extend(sims);
+    }
+    if !state.grouped() {
+        out.hosts.clear();
+    }
+    out
+}
+
+/// Pushes `state` into the window's models: every host's devices, phones
+/// and simulators (sectioned by host once a remote host is saved), this
+/// machine's jobs, SDK state and budget meter.
 pub fn render(app: &AppWindow, state: &State) {
-    let clock = Clock::system();
+    render_at(app, state, &Clock::system());
+}
+
+/// [`render`] at `clock` (goldens use a fixed one).
+pub fn render_at(app: &AppWindow, state: &State, clock: &Clock) {
     let local = state.local();
-    let local_pos = |key: Option<&(HostKey, Uuid)>| {
-        key.filter(|(h, _)| *h == HostKey::Local)
-            .and_then(|(_, id)| local.devices.iter().position(|d| d.device.id == *id))
-    };
-    let vms: Vec<_> = local
-        .devices
-        .iter()
-        .map(|i| model::device_vm(i, &clock))
-        .collect();
-    let selected =
-        local_pos(state.selected.as_ref()).or(if vms.is_empty() { None } else { Some(0) });
+    let lists = lists(state, clock);
+    let pos =
+        |key: Option<&(HostKey, Uuid)>| key.and_then(|k| lists.keys.iter().position(|x| x == k));
+    let selected = pos(state.selected.as_ref()).or(if lists.devices.is_empty() {
+        None
+    } else {
+        Some(0)
+    });
     let tabs: Vec<_> = state
         .tabs
         .iter()
-        .filter_map(|(h, id)| {
-            let vm = vms.iter().find(|v| v.id == id.to_string().as_str())?;
-            Some(TabVm {
-                id: tab_id(h, *id).into(),
-                ..model::tab_vm(vm)
-            })
+        .filter_map(|key| {
+            let vm = &lists.devices[pos(Some(key))?];
+            Some(model::tab_vm(vm))
         })
         .collect();
     let jobs: Vec<_> = local
@@ -179,34 +297,31 @@ pub fn render(app: &AppWindow, state: &State) {
             model::job_vm(j, &job_title(j), bytes, None)
         })
         .collect();
-    app.set_devices(ModelRc::new(VecModel::from(vms)));
+    let index = |i: Option<usize>| i.map(|i| i as i32).unwrap_or(-1);
+    app.set_hosts(ModelRc::new(VecModel::from(lists.hosts)));
+    app.set_devices(ModelRc::new(VecModel::from(lists.devices)));
     app.set_jobs(ModelRc::new(VecModel::from(jobs)));
     app.set_tabs(ModelRc::new(VecModel::from(tabs)));
-    app.set_selected(selected.map(|i| i as i32).unwrap_or(-1));
-    app.set_active_tab(state.active.map(|i| i as i32).unwrap_or(-1));
-    let active_device = local_pos(state.active_tab());
-    app.set_active_device(active_device.map(|i| i as i32).unwrap_or(-1));
+    app.set_selected(index(selected));
+    app.set_active_tab(index(state.active));
+    app.set_active_device(index(pos(state.active_tab())));
     app.set_sdk_ready(local.sdk_ready);
-    let phones: Vec<_> = local.phones.iter().map(model::phone_vm).collect();
     let phone = state
         .selected_phone
         .as_ref()
-        .filter(|(h, _)| *h == HostKey::Local)
-        .and_then(|(_, s)| local.phones.iter().position(|p| &p.serial == s));
-    app.set_phones(ModelRc::new(VecModel::from(phones)));
-    app.set_selected_phone(phone.map(|i| i as i32).unwrap_or(-1));
+        .and_then(|k| lists.phone_keys.iter().position(|x| x == k));
+    app.set_phones(ModelRc::new(VecModel::from(lists.phones)));
+    app.set_selected_phone(index(phone));
     app.set_phone_open(phone.is_some() && state.phone_open);
     if phone.is_some() {
         app.set_selected(-1);
     }
-    let sims: Vec<_> = local.sims.iter().map(model::sim_vm).collect();
     let sim = state
         .selected_sim
         .as_ref()
-        .filter(|(h, _)| *h == HostKey::Local)
-        .and_then(|(_, u)| local.sims.iter().position(|s| &s.udid == u));
-    app.set_sims(ModelRc::new(VecModel::from(sims)));
-    app.set_selected_sim(sim.map(|i| i as i32).unwrap_or(-1));
+        .and_then(|k| lists.sim_keys.iter().position(|x| x == k));
+    app.set_sims(ModelRc::new(VecModel::from(lists.sims)));
+    app.set_selected_sim(index(sim));
     app.set_sim_open(sim.is_some() && state.sim_open);
     if sim.is_some() {
         app.set_selected(-1);
@@ -373,9 +488,9 @@ pub fn state() -> Shared {
 }
 
 /// Feeds bridge updates into the window (called on the IO thread). Every
-/// host's data and connection go into [`State`]; only the local daemon's
-/// are shown so far (#140). Events reach the panels, which follow only the
-/// active tab's host.
+/// host's data and connection go into [`State`] and its sidebar section
+/// (#140); the title bar's pill stays this machine's. Events reach the
+/// panels, which follow only the active tab's host.
 pub fn sink(weak: Weak<AppWindow>) -> impl Fn(Update) + Send + Sync + 'static {
     move |u: Update| {
         let weak = weak.clone();
@@ -383,6 +498,8 @@ pub fn sink(weak: Weak<AppWindow>) -> impl Fn(Update) + Send + Sync + 'static {
             let Some(app) = weak.upgrade() else { return };
             if let Update::Conn(host, conn) = &u {
                 state().borrow_mut().conn.insert(host.clone(), conn.clone());
+                // The host headers show every host's state.
+                render(&app, &state().borrow());
             }
             match u {
                 Update::Conn(HostKey::Local, conn) => {
@@ -415,7 +532,7 @@ pub fn sink(weak: Weak<AppWindow>) -> impl Fn(Update) + Send + Sync + 'static {
 }
 
 /// Takes a fresh device list from `host`'s daemon (UI thread). Tabs of its
-/// devices that are gone close. Only this machine's data is shown yet.
+/// devices that are gone close.
 pub fn apply_data(app: &AppWindow, host: HostKey, data: Data) {
     let state = state();
     let mut st = state.borrow_mut();
@@ -424,11 +541,7 @@ pub fn apply_data(app: &AppWindow, host: HostKey, data: Data) {
     if st.active.is_some_and(|a| a >= st.tabs.len()) {
         st.active = None;
     }
-    let shown = host == HostKey::Local;
     st.data.insert(host, data);
-    if !shown {
-        return;
-    }
     render(app, &st);
     drop(st);
     if let Some(c) = ctx() {
@@ -476,10 +589,49 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     crate::root::wire(&ctx);
     crate::phones::wire(&ctx);
     crate::simulators::wire(&ctx);
+    wire_hosts(&ctx);
     auto_open(&ctx);
     ctx.bridges.connect();
     app.run()?;
     Ok(())
+}
+
+/// The host headers' controls (#140): fold a section, try an unreachable
+/// host again, open Settings for one that needs attention.
+fn wire_hosts(ctx: &Rc<Ctx>) {
+    let host = |c: &Ctx, i: i32| {
+        let i = usize::try_from(i).ok()?;
+        c.state.borrow().hosts().into_iter().nth(i)
+    };
+    let c = ctx.clone();
+    ctx.app.on_toggle_host(move |i| {
+        let Some(h) = host(&c, i) else { return };
+        {
+            let mut st = c.state.borrow_mut();
+            if !st.collapsed.remove(&h) {
+                st.collapsed.insert(h);
+            }
+        }
+        render(&c.app, &c.state.borrow());
+    });
+    let c = ctx.clone();
+    ctx.app.on_retry_host(move |i| {
+        if let Some(b) = host(&c, i).and_then(|h| c.bridges.get(&h)) {
+            b.retry();
+        }
+    });
+    let c = ctx.clone();
+    ctx.app.on_host_settings(move |i| {
+        if let Some(h) = host(&c, i) {
+            open_host_settings(&c, &h);
+        }
+    });
+}
+
+/// Opens Settings for a host that needs attention. It opens on Settings'
+/// first tab for now; Settings › Hosts (RB5) shows the host there.
+pub fn open_host_settings(ctx: &Rc<Ctx>, _host: &HostKey) {
+    crate::settings::open(ctx, 0);
 }
 
 /// Dev hook: `JIDR_PLAYER_DEVICE=<name>` opens that device's tab (starting
@@ -582,6 +734,7 @@ mod tests {
     use super::*;
     use crate::RootUi;
     use jidr_core::RootMode;
+    use slint::Model;
     use slint::platform::{Key, PointerEventButton, WindowEvent};
 
     #[test]
@@ -702,6 +855,226 @@ mod tests {
             let i = i32::try_from(i).unwrap();
             assert_eq!(st.device_at(i), Some((HostKey::Local, info.device.id)));
         }
+    }
+
+    /// A context on `app` whose bridges never connect (offscreen tests).
+    fn test_ctx(app: &AppWindow, dir: &std::path::Path) -> Rc<Ctx> {
+        let paths = JidrPaths::under(dir);
+        let ctx = Rc::new(Ctx {
+            app: app.clone_strong(),
+            bridges: Bridges::new(paths.clone(), |_| {}).unwrap(),
+            state: state(),
+            prefs: RefCell::default(),
+            paths,
+            windows: RefCell::default(),
+            catalog: RefCell::default(),
+            pending_confirm: RefCell::default(),
+            player: RefCell::default(),
+            pending_exhausted: RefCell::default(),
+        });
+        CTX.with(|c| *c.borrow_mut() = Some(ctx.clone()));
+        ctx
+    }
+
+    #[test]
+    fn host_lists_follow_the_flat_index_this_machine_first() {
+        crate::i18n::set(crate::i18n::Lang::En);
+        let mut st = crate::fixtures::hosts_state();
+        // A saved host that never answered has a header and no devices.
+        let zed = HostKey::Remote("zed".into());
+        st.conn.insert(zed.clone(), Conn::Connecting);
+        let l = lists(&st, &crate::fixtures::clock());
+
+        let names: Vec<_> = l.hosts.iter().map(|h| h.name.to_string()).collect();
+        assert_eq!(
+            names,
+            [
+                model::local_host_name(),
+                "attic".into(),
+                "mac-mini".into(),
+                "zed".into()
+            ]
+        );
+        assert_eq!(st.hosts().len(), 4);
+        // Flat lists in the index's order, each item naming its host.
+        for (i, key) in l.keys.iter().enumerate() {
+            assert_eq!(st.device_at(i32::try_from(i).unwrap()).as_ref(), Some(key));
+            let host = st.hosts().iter().position(|h| *h == key.0).unwrap();
+            assert_eq!(l.devices[i].host, i32::try_from(host).unwrap());
+            assert_eq!(l.devices[i].id, tab_id(&key.0, key.1).as_str());
+        }
+        assert_eq!(l.keys.len(), 5);
+        assert_eq!(
+            l.devices[0].id,
+            st.local().devices[0].device.id.to_string().as_str()
+        );
+        assert!(l.devices[2].id.ends_with("@attic"));
+        // Each section holds its own items and where they start.
+        let firsts: Vec<_> = l
+            .hosts
+            .iter()
+            .map(|h| (h.first_device, h.devices.row_count()))
+            .collect();
+        assert_eq!(firsts, [(0, 2), (2, 1), (3, 2), (5, 0)]);
+        assert_eq!((l.hosts[2].first_sim, l.hosts[2].sims.row_count()), (0, 1));
+        assert_eq!(l.sims[0].host, 2);
+        assert_eq!(l.phones[0].host, 0);
+        // States and budgets.
+        let states: Vec<_> = l.hosts.iter().map(|h| h.state).collect();
+        assert_eq!(
+            states,
+            [
+                ConnState::Online,
+                ConnState::Offline,
+                ConnState::Online,
+                ConnState::Connecting
+            ]
+        );
+        assert_eq!(l.hosts[2].text, "mac-mini · connected · 3 of 12 GB");
+        assert_eq!(l.hosts[1].text, "attic · unreachable");
+        assert!(l.hosts[0].local && !l.hosts[0].budget.known);
+
+        st.collapsed.insert(HostKey::Remote("attic".into()));
+        let l = lists(&st, &crate::fixtures::clock());
+        assert!(l.hosts[1].collapsed && !l.hosts[2].collapsed);
+        assert_eq!(
+            l.keys.len(),
+            5,
+            "a folded section keeps its place in the index"
+        );
+    }
+
+    #[test]
+    fn with_no_saved_hosts_there_are_no_sections() {
+        let mut st = crate::fixtures::hosts_state();
+        st.data.retain(|h, _| *h == HostKey::Local);
+        st.conn.retain(|h, _| *h == HostKey::Local);
+        assert!(!st.grouped());
+        let l = lists(&st, &crate::fixtures::clock());
+        assert!(l.hosts.is_empty());
+        let ids: Vec<_> = l.devices.iter().map(|d| d.id.to_string()).collect();
+        let bare: Vec<_> = st
+            .local()
+            .devices
+            .iter()
+            .map(|d| d.device.id.to_string())
+            .collect();
+        assert_eq!(ids, bare);
+        assert!(l.devices.iter().all(|d| d.host == 0));
+    }
+
+    /// Renders the window and returns its pixels.
+    fn pixels(app: &AppWindow) -> Vec<u8> {
+        crate::offscreen::render(app.window(), 1440, 900)
+            .unwrap()
+            .as_bytes()
+            .to_vec()
+    }
+
+    #[test]
+    fn the_sidebar_shows_host_sections_only_once_a_host_is_saved() {
+        crate::offscreen::init().unwrap();
+        crate::i18n::set(crate::i18n::Lang::En);
+        let clock = crate::fixtures::clock();
+        let full = crate::fixtures::hosts_state();
+        let mut alone = crate::fixtures::hosts_state();
+        alone.data.retain(|h, _| *h == HostKey::Local);
+        alone.conn.retain(|h, _| *h == HostKey::Local);
+
+        // No saved host: no header, and the window is what the sidebar
+        // showed before hosts, fed this machine's lists directly.
+        let app = AppWindow::new().unwrap();
+        render_at(&app, &alone, &clock);
+        assert_eq!(app.get_hosts().row_count(), 0);
+        let before = AppWindow::new().unwrap();
+        let local = alone.local();
+        before.set_devices(ModelRc::new(VecModel::from(crate::fixtures::vms(
+            &local.devices,
+        ))));
+        before.set_phones(ModelRc::new(VecModel::from(
+            local.phones.iter().map(model::phone_vm).collect::<Vec<_>>(),
+        )));
+        before.set_selected(0);
+        before.set_budget(model::budget_vm(
+            local.budget.as_ref().unwrap(),
+            model::typical_mb(&local.devices),
+        ));
+        let alone_px = pixels(&app);
+        assert!(
+            alone_px == pixels(&before),
+            "no host: the sidebar is unchanged"
+        );
+
+        // Two saved hosts: a section each, after this machine's.
+        render_at(&app, &full, &clock);
+        let hosts = app.get_hosts();
+        assert_eq!(hosts.row_count(), 3);
+        let mini = hosts.row_data(2).unwrap();
+        assert_eq!(mini.name, "mac-mini");
+        assert_eq!(mini.devices.row_count(), 2);
+        assert_eq!(hosts.row_data(1).unwrap().state, ConnState::Offline);
+        assert_eq!(app.get_devices().row_count(), 5);
+        assert!(pixels(&app) != alone_px, "the sections are drawn");
+
+        // The hosts gone again: back to the plain sidebar.
+        render_at(&app, &alone, &clock);
+        assert!(pixels(&app) == alone_px);
+    }
+
+    #[test]
+    fn a_remote_selection_starts_no_local_screen_log_or_preview() {
+        crate::offscreen::init().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let app = AppWindow::new().unwrap();
+        let ctx = test_ctx(&app, tmp.path());
+        let mini = HostKey::Remote("mini".into());
+        let mut running = crate::fixtures::device_infos()[0].clone();
+        assert!(matches!(
+            running.device.status,
+            jidr_core::DeviceStatus::Running
+        ));
+        running.device.id = Uuid::from_u128(900);
+        let phone = crate::fixtures::phones()[0].clone();
+        let sim = crate::fixtures::sims()[0].clone();
+        let data = Data {
+            devices: vec![running.clone()],
+            phones: vec![phone.clone()],
+            sims: vec![sim.clone()],
+            ..Data::default()
+        };
+        {
+            let mut st = ctx.state.borrow_mut();
+            st.data.insert(mini.clone(), data.clone());
+            st.tabs = vec![(mini.clone(), running.device.id)];
+            st.active = Some(0);
+            st.selected_phone = Some((mini.clone(), phone.serial.clone()));
+            st.phone_open = true;
+            st.selected_sim = Some((mini.clone(), sim.udid.clone()));
+            st.sim_open = true;
+        }
+        crate::player::sync(&ctx);
+        crate::phones::sync(&ctx);
+        crate::simulators::sync(&ctx);
+        assert!(
+            !ctx.player.borrow().is_live(),
+            "no gRPC session, no logcat here"
+        );
+        assert_eq!(crate::phones::following(), None, "no adb loop here");
+        assert_eq!(crate::simulators::following(), None, "no simctl loop here");
+
+        // The same phone and device on this machine do get them.
+        {
+            let mut st = ctx.state.borrow_mut();
+            st.data.remove(&mini);
+            st.data.insert(HostKey::Local, data);
+            st.tabs = vec![(HostKey::Local, running.device.id)];
+            st.selected_phone = Some((HostKey::Local, phone.serial.clone()));
+            st.selected_sim = None;
+        }
+        crate::player::sync(&ctx);
+        crate::phones::sync(&ctx);
+        assert!(ctx.player.borrow().is_live());
+        assert_eq!(crate::phones::following(), Some(phone.serial));
     }
 
     /// Presses `text` with ⌘ held. On macOS Slint's winit backend reports ⌘

@@ -141,6 +141,38 @@ fn a_local_job_command_through_call_returns_the_job_at_once() {
     rt.block_on(td.stop());
 }
 
+#[test]
+fn try_again_skips_the_wait_before_an_unreachable_host_is_tried_again() {
+    // A saved host the bridge can't reach waits longer before each try (2 s,
+    // then 4 s…); the sidebar's "Try again" connects at once (#140).
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = jidr_core::JidrPaths::under(tmp.path());
+    let (tx, rx) = mpsc::channel();
+    let bridges = Bridges::new(paths, move |u| {
+        let _ = tx.send(u);
+    })
+    .unwrap();
+    // Not in `hosts.json`: every try fails, and none needs attention.
+    let ghost = HostKey::Remote("ghost".into());
+    let bridge = bridges.start_remote("ghost");
+    wait_for(
+        &rx,
+        "unreachable",
+        |u| matches!(u, Update::Conn(h, Conn::Reconnecting(_)) if *h == ghost),
+    );
+    let asked = Instant::now();
+    bridge.retry();
+    wait_for(
+        &rx,
+        "connecting again",
+        |u| matches!(u, Update::Conn(h, Conn::Connecting) if *h == ghost),
+    );
+    assert!(
+        asked.elapsed() < Duration::from_secs(2),
+        "tried again at once, not after the 4 s wait"
+    );
+}
+
 #[cfg(unix)]
 mod remote {
     use super::*;

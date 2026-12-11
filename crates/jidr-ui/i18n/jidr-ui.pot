@@ -378,6 +378,42 @@ msgid "Today, {}"
 msgstr ""
 
 #: src/model.rs
+msgid "This Mac"
+msgstr ""
+
+#: src/model.rs
+msgid "This computer"
+msgstr ""
+
+#: src/model.rs
+msgid "connecting"
+msgstr ""
+
+#: src/model.rs
+msgid "connected"
+msgstr ""
+
+#: src/model.rs
+msgid "reconnecting"
+msgstr ""
+
+#: src/model.rs
+msgid "unreachable"
+msgstr ""
+
+#: src/model.rs
+msgid "needs attention"
+msgstr ""
+
+#: src/model.rs
+msgid "{} · {} · {} of {} GB"
+msgstr ""
+
+#: src/model.rs
+msgid "{} · {}"
+msgstr ""
+
+#: src/model.rs
 msgid "Idle {} · {}"
 msgstr ""
 
@@ -1061,7 +1097,7 @@ msgstr ""
 msgid "Revert to unrooted"
 msgstr ""
 
-#: src/root/root.slint
+#: src/root/root.slint ui/shell.slint
 msgid "Try again"
 msgstr ""
 
@@ -2300,7 +2336,11 @@ msgid "{} of {} RAM budget in use"
 msgstr ""
 
 #: ui/shell.slint
-msgid "Commands and devices"
+msgid "Open Settings"
+msgstr ""
+
+#: ui/shell.slint
+msgid "No devices on this host."
 msgstr ""
 
 #: ui/shell.slint
@@ -2317,6 +2357,10 @@ msgstr ""
 
 #: ui/shell.slint
 msgid "Bases"
+msgstr ""
+
+#: ui/shell.slint
+msgid "Commands and devices"
 msgstr ""
 
 #: ui/shell.slint

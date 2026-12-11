@@ -102,12 +102,24 @@ pub fn wire(ctx: &Rc<Ctx>) {
     });
 }
 
-/// Starts or stops the frame loop to match the view (UI thread).
+/// The phone the frame loop follows (tests).
+#[cfg(test)]
+pub(crate) fn following() -> Option<String> {
+    SCREEN.with(|s| s.borrow().serial.clone())
+}
+
+/// Starts or stops the frame loop to match the view (UI thread). A saved
+/// host's phone gets no loop here: `adb` runs on this machine
+/// ([`crate::app::screen_here`]).
 pub fn sync(ctx: &Rc<Ctx>) {
     let want = {
         let st = ctx.state.borrow();
+        let here = st
+            .selected_phone
+            .as_ref()
+            .is_some_and(|(h, _)| crate::app::screen_here(h));
         selected(ctx)
-            .filter(|p| st.phone_open && p.state == PhoneState::Ready)
+            .filter(|p| here && st.phone_open && p.state == PhoneState::Ready)
             .map(|p| p.serial)
     };
     let recording = SCREEN.with(|s| {

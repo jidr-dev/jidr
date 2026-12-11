@@ -8,10 +8,11 @@ use serde::Deserialize;
 use slint::SharedString;
 use uuid::Uuid;
 
+use crate::bridge::Conn;
 use crate::i18n::{tr, trn};
 use crate::{
-    BudgetLevel, BudgetVm, DevKind, DevState, DeviceVm, ExhaustedRow, FormFactor, JobTone, JobVm,
-    RootKind, SnapshotVm, TabVm,
+    BudgetLevel, BudgetVm, ConnState, DevKind, DevState, DeviceVm, ExhaustedRow, FormFactor,
+    HostVm, JobTone, JobVm, RootKind, SnapshotVm, TabVm,
 };
 
 /// "Now" and the local time zone, injected so goldens don't depend on the
@@ -444,6 +445,7 @@ pub fn device_vm(info: &DeviceInfo, clock: &Clock) -> DeviceVm {
             && d.root.mode != RootMode::Magisk
             && !d.root.writable_system
             && info.busy_holder.is_none(),
+        host: 0,
     }
 }
 
@@ -519,6 +521,73 @@ pub fn budget_vm(b: &HostBudget, typical: u64) -> BudgetVm {
         },
         used: ram_gb(b.used_mb).into(),
         budget: ram_gb(b.budget_mb).into(),
+    }
+}
+
+/// What this machine is called in its sidebar header (#140).
+pub fn local_host_name() -> String {
+    if cfg!(target_os = "macos") {
+        tr!("This Mac")
+    } else {
+        tr!("This computer")
+    }
+}
+
+/// RAM in binary GB without its unit, for "3 of 12 GB": whole when it is,
+/// else one decimal ("9.5").
+pub fn gb_number(mb: u64) -> String {
+    if mb.is_multiple_of(1024) {
+        (mb / 1024).to_string()
+    } else {
+        format!("{:.1}", mb as f64 / 1024.0)
+    }
+}
+
+/// A host's sidebar header (#140, D53): its name, its state in words and,
+/// for a connected saved host, its RAM budget ("mini · connected · 3 of 12
+/// GB"). This machine's budget stays in the meter at the bottom. `conn` is
+/// `None` before the host's bridge said anything (connecting). The lists
+/// are filled by `app::lists`.
+pub fn host_vm(
+    name: &str,
+    local: bool,
+    conn: Option<&Conn>,
+    budget: Option<&HostBudget>,
+    typical: u64,
+) -> HostVm {
+    let (state, word, attention) = match conn {
+        None | Some(Conn::Connecting) => (ConnState::Connecting, tr!("connecting"), String::new()),
+        Some(Conn::Online) => (ConnState::Online, tr!("connected"), String::new()),
+        // This machine's daemon is restarted by the app itself.
+        Some(Conn::Reconnecting(_)) if local => {
+            (ConnState::Reconnecting, tr!("reconnecting"), String::new())
+        }
+        Some(Conn::Reconnecting(_)) => (ConnState::Offline, tr!("unreachable"), String::new()),
+        Some(Conn::NeedsAttention(why)) => (
+            ConnState::NeedsAttention,
+            tr!("needs attention"),
+            why.clone(),
+        ),
+    };
+    let budget = budget.filter(|_| !local && state == ConnState::Online);
+    let text = match budget {
+        Some(b) => tr!(
+            "{} · {} · {} of {} GB",
+            name,
+            word,
+            gb_number(b.used_mb),
+            gb_number(b.budget_mb)
+        ),
+        None => tr!("{} · {}", name, word),
+    };
+    HostVm {
+        name: name.into(),
+        state,
+        text: text.into(),
+        budget: budget.map(|b| budget_vm(b, typical)).unwrap_or_default(),
+        attention: attention.into(),
+        local,
+        ..HostVm::default()
     }
 }
 
@@ -654,6 +723,7 @@ pub fn sim_vm(s: &jidr_core::Simulator) -> crate::SimVm {
             &s.platform,
             s.runtime.rsplit(' ').next().unwrap_or_default(),
         ),
+        host: 0,
     }
 }
 
@@ -748,6 +818,7 @@ pub fn phone_vm(p: &jidr_core::PhysicalDevice) -> crate::PhoneVm {
         model: p.model.clone().unwrap_or_default().into(),
         screen: screen.into(),
         via: via.into(),
+        host: 0,
     }
 }
 
@@ -1091,5 +1162,90 @@ mod tests {
         info.device.root.writable_system = false;
         info.device.status = DeviceStatus::Stopped;
         assert!(!device_vm(&info, &Clock::system()).can_base);
+    }
+
+    fn mini_budget() -> HostBudget {
+        HostBudget {
+            budget_mb: 12 * 1024,
+            used_mb: 3 * 1024,
+            devices: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_host_header_says_its_state_and_a_connected_saved_host_its_budget() {
+        crate::i18n::set(crate::i18n::Lang::En);
+        let b = mini_budget();
+        let online = host_vm("mini", false, Some(&Conn::Online), Some(&b), 4096);
+        assert_eq!(online.state, ConnState::Online);
+        assert_eq!(online.text, "mini · connected · 3 of 12 GB");
+        assert!(online.budget.known);
+        assert_eq!(online.budget.budget, "12.0 GB");
+        assert!(online.attention.is_empty() && !online.local);
+
+        let first = host_vm("mini", false, None, Some(&b), 4096);
+        assert_eq!(first.state, ConnState::Connecting);
+        assert_eq!(first.text, "mini · connecting", "no budget until connected");
+        assert!(!first.budget.known);
+
+        let gone = host_vm(
+            "mini",
+            false,
+            Some(&Conn::Reconnecting("Reconnecting to the daemon…".into())),
+            Some(&b),
+            4096,
+        );
+        assert_eq!(gone.state, ConnState::Offline);
+        assert_eq!(gone.text, "mini · unreachable");
+
+        let locked = host_vm(
+            "mini",
+            false,
+            Some(&Conn::NeedsAttention("ssh: Permission denied".into())),
+            None,
+            4096,
+        );
+        assert_eq!(locked.state, ConnState::NeedsAttention);
+        assert_eq!(locked.text, "mini · needs attention");
+        assert_eq!(locked.attention, "ssh: Permission denied");
+
+        // This machine: its meter shows the budget, and it reconnects by itself.
+        let here = host_vm("This Mac", true, Some(&Conn::Online), Some(&b), 4096);
+        assert_eq!(here.text, "This Mac · connected");
+        assert!(here.local && !here.budget.known);
+        let back = host_vm(
+            "This Mac",
+            true,
+            Some(&Conn::Reconnecting("x".into())),
+            None,
+            4096,
+        );
+        assert_eq!(back.state, ConnState::Reconnecting);
+        assert_eq!(back.text, "This Mac · reconnecting");
+    }
+
+    #[test]
+    fn host_budgets_read_in_whole_gb_when_they_are() {
+        assert_eq!(gb_number(3 * 1024), "3");
+        assert_eq!(gb_number(12 * 1024), "12");
+        assert_eq!(gb_number(9728), "9.5");
+        assert_eq!(gb_number(0), "0");
+    }
+
+    #[test]
+    fn the_arabic_host_header_isolates_each_placeholder() {
+        crate::i18n::set(crate::i18n::Lang::Ar);
+        let b = mini_budget();
+        let vm = host_vm("mac-mini", false, Some(&Conn::Online), Some(&b), 4096);
+        let text = vm.text.to_string();
+        crate::i18n::set(crate::i18n::Lang::En);
+        for part in ["mac-mini", "3", "12"] {
+            assert!(
+                text.contains(&format!("\u{2068}{part}\u{2069}")),
+                "{part} is isolated in {text:?}"
+            );
+        }
+        assert!(!text.contains("connected"), "translated: {text:?}");
+        assert!(text.contains("GB"), "sizes keep GB: {text:?}");
     }
 }

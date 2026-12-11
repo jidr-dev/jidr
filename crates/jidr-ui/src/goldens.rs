@@ -741,6 +741,16 @@ pub fn cases() -> Vec<Case> {
             render: |v| shot(&with_phones(v, 1)?, 1440, 900),
         },
         Case {
+            // A section per host (#140): this Mac, a connected saved host
+            // with its budget, and an unreachable one with Try again.
+            name: "sidebar-hosts",
+            render: |v| {
+                let app = app(v)?;
+                crate::app::render_at(&app, &fixtures::hosts_state(), &fixtures::clock());
+                shot(&app, 1440, 900)
+            },
+        },
+        Case {
             name: "launcher-reconnecting",
             render: |v| {
                 let app = populated(v)?;

@@ -77,12 +77,24 @@ pub fn wire(ctx: &Rc<Ctx>) {
     app.on_sim_action(move |a| action(&c, a.as_str()));
 }
 
-/// Starts or stops the preview loop to match the view (UI thread).
+/// The simulator the preview loop follows (tests).
+#[cfg(test)]
+pub(crate) fn following() -> Option<String> {
+    PREVIEW.with(|p| p.borrow().udid.clone())
+}
+
+/// Starts or stops the preview loop to match the view (UI thread). A saved
+/// host's simulator gets no loop here: `simctl` runs on this machine
+/// ([`crate::app::screen_here`]).
 pub fn sync(ctx: &Rc<Ctx>) {
     let want = {
         let st = ctx.state.borrow();
+        let here = st
+            .selected_sim
+            .as_ref()
+            .is_some_and(|(h, _)| crate::app::screen_here(h));
         selected(ctx)
-            .filter(|s| st.sim_open && s.state == SimState::Booted)
+            .filter(|s| here && st.sim_open && s.state == SimState::Booted)
             .map(|s| s.udid)
     };
     if PREVIEW.with(|p| p.borrow().udid == want) {

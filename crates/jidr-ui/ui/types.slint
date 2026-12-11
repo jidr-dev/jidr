@@ -61,6 +61,8 @@ export struct DeviceVm {
     base-name: string,
     /// Running with root none or adb: `base.create` accepts it.
     can-base: bool,
+    /// Index of its host in `hosts` (0 = this machine, D53).
+    host: int,
 }
 
 /// How full the host RAM budget is (`host.budget`, D42).
@@ -125,7 +127,8 @@ export struct SnapshotVm {
 }
 
 /// `needs-attention`: a remote host refused in a way retrying can't fix
-/// (D53); nothing shows it yet.
+/// (D53). A host header shows a saved host that can't be reached as
+/// `offline` ("unreachable", with a retry).
 export enum ConnState { connecting, online, reconnecting, offline, needs-attention }
 
 /// Root mode choice in forms (`root_mode`: none | adb | magisk).
@@ -309,6 +312,8 @@ export struct SimVm {
     slim: bool,
     /// Can be slimmed (iOS 18.5 or later).
     can-slim: bool,
+    /// Index of its host in `hosts` (0 = this machine, D53).
+    host: int,
 }
 
 /// A USB phone adb sees (`physical.list`), labels computed in Rust.
@@ -337,4 +342,33 @@ export struct PhoneVm {
     screen: string,
     /// "USB 1-1", "Wi-Fi"
     via: string,
+    /// Index of its host in `hosts` (0 = this machine, D53).
+    host: int,
+}
+
+/// One host's sidebar section (#140, D53): this machine first, then each
+/// saved host by name. Shown only once a remote host is saved.
+export struct HostVm {
+    /// "This Mac", or the saved host's name.
+    name: string,
+    state: ConnState,
+    /// The header line: "mini · connected · 3 of 12 GB".
+    text: string,
+    /// A saved host's `host.budget` (unknown for this machine, whose meter
+    /// stays at the bottom of the sidebar).
+    budget: BudgetVm,
+    /// Why the host needs attention (its error), "" otherwise.
+    attention: string,
+    /// This machine: no retry, and new devices are made here.
+    local: bool,
+    /// The person folded the section (view state).
+    collapsed: bool,
+    /// The host's devices, phones and simulators, and where each list
+    /// starts in the window's flat `devices`, `phones` and `sims`.
+    devices: [DeviceVm],
+    first-device: int,
+    phones: [PhoneVm],
+    first-phone: int,
+    sims: [SimVm],
+    first-sim: int,
 }

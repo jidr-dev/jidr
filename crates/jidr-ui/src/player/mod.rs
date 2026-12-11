@@ -44,6 +44,14 @@ pub struct Player {
     pub fullscreen: fullscreen::Fullscreen,
 }
 
+impl Player {
+    /// A screen session or a log follower runs or is opening (tests).
+    #[cfg(test)]
+    pub(crate) fn is_live(&self) -> bool {
+        self.session.is_some() || self.opening.is_some() || self.log_task.is_some()
+    }
+}
+
 impl Drop for Player {
     fn drop(&mut self) {
         if let Some(t) = self.log_task.take() {
@@ -78,17 +86,21 @@ fn active_device(ctx: &Ctx) -> Option<(Uuid, bool, Screen, RootMode)> {
     Some((id, running, screen, info.device.root.mode))
 }
 
-/// Makes the session match the active tab: open for a running device,
-/// close otherwise. Called after every tab or data change.
+/// Makes the session match the active tab: open for a running device of
+/// this machine, close otherwise. A saved host's device gets no session and
+/// no log here ([`crate::app::screen_here`]). Called after every tab or data
+/// change.
 pub fn sync(ctx: &Rc<Ctx>) {
     let active = active_device(ctx);
+    let here = active_id(ctx).is_some_and(|(h, _)| crate::app::screen_here(&h));
+    let live = active.filter(|a| a.1 && here);
     crate::recording::show(ctx, active.as_ref().map(|a| a.0));
     // Only a device tab is fullscreen: the Library leaves it.
     if active.is_none() && ctx.player.borrow().fullscreen.on {
         fullscreen::set(ctx, false);
     }
     let mut p = ctx.player.borrow_mut();
-    let want = active.filter(|a| a.1).map(|a| a.0);
+    let want = live.as_ref().map(|a| a.0);
     if p.session.as_ref().map(|s| s.device) != want {
         p.session = None;
         ctx.app.set_player_has_frame(false);
@@ -102,7 +114,7 @@ pub fn sync(ctx: &Rc<Ctx>) {
         p.log_dirty = true;
         p.log_device = None;
     }
-    let Some((id, _, screen, _)) = active.filter(|a| a.1) else {
+    let Some((id, _, screen, _)) = live else {
         return;
     };
     if p.log_device.is_none() {

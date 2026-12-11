@@ -385,6 +385,42 @@ msgid "Today, {}"
 msgstr "اليوم، ⁨{}⁩"
 
 #: src/model.rs
+msgid "This Mac"
+msgstr "جهاز ماك هذا"
+
+#: src/model.rs
+msgid "This computer"
+msgstr "هذا الحاسوب"
+
+#: src/model.rs
+msgid "connecting"
+msgstr "جارٍ الاتصال"
+
+#: src/model.rs
+msgid "connected"
+msgstr "متصل"
+
+#: src/model.rs
+msgid "reconnecting"
+msgstr "جارٍ إعادة الاتصال"
+
+#: src/model.rs
+msgid "unreachable"
+msgstr "تعذّر الوصول إليه"
+
+#: src/model.rs
+msgid "needs attention"
+msgstr "يحتاج إلى تدخّل"
+
+#: src/model.rs
+msgid "{} · {} · {} of {} GB"
+msgstr "⁨{}⁩ · ⁨{}⁩ · ⁨{}⁩ من ⁨{}⁩ GB"
+
+#: src/model.rs
+msgid "{} · {}"
+msgstr "⁨{}⁩ · ⁨{}⁩"
+
+#: src/model.rs
 msgid "Idle {} · {}"
 msgstr "خامل منذ ⁨{}⁩ · ⁨{}⁩"
 
@@ -1106,7 +1142,7 @@ msgstr "حفظ لقطة…"
 msgid "Revert to unrooted"
 msgstr "إزالة الجذر"
 
-#: src/root/root.slint
+#: src/root/root.slint ui/shell.slint
 msgid "Try again"
 msgstr "إعادة المحاولة"
 
@@ -2392,8 +2428,12 @@ msgid "{} of {} RAM budget in use"
 msgstr "ميزانية الذاكرة: ⁨{}⁩ من ⁨{}⁩ قيد الاستخدام"
 
 #: ui/shell.slint
-msgid "Commands and devices"
-msgstr "الأوامر والأجهزة"
+msgid "Open Settings"
+msgstr "فتح الإعدادات"
+
+#: ui/shell.slint
+msgid "No devices on this host."
+msgstr "لا أجهزة على هذا المضيف."
 
 #: ui/shell.slint
 msgid "No devices yet. Create one with {}."
@@ -2410,6 +2450,10 @@ msgstr "مجمّع الوكلاء"
 #: ui/shell.slint
 msgid "Bases"
 msgstr "القواعد"
+
+#: ui/shell.slint
+msgid "Commands and devices"
+msgstr "الأوامر والأجهزة"
 
 #: ui/shell.slint
 msgid "Jobs"

@@ -28,9 +28,9 @@ import { SetupWindow } from "wizard.slint";
 import { SettingsWindow } from "settings.slint";
 import { RootUi, RootLayer, RootSheetState, RootStep, RootStepState, RootStepVm, RootLogLine } from "../src/root/root.slint";
 export { RootUi, RootSheetState, RootStep, RootStepState, RootStepVm, RootLogLine }
-import { DeviceVm, JobVm, TabVm, SnapshotVm, DevState, DevKind, RootKind, FormFactor, JobTone, ConnState, RootChoice, ImageRowVm, OptionVm, DeviceForm, DetectRow, PlanRow, UsageRow, PaletteKind, PaletteItem, LogLine, WidgetsVm, SyncVm, BudgetVm, BudgetLevel, ExhaustedRow, PhoneVm, PhoneLook, SimVm } from "types.slint";
+import { DeviceVm, JobVm, TabVm, SnapshotVm, DevState, DevKind, RootKind, FormFactor, JobTone, ConnState, RootChoice, ImageRowVm, OptionVm, DeviceForm, DetectRow, PlanRow, UsageRow, PaletteKind, PaletteItem, LogLine, WidgetsVm, SyncVm, BudgetVm, BudgetLevel, ExhaustedRow, PhoneVm, PhoneLook, SimVm, HostVm } from "types.slint";
 
-export { Theme, Platform, Icons, DeviceVm, JobVm, TabVm, SnapshotVm, DevState, DevKind, RootKind, FormFactor, JobTone, ConnState, RootChoice, ImageRowVm, OptionVm, DeviceForm, DetectRow, PlanRow, UsageRow, PaletteKind, PaletteItem, LogLine, WidgetsVm, SyncVm, BudgetVm, BudgetLevel, ExhaustedRow, PhoneVm, PhoneLook, SimVm, SetupWindow, SettingsWindow }
+export { Theme, Platform, Icons, DeviceVm, JobVm, TabVm, SnapshotVm, DevState, DevKind, RootKind, FormFactor, JobTone, ConnState, RootChoice, ImageRowVm, OptionVm, DeviceForm, DetectRow, PlanRow, UsageRow, PaletteKind, PaletteItem, LogLine, WidgetsVm, SyncVm, BudgetVm, BudgetLevel, ExhaustedRow, PhoneVm, PhoneLook, SimVm, HostVm, SetupWindow, SettingsWindow }
 
 export component AppWindow inherits Window {
     in-out property <[DeviceVm]> devices;
@@ -161,6 +161,9 @@ export component AppWindow inherits Window {
     in-out property <int> sim-frame-w: 1320;
     in-out property <int> sim-frame-h: 2868;
     in-out property <string> sim-rate;
+    /// One sidebar section per host once a remote host is saved (#140,
+    /// D53); `devices`, `phones` and `sims` list every host's, flat.
+    in-out property <[HostVm]> hosts;
 
     callback select-device(int);
     callback open-device(int);
@@ -223,6 +226,11 @@ export component AppWindow inherits Window {
     callback pull-submit(string) -> bool;
     callback select-sim(int);
     callback sim-action(string);
+    /// A host header: fold it, try an unreachable host again, open Settings
+    /// for one that needs attention (index into `hosts`).
+    callback toggle-host(int);
+    callback retry-host(int);
+    callback host-settings(int);
 
     title: "Jidr";
     icon: @image-url("../../../apps/jidr-gui/assets/icons/app-icon-256.png");
@@ -361,6 +369,10 @@ export component AppWindow inherits Window {
             selected-sim: root.selected-sim;
             select-sim(i) => { root.select-sim(i); }
             open-sim(i) => { root.select-sim(i); root.sim-action("sim-open"); }
+            hosts: root.hosts;
+            toggle-host(i) => { root.toggle-host(i); }
+            retry-host(i) => { root.retry-host(i); }
+            host-settings(i) => { root.host-settings(i); }
             select(i) => { root.select-device(i); }
             open(i) => { root.open-device(i); }
             new-device => { root.new-device(); }

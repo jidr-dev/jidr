@@ -380,6 +380,42 @@ msgid "Today, {}"
 msgstr "今天 {}"
 
 #: src/model.rs
+msgid "This Mac"
+msgstr "这台 Mac"
+
+#: src/model.rs
+msgid "This computer"
+msgstr "这台电脑"
+
+#: src/model.rs
+msgid "connecting"
+msgstr "正在连接"
+
+#: src/model.rs
+msgid "connected"
+msgstr "已连接"
+
+#: src/model.rs
+msgid "reconnecting"
+msgstr "正在重新连接"
+
+#: src/model.rs
+msgid "unreachable"
+msgstr "无法访问"
+
+#: src/model.rs
+msgid "needs attention"
+msgstr "需要处理"
+
+#: src/model.rs
+msgid "{} · {} · {} of {} GB"
+msgstr "{} · {} · {} / {} GB"
+
+#: src/model.rs
+msgid "{} · {}"
+msgstr "{} · {}"
+
+#: src/model.rs
 msgid "Idle {} · {}"
 msgstr "闲置 {} · {}"
 
@@ -1059,7 +1095,7 @@ msgstr "保存快照…"
 msgid "Revert to unrooted"
 msgstr "移除 Root"
 
-#: src/root/root.slint
+#: src/root/root.slint ui/shell.slint
 msgid "Try again"
 msgstr "重试"
 
@@ -2299,8 +2335,12 @@ msgid "{} of {} RAM budget in use"
 msgstr "已使用 {} / {} 内存预算"
 
 #: ui/shell.slint
-msgid "Commands and devices"
-msgstr "命令和设备"
+msgid "Open Settings"
+msgstr "打开设置"
+
+#: ui/shell.slint
+msgid "No devices on this host."
+msgstr "此主机上没有设备。"
 
 #: ui/shell.slint
 msgid "No devices yet. Create one with {}."
@@ -2317,6 +2357,10 @@ msgstr "智能体池"
 #: ui/shell.slint
 msgid "Bases"
 msgstr "基础设备"
+
+#: ui/shell.slint
+msgid "Commands and devices"
+msgstr "命令和设备"
 
 #: ui/shell.slint
 msgid "Jobs"
