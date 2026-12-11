@@ -557,7 +557,7 @@ fn check_updates(ctx: &crate::app::Ctx, weak: slint::Weak<crate::SettingsWindow>
         win.set_update_label(action.into());
         win.set_update_url(url.into());
     });
-    ctx.bridges.local().handle().spawn(async move {
+    ctx.bridges.handle().spawn(async move {
         crate::app::fire(token, update::check(repo, current).await);
     });
 }

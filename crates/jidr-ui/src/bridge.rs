@@ -636,6 +636,12 @@ impl Bridges {
         &self.local
     }
 
+    /// The runtime every bridge shares, for work that talks to no daemon
+    /// (map tiles, update checks) or that already holds its connection.
+    pub fn handle(&self) -> tokio::runtime::Handle {
+        self.rt.handle().clone()
+    }
+
     /// The bridge of `host`, if it runs.
     pub fn get(&self, host: &HostKey) -> Option<Arc<Bridge>> {
         match host {

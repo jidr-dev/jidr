@@ -5,13 +5,14 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use jidr_core::{JidrPaths, JidrResult};
 use serde_json::Value;
 use slint::{ComponentHandle, ModelRc, VecModel, Weak};
 use uuid::Uuid;
 
-use crate::bridge::{Bridges, Conn, Data, HostKey, Update};
+use crate::bridge::{Bridge, Bridges, Conn, Data, HostKey, Update};
 use crate::i18n::tr;
 use crate::model::{self, Clock, DeviceInfo};
 use crate::{AppWindow, ConnState, TabVm, Theme};
@@ -304,6 +305,14 @@ impl Ctx {
         self.state.borrow().device_at(index)
     }
 
+    /// The bridge of the host that has the device `id` (D53): every action
+    /// on a device goes through it. `None` when no host lists the device or
+    /// its host was removed; callers then do nothing.
+    pub fn bridge_of(&self, id: Uuid) -> Option<Arc<Bridge>> {
+        let host = self.state.borrow().host_of(id)?;
+        self.bridges.get(&host)
+    }
+
     /// The device `id`, on whichever host has it.
     pub fn info(&self, id: Uuid) -> Option<crate::model::DeviceInfo> {
         self.state
@@ -365,7 +374,8 @@ pub fn state() -> Shared {
 
 /// Feeds bridge updates into the window (called on the IO thread). Every
 /// host's data and connection go into [`State`]; only the local daemon's
-/// are shown so far, and a saved host's events are dropped (#140).
+/// are shown so far (#140). Events reach the panels, which follow only the
+/// active tab's host.
 pub fn sink(weak: Weak<AppWindow>) -> impl Fn(Update) + Send + Sync + 'static {
     move |u: Update| {
         let weak = weak.clone();
@@ -393,12 +403,12 @@ pub fn sink(weak: Weak<AppWindow>) -> impl Fn(Update) + Send + Sync + 'static {
                     app.set_conn_text(text.into());
                 }
                 Update::Data(host, data) => apply_data(&app, host, data),
-                Update::Event(HostKey::Local, ev) => {
+                Update::Event(host, ev) => {
                     if let Some(c) = ctx() {
-                        crate::widgets::on_event(&c, &ev);
+                        crate::widgets::on_event(&c, &host, &ev);
                     }
                 }
-                Update::Conn(HostKey::Remote(_), _) | Update::Event(HostKey::Remote(_), _) => {}
+                Update::Conn(HostKey::Remote(_), _) => {}
             }
         });
     }

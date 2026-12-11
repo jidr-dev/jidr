@@ -195,7 +195,7 @@ pub fn refresh_map(ctx: &Rc<Ctx>) {
     let template = ctx.prefs.borrow().tiles().to_string();
     let cache = ctx.paths.cache.join("tiles");
     let weak = ctx.app.as_weak();
-    ctx.bridges.local().handle().spawn(async move {
+    ctx.bridges.handle().spawn(async move {
         let map = render_map(template, cache, lat, lon).await;
         let _ = slint::invoke_from_event_loop(move || {
             let Some(app) = weak.upgrade() else { return };
@@ -231,11 +231,13 @@ pub fn set_location(ctx: &Rc<Ctx>, device: uuid::Uuid) {
         p["bearing"] = json!(b);
     }
     let w = ctx.app.as_weak();
-    ctx.bridges.local().call("gps.set", p, move |r| {
-        if let Err(e) = r {
-            toast(&w, e.message);
-        }
-    });
+    if let Some(b) = ctx.bridge_of(device) {
+        b.call("gps.set", p, move |r| {
+            if let Err(e) = r {
+                toast(&w, e.message);
+            }
+        });
+    }
     refresh_map(ctx);
 }
 
@@ -269,6 +271,9 @@ pub fn choose_file() -> Option<PathBuf> {
 
 /// Starts replaying `path`; progress lands in the view model.
 pub fn start_route(ctx: &Rc<Ctx>, device: uuid::Uuid, path: PathBuf) {
+    let Some(b) = ctx.bridge_of(device) else {
+        return;
+    };
     let mut vm = ctx.app.get_widgets();
     vm.route_name = path
         .file_name()
@@ -308,7 +313,7 @@ pub fn start_route(ctx: &Rc<Ctx>, device: uuid::Uuid, path: PathBuf) {
     }
     let weak = ctx.app.as_weak();
     let w2 = weak.clone();
-    ctx.bridges.local().run(
+    b.run(
         "gps.route",
         json!({ "device": device, "path": path, "speed": speed, "loop": repeat }),
         move |job| {

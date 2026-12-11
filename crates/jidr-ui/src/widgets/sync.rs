@@ -83,6 +83,9 @@ pub fn progress(vm: &WidgetsVm, ev: &Value) -> bool {
 
 /// Reloads the active device's syncs.
 pub fn load(ctx: &Rc<Ctx>, device: Uuid) {
+    let Some(b) = ctx.bridge_of(device) else {
+        return;
+    };
     let token = crate::app::defer(move |r: jidr_core::JidrResult<Value>| {
         let Some(c) = crate::app::ctx() else { return };
         match r {
@@ -95,11 +98,9 @@ pub fn load(ctx: &Rc<Ctx>, device: Uuid) {
             Err(e) => tracing::debug!("file.sync.list: {}", e.message),
         }
     });
-    ctx.bridges
-        .local()
-        .call("file.sync.list", json!({ "device": device }), move |r| {
-            crate::app::fire(token, r)
-        });
+    b.call("file.sync.list", json!({ "device": device }), move |r| {
+        crate::app::fire(token, r)
+    });
 }
 
 /// A `file.sync.*` event about the active device (UI thread).
@@ -140,6 +141,9 @@ pub fn action(ctx: &Rc<Ctx>, device: Uuid, action: &str, value: &str) -> bool {
             std::thread::spawn(move || crate::app::fire(token, choose_folder()));
         }
         "sync.stop" => {
+            let Some(b) = ctx.bridge_of(device) else {
+                return true;
+            };
             let token = crate::app::defer(move |r: jidr_core::JidrResult<Value>| {
                 let Some(c) = crate::app::ctx() else { return };
                 if let Err(e) = r {
@@ -147,11 +151,9 @@ pub fn action(ctx: &Rc<Ctx>, device: Uuid, action: &str, value: &str) -> bool {
                 }
                 load(&c, device);
             });
-            ctx.bridges
-                .local()
-                .call("file.sync.stop", json!({ "id": value }), move |r| {
-                    crate::app::fire(token, r)
-                });
+            b.call("file.sync.stop", json!({ "id": value }), move |r| {
+                crate::app::fire(token, r)
+            });
         }
         _ => return false,
     }
@@ -159,6 +161,9 @@ pub fn action(ctx: &Rc<Ctx>, device: Uuid, action: &str, value: &str) -> bool {
 }
 
 fn start(ctx: &Rc<Ctx>, device: Uuid, folder: PathBuf) {
+    let Some(b) = ctx.bridge_of(device) else {
+        return;
+    };
     let token = crate::app::defer(move |r: jidr_core::JidrResult<Value>| {
         let Some(c) = crate::app::ctx() else { return };
         match r {
@@ -174,7 +179,7 @@ fn start(ctx: &Rc<Ctx>, device: Uuid, folder: PathBuf) {
         }
         load(&c, device);
     });
-    ctx.bridges.local().call(
+    b.call(
         "file.sync.start",
         json!({ "device": device, "local": folder }),
         move |r| crate::app::fire(token, r),

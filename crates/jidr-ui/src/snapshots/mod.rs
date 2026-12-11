@@ -180,6 +180,7 @@ pub fn load(ctx: &Rc<Ctx>) {
     let Some((id, name, mode, running, _)) = selected(ctx) else {
         return;
     };
+    let Some(b) = ctx.bridge_of(id) else { return };
     ctx.app.set_snap_can_save(running);
     let token = crate::app::defer(move |r: jidr_core::JidrResult<Value>| {
         let Some(c) = crate::app::ctx() else { return };
@@ -196,11 +197,9 @@ pub fn load(ctx: &Rc<Ctx>) {
         c.app.set_snap_banner_warning(warn);
         ENTRIES.with(|e| *e.borrow_mut() = entries);
     });
-    ctx.bridges
-        .local()
-        .call("snapshot.list", json!({ "device": id }), move |r| {
-            crate::app::fire(token, r)
-        });
+    b.call("snapshot.list", json!({ "device": id }), move |r| {
+        crate::app::fire(token, r)
+    });
 }
 
 fn entry(i: i32) -> Option<Entry> {
@@ -259,9 +258,10 @@ pub fn wire(ctx: &Rc<Ctx>) {
             toast(&c.app.as_weak(), tr!("Start {} to restore a snapshot", name));
             return;
         }
+        let Some(b) = c.bridge_of(id) else { return };
         let w = c.app.as_weak();
         let label = if e.quick_boot { tr!("Quick boot") } else { e.name.clone() };
-        c.bridges.local().run(
+        b.run(
             "snapshot.load",
             json!({ "device": id, "name": e.name }),
             |_| {},
@@ -283,9 +283,10 @@ pub fn wire(ctx: &Rc<Ctx>) {
             Some(RootMode::Adb) => "adb",
             _ => "none",
         };
+        let Some(b) = c.bridge_of(id) else { return };
         let w = c.app.as_weak();
         // root.set is Stream C's command (9c/9d).
-        c.bridges.local().run(
+        b.run(
             "root.set",
             json!({ "device": id, "mode": mode }),
             |_| {},
@@ -343,6 +344,7 @@ pub fn wire(ctx: &Rc<Ctx>) {
     let c = ctx.clone();
     ctx.app.on_snapshot_save(move |name| {
         let Some((id, ..)) = selected(&c) else { return };
+        let Some(b) = c.bridge_of(id) else { return };
         let w = c.app.as_weak();
         let token = crate::app::defer(move |r: jidr_core::JidrResult<Value>| {
             if let Some(c) = crate::app::ctx() {
@@ -355,7 +357,7 @@ pub fn wire(ctx: &Rc<Ctx>) {
         toast(&w, tr!("Saving “{}”…", name));
         let w2 = w.clone();
         let n = name.to_string();
-        c.bridges.local().run(
+        b.run(
             "snapshot.save",
             json!({ "device": id, "name": name.as_str() }),
             |_| {},
@@ -386,6 +388,7 @@ pub fn wire(ctx: &Rc<Ctx>) {
             ),
             &tr!("Delete"),
             move || {
+                let Some(b) = c2.bridge_of(id) else { return };
                 let token = crate::app::defer(move |r: jidr_core::JidrResult<Value>| {
                     if let Some(c) = crate::app::ctx() {
                         load(&c);
@@ -395,7 +398,7 @@ pub fn wire(ctx: &Rc<Ctx>) {
                         }
                     }
                 });
-                c2.bridges.local().call(
+                b.call(
                     "snapshot.delete",
                     json!({ "device": id, "name": e.name }),
                     move |r| crate::app::fire(token, r),

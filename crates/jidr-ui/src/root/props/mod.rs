@@ -230,19 +230,18 @@ pub fn sync(ctx: &Rc<Ctx>, info: Option<&DeviceInfo>) {
 }
 
 fn fetch(ctx: &Ctx, id: Uuid) {
-    ctx.bridges
-        .local()
-        .call("device.props.get", json!({ "device": id }), move |r| {
-            let values = r.ok().map(|v| values_of(&v["props"]));
-            let _ = slint::invoke_from_event_loop(move || {
-                STATE.with(|s| {
-                    let mut s = s.borrow_mut();
-                    s.asked = None;
-                    s.stored.insert(id, values.unwrap_or_default());
-                });
-                rerender();
+    let Some(b) = ctx.bridge_of(id) else { return };
+    b.call("device.props.get", json!({ "device": id }), move |r| {
+        let values = r.ok().map(|v| values_of(&v["props"]));
+        let _ = slint::invoke_from_event_loop(move || {
+            STATE.with(|s| {
+                let mut s = s.borrow_mut();
+                s.asked = None;
+                s.stored.insert(id, values.unwrap_or_default());
             });
+            rerender();
         });
+    });
 }
 
 fn rerender() {
@@ -252,7 +251,7 @@ fn rerender() {
 }
 
 fn action(ctx: &Rc<Ctx>, action: &str) {
-    let Some(id) = crate::player::active_id(ctx) else {
+    let Some((_, id)) = crate::player::active_id(ctx) else {
         return;
     };
     match action {
@@ -279,6 +278,7 @@ fn action(ctx: &Rc<Ctx>, action: &str) {
 }
 
 fn save(ctx: &Rc<Ctx>, id: Uuid, props: Value) {
+    let Some(b) = ctx.bridge_of(id) else { return };
     STATE.with(|s| {
         let mut s = s.borrow_mut();
         s.saving = true;
@@ -288,7 +288,7 @@ fn save(ctx: &Rc<Ctx>, id: Uuid, props: Value) {
     let running = ctx
         .info(id)
         .is_some_and(|i| matches!(i.device.status, DeviceStatus::Running));
-    ctx.bridges.local().call(
+    b.call(
         "device.props.set",
         json!({ "device": id, "props": props }),
         move |r: JidrResult<Value>| {
@@ -327,19 +327,18 @@ fn save(ctx: &Rc<Ctx>, id: Uuid, props: Value) {
 
 /// "Restart now": stop, then a start — the cold boot the props need.
 fn restart(ctx: &Rc<Ctx>, id: Uuid) {
+    let Some(b) = ctx.bridge_of(id) else { return };
     let w = ctx.app.as_weak();
-    ctx.bridges
-        .local()
-        .call("device.stop", json!({ "device": id }), move |r| match r {
-            Ok(_) => {
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(c) = crate::app::ctx() {
-                        crate::launcher::start(&c, id);
-                    }
-                });
-            }
-            Err(e) => toast(&w, e.message),
-        });
+    b.call("device.stop", json!({ "device": id }), move |r| match r {
+        Ok(_) => {
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(c) = crate::app::ctx() {
+                    crate::launcher::start(&c, id);
+                }
+            });
+        }
+        Err(e) => toast(&w, e.message),
+    });
 }
 
 #[cfg(test)]

@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use crate::WidgetsVm;
 use crate::app::{Ctx, toast};
+use crate::bridge::HostKey;
 use crate::i18n::tr;
 
 pub mod gps;
@@ -248,12 +249,15 @@ pub fn merge(vm: &mut WidgetsVm, method: &str, v: &Value) {
     }
 }
 
-fn active(ctx: &Ctx) -> Option<Uuid> {
-    let st = ctx.state.borrow();
-    st.active_tab().map(|(_, id)| *id)
+/// The active tab's host and device.
+fn active(ctx: &Ctx) -> Option<(HostKey, Uuid)> {
+    ctx.state.borrow().active_tab().cloned()
 }
 
 fn call_and_merge(ctx: &Rc<Ctx>, device: Uuid, method: &'static str, mut params: Value) {
+    let Some(b) = ctx.bridge_of(device) else {
+        return;
+    };
     params["device"] = json!(device);
     let token = crate::app::defer(move |r: jidr_core::JidrResult<Value>| {
         let Some(c) = crate::app::ctx() else { return };
@@ -273,14 +277,12 @@ fn call_and_merge(ctx: &Rc<Ctx>, device: Uuid, method: &'static str, mut params:
             }
         }
     });
-    ctx.bridges
-        .local()
-        .call(method, params, move |r| crate::app::fire(token, r));
+    b.call(method, params, move |r| crate::app::fire(token, r));
 }
 
 /// Loads the panels' values for the active device.
 pub fn load(ctx: &Rc<Ctx>) {
-    let Some(id) = active(ctx) else { return };
+    let Some((_, id)) = active(ctx) else { return };
     for m in [
         "battery.get",
         "network.get",
@@ -297,9 +299,10 @@ pub fn load(ctx: &Rc<Ctx>) {
 }
 
 /// A daemon event the panels follow (UI thread): `file.sync.*` for the
-/// active device's synced folders.
-pub fn on_event(ctx: &Rc<Ctx>, ev: &jidr_core::rpc::Event) {
-    if let Some(id) = active(ctx)
+/// active device's synced folders, from that device's `host`.
+pub fn on_event(ctx: &Rc<Ctx>, host: &HostKey, ev: &jidr_core::rpc::Event) {
+    if let Some((on, id)) = active(ctx)
+        && on == *host
         && ev.topic.starts_with("file.sync.")
     {
         sync::on_event(ctx, id, &ev.topic, &ev.data);
@@ -310,7 +313,7 @@ pub fn wire(ctx: &Rc<Ctx>) {
     ctx.app.set_widgets(default_vm());
     let c = ctx.clone();
     ctx.app.on_widget_action(move |action, value| {
-        let Some(id) = active(&c) else { return };
+        let Some((_, id)) = active(&c) else { return };
         if gps_action(&c, id, &action, &value)
             || identity::action(&c, id, &action, &value)
             || gamepad_action(&c, id, &action, &value)
@@ -330,7 +333,7 @@ pub fn wire(ctx: &Rc<Ctx>) {
     ctx.app.on_widget_tab(move |_| load(&c));
     let c = ctx.clone();
     ctx.app.on_gps_map_click(move |x, y| {
-        if let Some(id) = active(&c) {
+        if let Some((_, id)) = active(&c) {
             gps::map_click(&c, id, x, y);
         }
     });
@@ -347,10 +350,11 @@ fn gamepad_action(ctx: &Rc<Ctx>, id: Uuid, action: &str, value: &str) -> bool {
     let mut vm = ctx.app.get_widgets();
     vm.gamepad = on;
     ctx.app.set_widgets(vm);
+    let Some(b) = ctx.bridge_of(id) else {
+        return true;
+    };
     if !on {
-        ctx.bridges
-            .local()
-            .call("input.gamepad.disconnect", json!({ "device": id }), |_| {});
+        b.call("input.gamepad.disconnect", json!({ "device": id }), |_| {});
         return true;
     }
     let token = crate::app::defer(move |r: jidr_core::JidrResult<Value>| {
@@ -369,7 +373,7 @@ fn gamepad_action(ctx: &Rc<Ctx>, id: Uuid, action: &str, value: &str) -> bool {
         }
         load(&c);
     });
-    ctx.bridges.local().run(
+    b.run(
         "input.gamepad.connect",
         json!({ "device": id }),
         |_| {},
@@ -384,13 +388,16 @@ fn fingerprint_action(ctx: &Rc<Ctx>, id: Uuid, action: &str, value: &str) -> boo
     if action != "fingerprint.scenario" {
         return false;
     }
+    let Some(b) = ctx.bridge_of(id) else {
+        return true;
+    };
     let token = crate::app::defer(move |r: jidr_core::JidrResult<Value>| {
         let Some(c) = crate::app::ctx() else { return };
         if let Some(text) = scenario_toast(&r) {
             toast(&c.app.as_weak(), text);
         }
     });
-    ctx.bridges.local().call(
+    b.call(
         "fingerprint.scenario",
         json!({ "device": id, "scenario": value }),
         move |r| crate::app::fire(token, r),
@@ -436,11 +443,7 @@ fn gps_action(ctx: &Rc<Ctx>, id: Uuid, action: &str, value: &str) -> bool {
                 vm.route_paused = !vm.route_paused;
                 let paused = vm.route_paused;
                 ctx.app.set_widgets(vm);
-                ctx.bridges.local().call(
-                    "gps.route_control",
-                    json!({ "device": id, "paused": paused }),
-                    |_| {},
-                );
+                route_control(ctx, id, json!({ "paused": paused }));
             } else if let Some(p) = gps::ROUTE_FILE.with(|f| f.borrow().clone()) {
                 gps::start_route(ctx, id, p);
             }
@@ -450,27 +453,27 @@ fn gps_action(ctx: &Rc<Ctx>, id: Uuid, action: &str, value: &str) -> bool {
             let i = value.parse::<usize>().unwrap_or(0).min(2);
             vm.route_speed = i as i32;
             if vm.route_active {
-                ctx.bridges.local().call(
-                    "gps.route_control",
-                    json!({ "device": id, "speed": gps::SPEEDS[i] }),
-                    |_| {},
-                );
+                route_control(ctx, id, json!({ "speed": gps::SPEEDS[i] }));
             }
         }
         "gps.route.loop" => {
             vm.route_loop = value == "true";
             if vm.route_active {
-                ctx.bridges.local().call(
-                    "gps.route_control",
-                    json!({ "device": id, "loop": vm.route_loop }),
-                    |_| {},
-                );
+                route_control(ctx, id, json!({ "loop": vm.route_loop }));
             }
         }
         _ => return false,
     }
     ctx.app.set_widgets(vm);
     true
+}
+
+/// `gps.route_control` for the route `device` replays.
+fn route_control(ctx: &Ctx, device: Uuid, mut params: Value) {
+    if let Some(b) = ctx.bridge_of(device) {
+        params["device"] = json!(device);
+        b.call("gps.route_control", params, |_| {});
+    }
 }
 
 #[cfg(test)]

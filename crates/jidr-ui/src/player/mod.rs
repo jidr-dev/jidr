@@ -10,6 +10,7 @@ pub mod session;
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -22,6 +23,7 @@ use uuid::Uuid;
 
 use crate::LogLine;
 use crate::app::{Ctx, report, toast};
+use crate::bridge::{Bridge, HostKey};
 use input::{Gesture, Screen};
 use session::{Session, lock, oriented, request_size};
 
@@ -50,9 +52,16 @@ impl Drop for Player {
     }
 }
 
-/// The active tab's device id.
-pub fn active_id(ctx: &Ctx) -> Option<Uuid> {
-    ctx.state.borrow().active_tab().map(|(_, id)| *id)
+/// The active tab's host and device.
+pub fn active_id(ctx: &Ctx) -> Option<(HostKey, Uuid)> {
+    ctx.state.borrow().active_tab().cloned()
+}
+
+/// The bridge of the active tab's host (D53): the device window's actions
+/// go through it.
+fn bridge(ctx: &Ctx) -> Option<Arc<Bridge>> {
+    let (host, _) = active_id(ctx)?;
+    ctx.bridges.get(&host)
 }
 
 /// The active tab's device id and whether it is running.
@@ -103,13 +112,14 @@ pub fn sync(ctx: &Rc<Ctx>) {
     if p.session.is_some() || p.opening == Some(id) {
         return;
     }
+    let Some(b) = bridge(ctx) else { return };
     p.opening = Some(id);
     let scale = ctx.app.window().scale_factor();
     ctx.app.set_player_scale(scale);
     let want_px = request_size(p.logical, scale, screen);
     drop(p);
     let weak = ctx.app.as_weak();
-    let handle = ctx.bridges.local().handle();
+    let handle = ctx.bridges.handle();
     let c = ctx.clone();
     let token = crate::app::defer(move |r: jidr_core::JidrResult<Session>| {
         let still_active = |id| active_device(&c).filter(|a| a.1).map(|a| a.0) == Some(id);
@@ -136,21 +146,19 @@ pub fn sync(ctx: &Rc<Ctx>) {
         }
         drop_bench_hooks(&c);
     });
-    ctx.bridges
-        .local()
-        .call("device.connect_info", json!({ "device": id }), move |r| {
-            let r = r.and_then(|v| {
-                serde_json::from_value::<ConnectInfo>(v)
-                    .map_err(|e| jidr_core::JidrError::unexpected(e.to_string()))
-            });
-            handle.spawn(async move {
-                let s = match r {
-                    Ok(info) => Session::open(id, info, screen, want_px, weak).await,
-                    Err(e) => Err(e),
-                };
-                crate::app::fire(token, s);
-            });
+    b.call("device.connect_info", json!({ "device": id }), move |r| {
+        let r = r.and_then(|v| {
+            serde_json::from_value::<ConnectInfo>(v)
+                .map_err(|e| jidr_core::JidrError::unexpected(e.to_string()))
         });
+        handle.spawn(async move {
+            let s = match r {
+                Ok(info) => Session::open(id, info, screen, want_px, weak).await,
+                Err(e) => Err(e),
+            };
+            crate::app::fire(token, s);
+        });
+    });
 }
 
 fn with_session(ctx: &Ctx, f: impl FnOnce(&Session)) {
@@ -171,7 +179,7 @@ fn current_screen(s: &Session) -> Screen {
 fn spawn_key(ctx: &Ctx, ev: pb::KeyboardEvent) {
     with_session(ctx, |s| {
         let mut c = s.ctl.clone();
-        ctx.bridges.local().handle().spawn(async move {
+        ctx.bridges.handle().spawn(async move {
             let _ = c.send_key(ev).await;
         });
     });
@@ -198,7 +206,7 @@ pub fn wire(ctx: &Rc<Ctx>) {
         with_session(&c, |s| {
             let mut ctl = s.ctl.clone();
             let ev = input::wheel(dx, dy);
-            c.bridges.local().handle().spawn(async move {
+            c.bridges.handle().spawn(async move {
                 let _ = ctl.inject_wheel(tokio_stream::iter(vec![ev])).await;
             });
         });
@@ -243,10 +251,8 @@ pub fn wire(ctx: &Rc<Ctx>) {
     app.on_log_clear(move || {
         c.player.borrow_mut().log_lines.clear();
         refresh_log(&c);
-        if let Some((id, ..)) = active_device(&c) {
-            c.bridges
-                .local()
-                .call("logcat.clear", json!({ "device": id }), |_| {});
+        if let (Some((id, ..)), Some(b)) = (active_device(&c), bridge(&c)) {
+            b.call("logcat.clear", json!({ "device": id }), |_| {});
         }
     });
     let c = ctx.clone();
@@ -329,14 +335,14 @@ fn tool_action(ctx: &Rc<Ctx>, tool: &str) {
         "exit-fullscreen" => return fullscreen::set(ctx, false),
         _ => {}
     }
-    let Some((id, ..)) = active_device(ctx) else {
+    let (Some((id, ..)), Some(b)) = (active_device(ctx), bridge(ctx)) else {
         return;
     };
     let w = ctx.app.as_weak();
     if let Some(key) = input::tool_key(tool) {
         // Same path as the CLI and MCP (`key.press`): hardware buttons go
         // in as evdev codes there.
-        ctx.bridges.local().call(
+        b.call(
             "key.press",
             json!({ "device": id, "key": key }),
             report(&w, ""),
@@ -353,7 +359,7 @@ fn tool_action(ctx: &Rc<Ctx>, tool: &str) {
             let mut vm = ctx.app.get_widgets();
             vm.rotation = q;
             ctx.app.set_widgets(vm);
-            ctx.bridges.local().call(
+            b.call(
                 "sensor.rotate",
                 json!({ "device": id, "angle": 90 * q }),
                 report(&w, ""),
@@ -368,7 +374,7 @@ fn tool_action(ctx: &Rc<Ctx>, tool: &str) {
                     Some(s) => {
                         let on = !s.clipboard_sharing();
                         // The tasks run on the IO runtime.
-                        let _guard = ctx.bridges.local().handle().enter();
+                        let _guard = ctx.bridges.handle().enter();
                         s.set_clipboard_sharing(on);
                         on
                     }
@@ -474,7 +480,7 @@ fn follow_logcat(ctx: &Rc<Ctx>, device: Uuid) -> JoinHandle<()> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<LogLine>>();
     // UI side: drain batches on the event loop.
     let weak = ctx.app.as_weak();
-    let ui = ctx.bridges.local().handle().spawn(async move {
+    let ui = ctx.bridges.handle().spawn(async move {
         while let Some(batch) = rx.recv().await {
             let weak = weak.clone();
             let _ = slint::invoke_from_event_loop(move || {
@@ -497,7 +503,7 @@ fn follow_logcat(ctx: &Rc<Ctx>, device: Uuid) -> JoinHandle<()> {
         }
     });
     let _ = c;
-    ctx.bridges.local().handle().spawn(async move {
+    ctx.bridges.handle().spawn(async move {
         let _ui = AbortOnDrop(ui);
         let Ok(client) = jidr_client::Client::connect(&endpoint, "gui-logcat").await else {
             return;
@@ -562,7 +568,7 @@ fn hover(ctx: &Rc<Ctx>, path: Option<PathBuf>) {
 
 /// Installs, flashes or copies a dropped file (D35).
 pub fn handle_drop(ctx: &Rc<Ctx>, path: &Path) {
-    let Some((id, running, _, mode)) = active_device(ctx) else {
+    let (Some((id, running, _, mode)), Some(b)) = (active_device(ctx), bridge(ctx)) else {
         return;
     };
     let w = ctx.app.as_weak();
@@ -576,7 +582,7 @@ pub fn handle_drop(ctx: &Rc<Ctx>, path: &Path) {
         drop::DropAction::FlashZip { path, .. } => {
             let w2 = w.clone();
             toast(&w, tr!("Flashing {}…", name));
-            ctx.bridges.local().run(
+            b.run(
                 "file.flash",
                 json!({ "device": id, "path": path }),
                 |_| {},
@@ -591,7 +597,7 @@ pub fn handle_drop(ctx: &Rc<Ctx>, path: &Path) {
                 Some(n) => tr!("Copied {} to Download. {}", name, n),
                 None => tr!("Copied {} to /sdcard/Download", name),
             };
-            ctx.bridges.local().call(
+            b.call(
                 "file.push",
                 json!({ "device": id, "local": path }),
                 report(&w, &msg),
@@ -615,10 +621,10 @@ fn flash_message(v: &serde_json::Value, name: &str) -> String {
 }
 
 fn install_apk(ctx: &Rc<Ctx>, id: Uuid, apk: PathBuf, reinstall: bool) {
+    let Some(b) = ctx.bridge_of(id) else { return };
     let w = ctx.app.as_weak();
     let name = file_name(&apk.to_string_lossy());
     toast(&w, tr!("Installing {}…", name));
-    let b = ctx.bridges.local().clone();
     let apk2 = apk.clone();
     let token = crate::app::defer(move |r: jidr_core::JidrResult<()>| {
         let Some(c) = crate::app::ctx() else { return };
@@ -641,7 +647,7 @@ fn install_apk(ctx: &Rc<Ctx>, id: Uuid, apk: PathBuf, reinstall: bool) {
         }
     });
     let w2 = w.clone();
-    ctx.bridges.local().handle().spawn(async move {
+    ctx.bridges.handle().spawn(async move {
         let call = |method: &'static str, params: serde_json::Value| {
             let b = b.clone();
             async move {

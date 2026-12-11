@@ -1,7 +1,8 @@
 //! The GUI's daemon bridges against in-process daemons: initial load,
 //! event-driven reload, and reconnect after the daemon goes away, for the
-//! local daemon and for a saved host behind the fake `ssh` (D53), and calls
-//! that move files on a saved host.
+//! local daemon and for a saved host behind the fake `ssh` (D53), calls
+//! that move files on a saved host, and device actions sent through their
+//! host's bridge.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 // `JIDR_SSH` points the remote bridges at the fake `ssh`. It is set before
 // the test starts any thread, and nextest runs each test in its own process.
@@ -144,11 +145,17 @@ fn a_local_job_command_through_call_returns_the_job_at_once() {
 mod remote {
     use super::*;
 
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::rc::Rc;
     use std::sync::{Arc, Mutex};
 
     use jidr_client::hosts::Hosts;
-    use jidr_core::{Endpoint, JidrPaths};
+    use jidr_core::{Device, DeviceStatus, Endpoint, JidrPaths};
     use jidr_testkit::{FakeSsh, install_fake_fn, install_fake_ssh_hosts};
+    use jidr_ui::app::Ctx;
+    use slint::ComponentHandle;
+    use uuid::Uuid;
 
     /// What `jidr daemon dial` sends first: marks the connection remote.
     const DIAL: &str = r#"{"jsonrpc":"2.0","method":"dial","params":{"ssh_client":"10.0.0.2 5000 22","ssh_connection":"10.0.0.2 5000 10.0.0.1 22"}}"#;
@@ -304,6 +311,119 @@ mod remote {
     struct Adb {
         calls: Mutex<Vec<String>>,
         pushed: Mutex<Vec<u8>>,
+    }
+
+    /// Creates a device named `name` on the daemon at `paths`; its id.
+    fn create(rt: &tokio::runtime::Runtime, paths: &JidrPaths, name: &str) -> Uuid {
+        rt.block_on(async {
+            let c = Client::connect(&paths.endpoint(), "test").await.unwrap();
+            let d = c
+                .call("device.create", json!({"name": name, "image": "35"}))
+                .await
+                .unwrap();
+            Uuid::parse_str(d["id"].as_str().unwrap()).unwrap()
+        })
+    }
+
+    /// Waits until the daemon at `paths` says the device `id` runs.
+    fn wait_running(rt: &tokio::runtime::Runtime, paths: &JidrPaths, id: Uuid) {
+        rt.block_on(async {
+            let c = Client::connect(&paths.endpoint(), "test").await.unwrap();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while Instant::now() < deadline {
+                let devices: Vec<Device> = c.call_as("device.list", json!({})).await.unwrap();
+                if devices
+                    .iter()
+                    .any(|d| d.id == id && d.status == DeviceStatus::Running)
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            panic!("{id} never ran on {}", paths.data.display());
+        });
+    }
+
+    /// RB3b: a device action from the app goes through the bridge of the
+    /// device's host, a local device's through the local one; once the
+    /// host's bridge is gone, the action does nothing.
+    #[test]
+    fn a_device_action_goes_through_the_bridge_of_its_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mini_root = tmp.path().join("mini");
+        let Endpoint::Unix(socket) = JidrPaths::under(mini_root.join("j")).endpoint() else {
+            panic!("a Unix socket");
+        };
+        let ssh = install_ssh(
+            &tmp.path().join("bin"),
+            &socket,
+            &tmp.path().join("stop-mini"),
+            false,
+        );
+        // SAFETY: no other thread runs yet; see the file's note.
+        unsafe { std::env::set_var("JIDR_SSH", &ssh) };
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let local = rt
+            .block_on(TestDaemon::start(&tmp.path().join("local")))
+            .unwrap();
+        let mini = rt.block_on(TestDaemon::start(&mini_root)).unwrap();
+        let here = create(&rt, &local.paths, "Here");
+        let on_mini = create(&rt, &mini.paths, "On mini");
+        let mut hosts = Hosts::default();
+        hosts.add("mini", &format!("ssh://{MINI}")).unwrap();
+        hosts.save(&local.paths).unwrap();
+
+        jidr_ui::offscreen::init().unwrap();
+        let app = jidr_ui::AppWindow::new().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let ctx = Rc::new(Ctx {
+            app: app.clone_strong(),
+            bridges: Bridges::new(local.paths.clone(), move |u| {
+                let _ = tx.send(u);
+            })
+            .unwrap(),
+            state: jidr_ui::app::state(),
+            prefs: RefCell::default(),
+            paths: local.paths.clone(),
+            windows: RefCell::default(),
+            catalog: RefCell::default(),
+            pending_confirm: RefCell::default(),
+            player: RefCell::default(),
+            pending_exhausted: RefCell::default(),
+        });
+        ctx.bridges.connect_with(no_spawn());
+        // What the app's sink keeps: each host's device list.
+        let mut data = BTreeMap::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while data.len() < 2 && Instant::now() < deadline {
+            if let Ok(Update::Data(h, d)) = rx.recv_timeout(Duration::from_millis(200))
+                && d.devices.len() == 1
+            {
+                data.insert(h, d);
+            }
+        }
+        assert_eq!(data.len(), 2, "both hosts' devices");
+        ctx.state.borrow_mut().data = data;
+
+        let mini_key = HostKey::Remote("mini".into());
+        assert_eq!(ctx.bridge_of(on_mini).unwrap().host(), &mini_key);
+        assert_eq!(ctx.bridge_of(here).unwrap().host(), &HostKey::Local);
+        // Only mini's daemon has this device: it runs only if `device.start`
+        // went through mini's bridge.
+        jidr_ui::launcher::start(&ctx, on_mini);
+        wait_running(&rt, &mini.paths, on_mini);
+        jidr_ui::launcher::start(&ctx, here);
+        wait_running(&rt, &local.paths, here);
+
+        // Mini removed: its devices' actions have no bridge and do nothing.
+        ctx.bridges.stop(&mini_key);
+        assert!(ctx.bridge_of(on_mini).is_none());
+        jidr_ui::launcher::stop(&ctx, on_mini);
+
+        drop(ctx);
+        rt.block_on(local.stop());
+        rt.block_on(mini.stop());
     }
 
     #[test]

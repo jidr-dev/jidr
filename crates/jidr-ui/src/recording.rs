@@ -59,7 +59,7 @@ fn update(device: Uuid, text: Option<String>) {
     let _ = slint::invoke_from_event_loop(move || {
         ACTIVE.with(|a| a.borrow_mut().set(device, text));
         if let Some(ctx) = crate::app::ctx() {
-            show(&ctx, crate::player::active_id(&ctx));
+            show(&ctx, crate::player::active_id(&ctx).map(|(_, id)| id));
         }
     });
 }
@@ -85,8 +85,11 @@ pub fn copy_image(path: &str) {
 
 /// `media.screenshot`: saved to ~/Pictures/Jidr and copied.
 pub fn screenshot(ctx: &Rc<Ctx>, device: Uuid) {
+    let Some(b) = ctx.bridge_of(device) else {
+        return;
+    };
     let w = ctx.app.as_weak();
-    ctx.bridges.local().call(
+    b.call(
         "media.screenshot",
         json!({ "device": device }),
         move |r| match r {
@@ -109,16 +112,17 @@ fn clock_text(message: &str) -> String {
 
 /// Starts or stops `media.record`; the job's progress drives the clock.
 pub fn toggle(ctx: &Rc<Ctx>, device: Uuid) {
+    let Some(b) = ctx.bridge_of(device) else {
+        return;
+    };
     let w = ctx.app.as_weak();
     if ACTIVE.with(|a| a.borrow().is_recording(device)) {
         // The job ends and reports the file.
-        ctx.bridges
-            .local()
-            .call("media.record_stop", json!({ "device": device }), move |r| {
-                if let Err(e) = r {
-                    toast(&w, e.message);
-                }
-            });
+        b.call("media.record_stop", json!({ "device": device }), move |r| {
+            if let Err(e) = r {
+                toast(&w, e.message);
+            }
+        });
         return;
     }
     ACTIVE.with(|a| {
@@ -127,7 +131,7 @@ pub fn toggle(ctx: &Rc<Ctx>, device: Uuid) {
     });
     show(ctx, Some(device));
     let audio = ctx.prefs.borrow().record_audio;
-    ctx.bridges.local().run(
+    b.run(
         "media.record",
         json!({ "device": device, "audio": audio }),
         move |job| update(device, Some(clock_text(&job.message))),
