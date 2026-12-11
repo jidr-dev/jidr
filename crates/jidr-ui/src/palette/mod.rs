@@ -212,10 +212,12 @@ mod tests {
     /// have no "Save … as a base" entry; this machine's keep theirs.
     #[test]
     fn a_saved_hosts_device_has_no_base_entry() {
-        let here = crate::fixtures::devices()
-            .into_iter()
-            .find(|d| d.can_base)
-            .expect("a device that can become a base");
+        let first = crate::fixtures::devices().remove(0);
+        let here = DeviceVm {
+            can_base: true,
+            host: 0,
+            ..first
+        };
         let remote = DeviceVm {
             host: 1,
             id: format!("{}@mini", here.id).into(),
