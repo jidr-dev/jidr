@@ -149,7 +149,7 @@ fn relabel(win: &crate::SettingsWindow, ctx: &crate::app::Ctx) {
     win.set_language_choice(language_index(&prefs.language));
     win.set_tile_options(models(tile_options()));
     set_hibernate(win, prefs.auto_hibernate_minutes);
-    let devices = ctx.state.borrow().data.devices.clone();
+    let devices = ctx.state.borrow().local().devices.clone();
     win.set_device_usage(models(device_usage(&devices, &[])));
     win.set_sdk_state(
         if win.get_sdk_ready() {
@@ -313,7 +313,7 @@ pub fn open(ctx: &std::rc::Rc<crate::app::Ctx>, tab: i32) {
     win.set_quick_boot(prefs.quick_boot);
     set_hibernate(&win, prefs.auto_hibernate_minutes);
     win.set_record_audio(prefs.record_audio);
-    let devices = ctx.state.borrow().data.devices.clone();
+    let devices = ctx.state.borrow().local().devices.clone();
     win.set_device_usage(models(device_usage(&devices, &[])));
     let cache = dir_size(&ctx.paths.cache);
     win.set_cache_size(model::gb(cache).into());

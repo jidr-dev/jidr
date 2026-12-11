@@ -3,7 +3,7 @@
 //! theme) stays here (plan: UI-only state is not a protocol command).
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
 use jidr_core::{JidrPaths, JidrResult};
@@ -13,29 +13,115 @@ use uuid::Uuid;
 
 use crate::bridge::{Bridges, Conn, Data, HostKey, Update};
 use crate::i18n::tr;
-use crate::model::{self, Clock};
-use crate::{AppWindow, ConnState, Theme};
+use crate::model::{self, Clock, DeviceInfo};
+use crate::{AppWindow, ConnState, TabVm, Theme};
 
-/// UI-thread state.
+/// UI-thread state. Devices, phones and simulators are keyed by their host
+/// and their id (D53): ids are only unique on one host.
 #[derive(Default)]
 pub struct State {
-    /// The local daemon's data: what the window shows.
-    pub data: Data,
-    /// Each saved host's latest data and connection, by host name; kept, not
-    /// shown yet (#140).
-    pub remote: BTreeMap<String, Data>,
-    pub remote_conn: BTreeMap<String, Conn>,
-    pub selected: Option<Uuid>,
-    pub tabs: Vec<Uuid>,
+    /// Each host's latest data, this machine first, then saved hosts by
+    /// name. Only this machine's is shown so far (#140).
+    pub data: BTreeMap<HostKey, Data>,
+    /// Each host's connection (this machine's is also the title bar's pill).
+    pub conn: BTreeMap<HostKey, Conn>,
+    pub selected: Option<(HostKey, Uuid)>,
+    pub tabs: Vec<(HostKey, Uuid)>,
     pub active: Option<usize>,
-    /// The selected USB phone's serial (#92); it wins over `selected`.
-    pub selected_phone: Option<String>,
+    /// The selected USB phone's host and serial (#92); it wins over `selected`.
+    pub selected_phone: Option<(HostKey, String)>,
     /// The selected phone's screen view is open.
     pub phone_open: bool,
-    /// The selected iOS simulator's UDID (D50); it wins over the others.
-    pub selected_sim: Option<String>,
+    /// The selected iOS simulator's host and UDID (D50); it wins over the others.
+    pub selected_sim: Option<(HostKey, String)>,
     /// The selected simulator's preview is open.
     pub sim_open: bool,
+}
+
+/// A host's data before its first load.
+static EMPTY: Data = Data {
+    devices: Vec::new(),
+    jobs: Vec::new(),
+    sdk_ready: false,
+    budget: None,
+    phones: Vec::new(),
+    sims: Vec::new(),
+};
+
+impl State {
+    /// This machine's data (empty until the local daemon answers).
+    pub fn local(&self) -> &Data {
+        self.data.get(&HostKey::Local).unwrap_or(&EMPTY)
+    }
+
+    /// Every host's devices in the order the sidebar lists them: this
+    /// machine first, then saved hosts by name, each in its own order.
+    pub fn devices(&self) -> impl Iterator<Item = (&HostKey, &DeviceInfo)> {
+        self.data
+            .iter()
+            .flat_map(|(h, d)| d.devices.iter().map(move |i| (h, i)))
+    }
+
+    /// The `index`th item of every host's `list`, in [`devices`](Self::devices)' order.
+    fn nth<'a, T>(
+        &'a self,
+        index: i32,
+        list: impl Fn(&'a Data) -> &'a [T],
+    ) -> Option<(&'a HostKey, &'a T)> {
+        let i = usize::try_from(index).ok()?;
+        self.data
+            .iter()
+            .flat_map(|(h, d)| list(d).iter().map(move |x| (h, x)))
+            .nth(i)
+    }
+
+    /// The device at a flat sidebar `index`, with its host.
+    pub fn device_at(&self, index: i32) -> Option<(HostKey, Uuid)> {
+        self.nth(index, |d| &d.devices)
+            .map(|(h, i)| (h.clone(), i.device.id))
+    }
+
+    /// The USB phone at a flat sidebar `index`, with its host.
+    pub fn phone_at(&self, index: i32) -> Option<(HostKey, String)> {
+        self.nth(index, |d| &d.phones)
+            .map(|(h, p)| (h.clone(), p.serial.clone()))
+    }
+
+    /// The iOS simulator at a flat sidebar `index`, with its host.
+    pub fn sim_at(&self, index: i32) -> Option<(HostKey, String)> {
+        self.nth(index, |d| &d.sims)
+            .map(|(h, s)| (h.clone(), s.udid.clone()))
+    }
+
+    /// The device `id` of `host`.
+    pub fn device(&self, host: &HostKey, id: Uuid) -> Option<&DeviceInfo> {
+        self.data
+            .get(host)?
+            .devices
+            .iter()
+            .find(|d| d.device.id == id)
+    }
+
+    /// The host that has the device `id` (ids are UUIDs, so one host has it).
+    pub fn host_of(&self, id: Uuid) -> Option<HostKey> {
+        self.devices()
+            .find(|(_, d)| d.device.id == id)
+            .map(|(h, _)| h.clone())
+    }
+
+    /// The active tab's host and device.
+    pub fn active_tab(&self) -> Option<&(HostKey, Uuid)> {
+        self.active.and_then(|i| self.tabs.get(i))
+    }
+}
+
+/// A tab's id in the view: the device's id on this machine (as before
+/// hosts), `<id>@<host>` on a saved host. A UUID has no `@`.
+pub fn tab_id(host: &HostKey, id: Uuid) -> String {
+    match host {
+        HostKey::Local => id.to_string(),
+        HostKey::Remote(name) => format!("{id}@{name}"),
+    }
 }
 
 pub type Shared = Rc<RefCell<State>>;
@@ -50,27 +136,34 @@ pub fn system_reduce_motion() -> bool {
     crate::desktop::system_reduce_motion()
 }
 
-/// Pushes `state` into the window's models.
+/// Pushes `state` into the window's models: this machine's devices,
+/// phones and simulators (saved hosts' come with their sidebar sections).
 pub fn render(app: &AppWindow, state: &State) {
     let clock = Clock::system();
-    let vms: Vec<_> = state
-        .data
+    let local = state.local();
+    let local_pos = |key: Option<&(HostKey, Uuid)>| {
+        key.filter(|(h, _)| *h == HostKey::Local)
+            .and_then(|(_, id)| local.devices.iter().position(|d| d.device.id == *id))
+    };
+    let vms: Vec<_> = local
         .devices
         .iter()
         .map(|i| model::device_vm(i, &clock))
         .collect();
-    let selected = state
-        .selected
-        .and_then(|id| state.data.devices.iter().position(|d| d.device.id == id))
-        .or(if vms.is_empty() { None } else { Some(0) });
+    let selected =
+        local_pos(state.selected.as_ref()).or(if vms.is_empty() { None } else { Some(0) });
     let tabs: Vec<_> = state
         .tabs
         .iter()
-        .filter_map(|id| vms.iter().find(|v| v.id == id.to_string().as_str()))
-        .map(model::tab_vm)
+        .filter_map(|(h, id)| {
+            let vm = vms.iter().find(|v| v.id == id.to_string().as_str())?;
+            Some(TabVm {
+                id: tab_id(h, *id).into(),
+                ..model::tab_vm(vm)
+            })
+        })
         .collect();
-    let jobs: Vec<_> = state
-        .data
+    let jobs: Vec<_> = local
         .jobs
         .iter()
         .filter(|j| {
@@ -90,28 +183,27 @@ pub fn render(app: &AppWindow, state: &State) {
     app.set_tabs(ModelRc::new(VecModel::from(tabs)));
     app.set_selected(selected.map(|i| i as i32).unwrap_or(-1));
     app.set_active_tab(state.active.map(|i| i as i32).unwrap_or(-1));
-    let active_device = state
-        .active
-        .and_then(|i| state.tabs.get(i))
-        .and_then(|id| state.data.devices.iter().position(|d| d.device.id == *id));
+    let active_device = local_pos(state.active_tab());
     app.set_active_device(active_device.map(|i| i as i32).unwrap_or(-1));
-    app.set_sdk_ready(state.data.sdk_ready);
-    let phones: Vec<_> = state.data.phones.iter().map(model::phone_vm).collect();
+    app.set_sdk_ready(local.sdk_ready);
+    let phones: Vec<_> = local.phones.iter().map(model::phone_vm).collect();
     let phone = state
         .selected_phone
         .as_ref()
-        .and_then(|s| state.data.phones.iter().position(|p| &p.serial == s));
+        .filter(|(h, _)| *h == HostKey::Local)
+        .and_then(|(_, s)| local.phones.iter().position(|p| &p.serial == s));
     app.set_phones(ModelRc::new(VecModel::from(phones)));
     app.set_selected_phone(phone.map(|i| i as i32).unwrap_or(-1));
     app.set_phone_open(phone.is_some() && state.phone_open);
     if phone.is_some() {
         app.set_selected(-1);
     }
-    let sims: Vec<_> = state.data.sims.iter().map(model::sim_vm).collect();
+    let sims: Vec<_> = local.sims.iter().map(model::sim_vm).collect();
     let sim = state
         .selected_sim
         .as_ref()
-        .and_then(|u| state.data.sims.iter().position(|s| &s.udid == u));
+        .filter(|(h, _)| *h == HostKey::Local)
+        .and_then(|(_, u)| local.sims.iter().position(|s| &s.udid == u));
     app.set_sims(ModelRc::new(VecModel::from(sims)));
     app.set_selected_sim(sim.map(|i| i as i32).unwrap_or(-1));
     app.set_sim_open(sim.is_some() && state.sim_open);
@@ -120,11 +212,10 @@ pub fn render(app: &AppWindow, state: &State) {
         app.set_selected_phone(-1);
     }
     app.set_budget(
-        state
-            .data
+        local
             .budget
             .as_ref()
-            .map(|b| model::budget_vm(b, model::typical_mb(&state.data.devices)))
+            .map(|b| model::budget_vm(b, model::typical_mb(&local.devices)))
             .unwrap_or_default(),
     );
 }
@@ -207,22 +298,19 @@ pub struct Catalog {
 }
 
 impl Ctx {
-    pub fn device_id(&self, index: i32) -> Option<Uuid> {
-        let st = self.state.borrow();
-        usize::try_from(index)
-            .ok()
-            .and_then(|i| st.data.devices.get(i))
-            .map(|d| d.device.id)
+    /// The host and id of the device at a flat sidebar `index` (every
+    /// host's devices, this machine first; see [`State::devices`]).
+    pub fn device_id(&self, index: i32) -> Option<(HostKey, Uuid)> {
+        self.state.borrow().device_at(index)
     }
 
+    /// The device `id`, on whichever host has it.
     pub fn info(&self, id: Uuid) -> Option<crate::model::DeviceInfo> {
         self.state
             .borrow()
-            .data
-            .devices
-            .iter()
-            .find(|d| d.device.id == id)
-            .cloned()
+            .devices()
+            .find(|(_, d)| d.device.id == id)
+            .map(|(_, d)| d.clone())
     }
 
     pub fn rerender(self: &Rc<Self>) {
@@ -275,13 +363,17 @@ pub fn state() -> Shared {
     STATE.with(Rc::clone)
 }
 
-/// Feeds bridge updates into the window (called on the IO thread). Only the
-/// local daemon's are shown; a saved host's are kept in [`State::remote`].
+/// Feeds bridge updates into the window (called on the IO thread). Every
+/// host's data and connection go into [`State`]; only the local daemon's
+/// are shown so far, and a saved host's events are dropped (#140).
 pub fn sink(weak: Weak<AppWindow>) -> impl Fn(Update) + Send + Sync + 'static {
     move |u: Update| {
         let weak = weak.clone();
         let _ = slint::invoke_from_event_loop(move || {
             let Some(app) = weak.upgrade() else { return };
+            if let Update::Conn(host, conn) = &u {
+                state().borrow_mut().conn.insert(host.clone(), conn.clone());
+            }
             match u {
                 Update::Conn(HostKey::Local, conn) => {
                     if matches!(conn, Conn::Online)
@@ -300,34 +392,33 @@ pub fn sink(weak: Weak<AppWindow>) -> impl Fn(Update) + Send + Sync + 'static {
                     app.set_conn(s);
                     app.set_conn_text(text.into());
                 }
-                Update::Data(HostKey::Local, data) => apply_data(&app, data),
+                Update::Data(host, data) => apply_data(&app, host, data),
                 Update::Event(HostKey::Local, ev) => {
                     if let Some(c) = ctx() {
                         crate::widgets::on_event(&c, &ev);
                     }
                 }
-                Update::Conn(HostKey::Remote(name), conn) => {
-                    state().borrow_mut().remote_conn.insert(name, conn);
-                }
-                Update::Data(HostKey::Remote(name), data) => {
-                    state().borrow_mut().remote.insert(name, data);
-                }
-                Update::Event(HostKey::Remote(_), _) => {}
+                Update::Conn(HostKey::Remote(_), _) | Update::Event(HostKey::Remote(_), _) => {}
             }
         });
     }
 }
 
-/// Takes a fresh device list from the daemon (UI thread).
-pub fn apply_data(app: &AppWindow, data: Data) {
+/// Takes a fresh device list from `host`'s daemon (UI thread). Tabs of its
+/// devices that are gone close. Only this machine's data is shown yet.
+pub fn apply_data(app: &AppWindow, host: HostKey, data: Data) {
     let state = state();
     let mut st = state.borrow_mut();
-    let ids: Vec<Uuid> = data.devices.iter().map(|d| d.device.id).collect();
-    st.tabs.retain(|t| ids.contains(t));
+    let ids: HashSet<Uuid> = data.devices.iter().map(|d| d.device.id).collect();
+    st.tabs.retain(|(h, t)| *h != host || ids.contains(t));
     if st.active.is_some_and(|a| a >= st.tabs.len()) {
         st.active = None;
     }
-    st.data = data;
+    let shown = host == HostKey::Local;
+    st.data.insert(host, data);
+    if !shown {
+        return;
+    }
     render(app, &st);
     drop(st);
     if let Some(c) = ctx() {
@@ -397,20 +488,21 @@ fn auto_open(ctx: &Rc<Ctx>) {
             let found = c
                 .state
                 .borrow()
-                .data
+                .local()
                 .devices
                 .iter()
                 .find(|d| d.device.name.eq_ignore_ascii_case(&name))
                 .map(|d| (d.device.id, d.device.status.clone()));
             let Some((id, status)) = found else { return };
-            if c.state.borrow().tabs.contains(&id) {
+            let key = (HostKey::Local, id);
+            if c.state.borrow().tabs.contains(&key) {
                 return;
             }
             if matches!(status, jidr_core::DeviceStatus::Stopped) && !started.get() {
                 started.set(true);
                 crate::launcher::start(&c, id);
             }
-            crate::launcher::open_tab(&c, id);
+            crate::launcher::open_tab(&c, key);
         },
     );
     ctx.windows.borrow_mut().push(Box::new(timer));
@@ -514,6 +606,7 @@ mod tests {
 
         apply_data(
             &app,
+            HostKey::Local,
             Data {
                 devices: vec![tablet],
                 ..Data::default()
@@ -523,6 +616,82 @@ mod tests {
             app.global::<RootUi>().get_open(),
             "the Root sheet opens and root.set runs once the device is listed"
         );
+    }
+
+    #[test]
+    fn a_flat_index_names_the_host_and_the_device_local_first() {
+        let infos = crate::fixtures::device_infos();
+        let phones = crate::fixtures::phones();
+        let id = |i: usize| infos[i].device.id;
+        let mini = HostKey::Remote("mini".into());
+        let attic = HostKey::Remote("attic".into());
+        let mut st = State::default();
+        // Hosts arrive in any order; the sidebar's is this machine, then by name.
+        st.data.insert(
+            mini.clone(),
+            Data {
+                devices: vec![infos[3].clone()],
+                phones: phones.clone(),
+                ..Data::default()
+            },
+        );
+        st.data.insert(
+            attic.clone(),
+            Data {
+                devices: vec![infos[2].clone()],
+                ..Data::default()
+            },
+        );
+        st.data.insert(
+            HostKey::Local,
+            Data {
+                devices: infos[..2].to_vec(),
+                ..Data::default()
+            },
+        );
+
+        let order: Vec<_> = (0..5).map(|i| st.device_at(i)).collect();
+        assert_eq!(
+            order,
+            [
+                Some((HostKey::Local, id(0))),
+                Some((HostKey::Local, id(1))),
+                Some((attic.clone(), id(2))),
+                Some((mini.clone(), id(3))),
+                None,
+            ]
+        );
+        assert_eq!(st.device_at(-1), None);
+        // This machine has no phone: the first is mini's.
+        assert_eq!(
+            st.phone_at(0),
+            Some((mini.clone(), phones[0].serial.clone()))
+        );
+        assert_eq!(st.sim_at(0), None);
+        assert_eq!(st.host_of(id(3)), Some(mini.clone()));
+        assert_eq!(st.device(&attic, id(3)).map(|d| d.device.id), None);
+        assert_eq!(st.local().devices.len(), 2);
+        // Tabs: a local device's id as before hosts, a saved host's named.
+        assert_eq!(tab_id(&HostKey::Local, id(0)), id(0).to_string());
+        assert_eq!(tab_id(&mini, id(3)), format!("{}@mini", id(3)));
+    }
+
+    #[test]
+    fn with_no_saved_hosts_the_index_is_the_local_list() {
+        let infos = crate::fixtures::device_infos();
+        let mut st = State::default();
+        assert_eq!(st.device_at(0), None, "nothing before the first load");
+        st.data.insert(
+            HostKey::Local,
+            Data {
+                devices: infos.clone(),
+                ..Data::default()
+            },
+        );
+        for (i, info) in infos.iter().enumerate() {
+            let i = i32::try_from(i).unwrap();
+            assert_eq!(st.device_at(i), Some((HostKey::Local, info.device.id)));
+        }
     }
 
     /// Presses `text` with ⌘ held. On macOS Slint's winit backend reports ⌘

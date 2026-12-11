@@ -250,7 +250,7 @@ pub fn merge(vm: &mut WidgetsVm, method: &str, v: &Value) {
 
 fn active(ctx: &Ctx) -> Option<Uuid> {
     let st = ctx.state.borrow();
-    st.active.and_then(|i| st.tabs.get(i)).copied()
+    st.active_tab().map(|(_, id)| *id)
 }
 
 fn call_and_merge(ctx: &Rc<Ctx>, device: Uuid, method: &'static str, mut params: Value) {

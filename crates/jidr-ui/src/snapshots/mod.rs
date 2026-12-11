@@ -11,6 +11,7 @@ use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecM
 use uuid::Uuid;
 
 use crate::app::{Ctx, report, toast};
+use crate::bridge::HostKey;
 use crate::i18n::{tr, trn};
 use crate::model::{self, Clock};
 use crate::{RootKind, SnapshotVm};
@@ -158,10 +159,13 @@ thread_local! {
 
 fn selected(ctx: &Ctx) -> Option<(Uuid, String, RootMode, bool, Option<String>)> {
     let st = ctx.state.borrow();
-    let id = st
-        .selected
-        .or_else(|| st.data.devices.first().map(|d| d.device.id))?;
-    let d = st.data.devices.iter().find(|d| d.device.id == id)?;
+    let (host, id) = st.selected.clone().or_else(|| {
+        st.local()
+            .devices
+            .first()
+            .map(|d| (HostKey::Local, d.device.id))
+    })?;
+    let d = st.device(&host, id)?;
     Some((
         id,
         d.device.name.clone(),

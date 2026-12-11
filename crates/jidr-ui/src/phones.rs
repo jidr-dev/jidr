@@ -46,8 +46,13 @@ thread_local! {
 
 fn selected(ctx: &Rc<Ctx>) -> Option<PhysicalDevice> {
     let st = ctx.state.borrow();
-    let serial = st.selected_phone.as_ref()?;
-    st.data.phones.iter().find(|p| &p.serial == serial).cloned()
+    let (host, serial) = st.selected_phone.as_ref()?;
+    st.data
+        .get(host)?
+        .phones
+        .iter()
+        .find(|p| &p.serial == serial)
+        .cloned()
 }
 
 pub fn wire(ctx: &Rc<Ctx>) {
@@ -55,13 +60,7 @@ pub fn wire(ctx: &Rc<Ctx>) {
 
     let c = ctx.clone();
     app.on_select_phone(move |i| {
-        let serial = {
-            let st = c.state.borrow();
-            usize::try_from(i)
-                .ok()
-                .and_then(|i| st.data.phones.get(i))
-                .map(|p| p.serial.clone())
-        };
+        let serial = c.state.borrow().phone_at(i);
         {
             let mut st = c.state.borrow_mut();
             if st.selected_phone != serial {
@@ -105,7 +104,8 @@ pub fn sync(ctx: &Rc<Ctx>) {
     };
     let recording = SCREEN.with(|s| {
         let s = s.borrow();
-        s.recording.is_some() && s.recording == ctx.state.borrow().selected_phone
+        s.recording.is_some()
+            && s.recording.as_ref() == ctx.state.borrow().selected_phone.as_ref().map(|(_, s)| s)
     });
     ctx.app.set_phone_recording(recording);
     let same = SCREEN.with(|s| s.borrow().serial == want);

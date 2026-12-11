@@ -597,10 +597,8 @@ fn sheet_device(ctx: &Ctx) -> Option<(Uuid, Option<String>)> {
 
 fn device_index(ctx: &Ctx, id: Uuid) -> Option<i32> {
     let st = ctx.state.borrow();
-    st.data
-        .devices
-        .iter()
-        .position(|d| d.device.id == id)
+    st.devices()
+        .position(|(_, d)| d.device.id == id)
         .and_then(|i| i32::try_from(i).ok())
 }
 

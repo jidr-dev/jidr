@@ -495,7 +495,7 @@ fn to_first_device(ctx: &Rc<Ctx>, win: &SetupWindow, st: &St) {
     let taken: Vec<String> = ctx
         .state
         .borrow()
-        .data
+        .local()
         .devices
         .iter()
         .map(|d| d.device.name.clone())

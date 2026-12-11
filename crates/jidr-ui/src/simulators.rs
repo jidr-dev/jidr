@@ -36,8 +36,13 @@ thread_local! {
 
 fn selected(ctx: &Rc<Ctx>) -> Option<Simulator> {
     let st = ctx.state.borrow();
-    let udid = st.selected_sim.as_ref()?;
-    st.data.sims.iter().find(|s| &s.udid == udid).cloned()
+    let (host, udid) = st.selected_sim.as_ref()?;
+    st.data
+        .get(host)?
+        .sims
+        .iter()
+        .find(|s| &s.udid == udid)
+        .cloned()
 }
 
 pub fn wire(ctx: &Rc<Ctx>) {
@@ -45,13 +50,7 @@ pub fn wire(ctx: &Rc<Ctx>) {
 
     let c = ctx.clone();
     app.on_select_sim(move |i| {
-        let udid = {
-            let st = c.state.borrow();
-            usize::try_from(i)
-                .ok()
-                .and_then(|i| st.data.sims.get(i))
-                .map(|s| s.udid.clone())
-        };
+        let udid = c.state.borrow().sim_at(i);
         {
             let mut st = c.state.borrow_mut();
             if st.selected_sim != udid {

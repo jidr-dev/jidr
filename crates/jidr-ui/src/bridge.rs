@@ -495,26 +495,36 @@ impl Bridge {
         })
     }
 
-    /// Runs a call off the UI thread; `done` gets the result (on the IO thread).
+    /// Runs a call off the UI thread; `done` gets the result (on the IO
+    /// thread). Locally a command that starts a job answers with the job at
+    /// once. On a saved host it goes as [`run`](Self::run) does, so the
+    /// files it names can be moved (D53).
     pub fn call(
         &self,
         method: &str,
         params: Value,
         done: impl FnOnce(JidrResult<Value>) + Send + 'static,
     ) {
+        if self.is_remote() {
+            self.run(method, params, |_| {}, done);
+            return;
+        }
         let client = self.client.clone();
         let method = method.to_string();
         self.rt.spawn(async move {
             let c = client.read().await.clone();
             let r = match c {
                 Some(c) => c.call(&method, params).await,
-                None => Err(JidrError::unexpected("not connected to the daemon")),
+                None => Err(not_connected()),
             };
             done(r);
         });
     }
 
-    /// Calls a long-running command and follows its job to the end.
+    /// Calls a long-running command and follows its job to the end. On a
+    /// saved host the files the command names are uploaded first, and those
+    /// it writes downloaded after (`commands.list`'s `paths`, D53); the
+    /// server's copies are removed once the job has ended, or failed.
     pub fn run(
         &self,
         method: &str,
@@ -524,49 +534,27 @@ impl Bridge {
     ) {
         let client = self.client.clone();
         let mine = self.mine.clone();
+        let remote = self.is_remote();
         let method = method.to_string();
         self.rt.spawn(async move {
             let Some(c) = client.read().await.clone() else {
-                done(Err(JidrError::unexpected("not connected to the daemon")));
+                done(Err(not_connected()));
                 return;
             };
-            let first = match c.call(&method, params).await {
-                Ok(v) => v,
-                Err(e) => return done(Err(e)),
-            };
-            let Some(job) = jidr_client::pending_job(&first) else {
-                return done(Ok(first));
-            };
-            if let Ok(mut m) = mine.lock() {
-                m.insert(job);
-            }
-            let r = loop {
-                match c.wait_job(job, Some(Duration::from_secs(1))).await {
-                    Ok(j) => {
-                        progress(&j);
-                        match j.state {
-                            jidr_core::JobState::Succeeded => {
-                                break Ok(j.result.unwrap_or(Value::Null));
-                            }
-                            jidr_core::JobState::Failed => {
-                                break Err(j.error.unwrap_or_else(|| {
-                                    JidrError::unexpected(format!("{method} failed"))
-                                }));
-                            }
-                            jidr_core::JobState::Cancelled => {
-                                break Err(jidr_core::cancel::cancelled());
-                            }
-                            _ => {}
-                        }
-                    }
-                    Err(e) => break Err(e),
+            let r = if remote {
+                with_files(&c, &mine, &method, params, &progress).await
+            } else {
+                match c.call(&method, params).await {
+                    Ok(first) => follow(&c, &mine, &method, first, &progress).await,
+                    Err(e) => Err(e),
                 }
             };
-            if let Ok(mut m) = mine.lock() {
-                m.remove(&job);
-            }
             done(r);
         });
+    }
+
+    fn is_remote(&self) -> bool {
+        matches!(self.host, HostKey::Remote(_))
     }
 
     /// The current client, for views that stream (logcat).
@@ -688,6 +676,77 @@ impl Bridges {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Arc<Bridge>>> {
         self.remote.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+fn not_connected() -> JidrError {
+    JidrError::unexpected("not connected to the daemon")
+}
+
+/// Follows the job `first` names to its end (any other answer is the
+/// result), counting it as this window's meanwhile.
+async fn follow(
+    c: &Client,
+    mine: &Mutex<HashSet<Uuid>>,
+    method: &str,
+    first: Value,
+    progress: &(impl Fn(&Job) + Sync),
+) -> JidrResult<Value> {
+    let Some(job) = jidr_client::pending_job(&first) else {
+        return Ok(first);
+    };
+    if let Ok(mut m) = mine.lock() {
+        m.insert(job);
+    }
+    let r = loop {
+        match c.wait_job(job, Some(Duration::from_secs(1))).await {
+            Ok(j) => {
+                progress(&j);
+                match j.state {
+                    jidr_core::JobState::Succeeded => {
+                        break Ok(j.result.unwrap_or(Value::Null));
+                    }
+                    jidr_core::JobState::Failed => {
+                        break Err(j
+                            .error
+                            .unwrap_or_else(|| JidrError::unexpected(format!("{method} failed"))));
+                    }
+                    jidr_core::JobState::Cancelled => {
+                        break Err(jidr_core::cancel::cancelled());
+                    }
+                    _ => {}
+                }
+            }
+            Err(e) => break Err(e),
+        }
+    };
+    if let Ok(mut m) = mine.lock() {
+        m.remove(&job);
+    }
+    r
+}
+
+/// A command on a saved host: its `in` files are uploaded first, it runs
+/// (its job followed to the end), then its `out` files are fetched and the
+/// server's copies removed; on an error they are only removed.
+async fn with_files(
+    c: &Client,
+    mine: &Mutex<HashSet<Uuid>>,
+    method: &str,
+    params: Value,
+    progress: &(impl Fn(&Job) + Sync),
+) -> JidrResult<Value> {
+    let prepared = c.prepare_files(method, params).await?;
+    let r = match c.call(method, prepared.params().clone()).await {
+        Ok(first) => follow(c, mine, method, first, progress).await,
+        Err(e) => Err(e),
+    };
+    match r {
+        Ok(v) => prepared.finish(c, v).await,
+        Err(e) => {
+            prepared.discard(c).await;
+            Err(e)
+        }
     }
 }
 

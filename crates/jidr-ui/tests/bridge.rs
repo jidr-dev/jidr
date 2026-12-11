@@ -1,6 +1,7 @@
 //! The GUI's daemon bridges against in-process daemons: initial load,
 //! event-driven reload, and reconnect after the daemon goes away, for the
-//! local daemon and for a saved host behind the fake `ssh` (D53).
+//! local daemon and for a saved host behind the fake `ssh` (D53), and calls
+//! that move files on a saved host.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 // `JIDR_SSH` points the remote bridges at the fake `ssh`. It is set before
 // the test starts any thread, and nextest runs each test in its own process.
@@ -95,13 +96,59 @@ fn loads_follows_events_and_reconnects() {
     rt.block_on(td.stop());
 }
 
+/// Locally a command that starts a job answers with the job: `call` doesn't
+/// follow it (only a saved host's calls do, to move files).
+#[test]
+fn a_local_job_command_through_call_returns_the_job_at_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let td = rt.block_on(TestDaemon::start(tmp.path())).unwrap();
+    rt.block_on(async {
+        let c = Client::connect(&td.paths.endpoint(), "test").await.unwrap();
+        c.call("device.create", json!({"name": "P", "image": "35"}))
+            .await
+            .unwrap();
+    });
+
+    let (tx, rx) = mpsc::channel();
+    let bridges = Bridges::new(td.paths.clone(), move |u| {
+        let _ = tx.send(u);
+    })
+    .unwrap();
+    bridges.connect_with(no_spawn());
+    wait_for(
+        &rx,
+        "the local data",
+        |u| matches!(u, Update::Data(HostKey::Local, d) if d.devices.len() == 1),
+    );
+
+    let (done, answer) = mpsc::channel();
+    bridges
+        .local()
+        .call("device.start", json!({"device": "P"}), move |r| {
+            let _ = done.send(r);
+        });
+    let first = answer
+        .recv_timeout(Duration::from_secs(20))
+        .unwrap()
+        .unwrap();
+    assert!(
+        jidr_client::pending_job(&first).is_some(),
+        "the job itself, not its result: {first}"
+    );
+    drop(bridges);
+    rt.block_on(td.stop());
+}
+
 #[cfg(unix)]
 mod remote {
     use super::*;
 
+    use std::sync::{Arc, Mutex};
+
     use jidr_client::hosts::Hosts;
     use jidr_core::{Endpoint, JidrPaths};
-    use jidr_testkit::{FakeSsh, install_fake_ssh_hosts};
+    use jidr_testkit::{FakeSsh, install_fake_fn, install_fake_ssh_hosts};
 
     /// What `jidr daemon dial` sends first: marks the connection remote.
     const DIAL: &str = r#"{"jsonrpc":"2.0","method":"dial","params":{"ssh_client":"10.0.0.2 5000 22","ssh_connection":"10.0.0.2 5000 10.0.0.1 22"}}"#;
@@ -246,6 +293,110 @@ mod remote {
         assert!(bridges.get(&HostKey::Remote("locked".into())).is_none());
         bridges.stop(&HostKey::Local);
         assert_eq!(bridges.all().len(), 2, "the local bridge always runs");
+        drop(bridges);
+        rt.block_on(local.stop());
+        rt.block_on(mini.stop());
+    }
+
+    /// What the remote daemon's fake `adb` saw: every call, and the bytes
+    /// of the last `push`.
+    #[derive(Default)]
+    struct Adb {
+        calls: Mutex<Vec<String>>,
+        pushed: Mutex<Vec<u8>>,
+    }
+
+    #[test]
+    fn a_remote_push_through_call_uploads_the_file_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mini_root = tmp.path().join("mini");
+        let Endpoint::Unix(socket) = JidrPaths::under(mini_root.join("j")).endpoint() else {
+            panic!("a Unix socket");
+        };
+        let ssh = install_ssh(
+            &tmp.path().join("bin"),
+            &socket,
+            &tmp.path().join("stop-mini"),
+            false,
+        );
+        // SAFETY: no other thread runs yet; see the file's note.
+        unsafe { std::env::set_var("JIDR_SSH", &ssh) };
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let local = rt
+            .block_on(TestDaemon::start(&tmp.path().join("local")))
+            .unwrap();
+        let mini = rt.block_on(TestDaemon::start(&mini_root)).unwrap();
+        // Mini has a running device whose `adb` keeps what it is pushed.
+        rt.block_on(async {
+            let c = Client::connect(&mini.paths.endpoint(), "test")
+                .await
+                .unwrap();
+            c.call("device.create", json!({"name": "P", "image": "35"}))
+                .await
+                .unwrap();
+            c.run("device.start", json!({"device": "P"}), |_| {})
+                .await
+                .unwrap();
+        });
+        let adb = Arc::new(Adb::default());
+        let seen = adb.clone();
+        install_fake_fn(
+            &mini.studio.join("platform-tools"),
+            "adb",
+            move |call, reply| {
+                seen.calls.lock().unwrap().push(call.line());
+                if call.arg(0) == "push" {
+                    *seen.pushed.lock().unwrap() = std::fs::read(call.arg(1)).unwrap();
+                }
+                reply.out("Success\n");
+                0
+            },
+        )
+        .unwrap();
+        let mut hosts = Hosts::default();
+        hosts.add("mini", &format!("ssh://{MINI}")).unwrap();
+        hosts.save(&local.paths).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let bridges = Bridges::new(local.paths.clone(), move |u| {
+            let _ = tx.send(u);
+        })
+        .unwrap();
+        bridges.connect_with(no_spawn());
+        let mut rx = Waiter {
+            rx,
+            backlog: Vec::new(),
+        };
+        rx.wait(
+            "mini's data",
+            |u| matches!(u, Update::Data(h, d) if is_mini(h) && d.devices.len() == 1),
+        );
+
+        let file = tmp.path().join("notes.txt");
+        std::fs::write(&file, b"from this machine").unwrap();
+        let (done, answer) = mpsc::channel();
+        bridges.get(&HostKey::Remote("mini".into())).unwrap().call(
+            "file.push",
+            json!({"device": "P", "local": file, "remote": "/sdcard/Download/notes.txt"}),
+            move |r| {
+                let _ = done.send(r);
+            },
+        );
+        answer
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap()
+            .unwrap();
+
+        let log = adb.calls.lock().unwrap().join("\n");
+        let push = log.lines().find(|l| l.contains("push")).expect(&log);
+        let inside = mini.paths.transfers_dir();
+        assert!(push.contains(&*inside.to_string_lossy()), "{push}");
+        assert!(!push.contains(&*file.to_string_lossy()), "{push}");
+        assert_eq!(*adb.pushed.lock().unwrap(), b"from this machine");
+        let left = std::fs::read_dir(&inside).map_or(0, |d| d.count());
+        assert_eq!(left, 0, "the upload is removed after the command");
+
         drop(bridges);
         rt.block_on(local.stop());
         rt.block_on(mini.stop());

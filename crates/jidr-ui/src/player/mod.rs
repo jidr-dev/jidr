@@ -52,15 +52,15 @@ impl Drop for Player {
 
 /// The active tab's device id.
 pub fn active_id(ctx: &Ctx) -> Option<Uuid> {
-    let st = ctx.state.borrow();
-    st.active.and_then(|i| st.tabs.get(i)).copied()
+    ctx.state.borrow().active_tab().map(|(_, id)| *id)
 }
 
 /// The active tab's device id and whether it is running.
 fn active_device(ctx: &Ctx) -> Option<(Uuid, bool, Screen, RootMode)> {
     let st = ctx.state.borrow();
-    let id = st.active.and_then(|i| st.tabs.get(i)).copied()?;
-    let info = st.data.devices.iter().find(|d| d.device.id == id)?;
+    let (host, id) = st.active_tab()?;
+    let id = *id;
+    let info = st.device(host, id)?;
     let running = matches!(info.device.status, DeviceStatus::Running);
     let screen = Screen {
         width: info.width.max(1),
