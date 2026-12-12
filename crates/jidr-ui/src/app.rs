@@ -1178,6 +1178,39 @@ pub(crate) mod tests {
         fired
     }
 
+    /// Regression (#174): the Save snapshot sheet left the focus on the
+    /// window, so typing went nowhere and Return opened the selected device
+    /// behind the sheet.
+    #[test]
+    fn the_save_snapshot_sheet_takes_the_keyboard_and_return_saves() {
+        crate::offscreen::init().unwrap();
+        let app = crate::goldens::populated(crate::goldens::Variant::Dark).unwrap();
+        app.show().unwrap();
+        crate::offscreen::render(app.window(), 1440, 900).unwrap();
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let o = opened.clone();
+        app.on_open_device(move |i| o.borrow_mut().push(i));
+        let saved = Rc::new(RefCell::new(Vec::new()));
+        let s = saved.clone();
+        app.on_snapshot_save(move |n| s.borrow_mut().push(n.to_string()));
+
+        app.set_save_name("Before".into());
+        app.set_save_open(true);
+        crate::offscreen::render(app.window(), 1440, 900).unwrap();
+        let w = app.window();
+        for c in ["M", "e"] {
+            w.dispatch_event(WindowEvent::KeyPressed { text: c.into() });
+            w.dispatch_event(WindowEvent::KeyReleased { text: c.into() });
+        }
+        let ret: slint::SharedString = Key::Return.into();
+        w.dispatch_event(WindowEvent::KeyPressed { text: ret.clone() });
+        w.dispatch_event(WindowEvent::KeyReleased { text: ret });
+
+        assert_eq!(*saved.borrow(), ["Me"], "the name field had the focus");
+        assert!(opened.borrow().is_empty(), "Return stayed in the sheet");
+        assert!(!app.get_save_open());
+    }
+
     #[test]
     fn cmd_shortcuts_fire_from_the_window() {
         // Regression: shortcuts checked `modifiers.meta`, which is ⌃ on macOS,
