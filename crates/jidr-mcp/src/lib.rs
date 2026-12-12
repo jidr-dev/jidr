@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
+use chrono::{DateTime, Utc};
 use jidr_client::Client;
 use jidr_client::placement::{self, Candidate, Want};
 use jidr_core::provider::CommandSpec;
@@ -59,6 +60,20 @@ const FIRST_TRY_TIMEOUT_S: u64 = 5;
 /// `skipped` for a host that can't be reached in time.
 const UNREACHABLE: &str = "unreachable";
 const UI_DUMP_LIMIT: usize = 400_000;
+/// How long a TTL lease stays recorded past the `expires_at` its server gave,
+/// so a clock here that runs behind the server's doesn't forget it early
+/// (#172).
+const EXPIRY_SLACK_S: i64 = 300;
+/// How long each `jobs.wait` of a pending job's follower lasts.
+const FOLLOW_WAIT: Duration = Duration::from_secs(10);
+/// The pause before a follower asks again after its host's link broke.
+const FOLLOW_RETRY: Duration = Duration::from_secs(1);
+/// How long an ended job stays recorded, so `jobs_cancel {job}` still finds
+/// its host: as long as a server keeps the files of a job (#172).
+const ENDED_KEPT: Duration = Duration::from_secs(24 * 3600);
+/// How many ended jobs stay recorded: a daemon keeps its last 200 finished
+/// jobs, so an older one isn't found there anyway (#172).
+const ENDED_MAX: usize = 200;
 /// The machine the emulator runs on, as the emulator sees it: where Burp or
 /// mitmproxy listens.
 const PROXY_HOST: &str = "10.0.2.2";
@@ -103,9 +118,9 @@ pub struct JidrMcp {
     leases: Held,
     /// Commands each remote server is known to have, for every device tool.
     checked: Checks,
-    /// The saved host of each job `command_run` left running there, by job
-    /// id, for `jobs_cancel {job}` (D58).
-    jobs: Mutex<HashMap<String, String>>,
+    /// The jobs `command_run` left running, each with its host, for
+    /// `jobs_cancel {job}` (D58).
+    jobs: Pending,
 }
 
 /// The host a call goes to: its client and the commands it is known to have.
@@ -127,6 +142,10 @@ struct HeldLease {
     /// Held by the connection (no `ttl_s`), so renewed after a reconnect. A
     /// TTL lease is kept only so a release by lease finds its host.
     connection: bool,
+    /// When a TTL lease ends, by its server's clock: it is forgotten
+    /// [`EXPIRY_SLACK_S`] after, unless renewed through MCP before (#172).
+    /// `None` for a connection lease.
+    expires: Option<DateTime<Utc>>,
 }
 
 /// The leases this session holds, on every host.
@@ -156,8 +175,107 @@ impl HeldLease {
     }
 }
 
+/// The leases held, the TTL leases that have ended left out (and
+/// forgotten).
 fn held(leases: &Mutex<Vec<HeldLease>>) -> MutexGuard<'_, Vec<HeldLease>> {
-    leases.lock().unwrap_or_else(PoisonError::into_inner)
+    let mut held = leases.lock().unwrap_or_else(PoisonError::into_inner);
+    let now = Utc::now().timestamp();
+    held.retain(|l| {
+        l.expires
+            .is_none_or(|end| now <= end.timestamp() + EXPIRY_SLACK_S)
+    });
+    held
+}
+
+/// When a TTL lease (`lease`, as `pool.get`, `pool.renew` and the simulator
+/// commands return it) ends; `None` for a connection lease.
+fn ttl_end(lease: &Value) -> Option<DateTime<Utc>> {
+    if lease["holder"]["kind"] == "connection" {
+        return None;
+    }
+    serde_json::from_value(lease.get("expires_at")?.clone()).ok()
+}
+
+/// A job `command_run` left running at `timeout_s` (D58).
+struct PendingJob {
+    /// The saved host it runs on (X under `--host X`); `None` is this
+    /// machine.
+    host: Option<String>,
+    /// When its follower saw it end: it is forgotten [`ENDED_KEPT`] later,
+    /// or sooner when more than [`ENDED_MAX`] have ended ([`prune`]).
+    ended: Option<Instant>,
+}
+
+/// The jobs `command_run` left running, by id, each with a follower task
+/// that notes when it ends ([`follow_job`], #172).
+type Pending = Arc<Mutex<HashMap<String, PendingJob>>>;
+
+fn pending(
+    jobs: &Mutex<HashMap<String, PendingJob>>,
+) -> MutexGuard<'_, HashMap<String, PendingJob>> {
+    jobs.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Forgets the jobs that ended more than [`ENDED_KEPT`] before `now`, and
+/// the oldest ended ones beyond [`ENDED_MAX`]. Running jobs stay.
+fn prune(jobs: &mut HashMap<String, PendingJob>, now: Instant) {
+    jobs.retain(|_, j| {
+        j.ended
+            .is_none_or(|t| now.saturating_duration_since(t) < ENDED_KEPT)
+    });
+    let mut ended: Vec<(Instant, String)> = jobs
+        .iter()
+        .filter_map(|(id, j)| Some((j.ended?, id.clone())))
+        .collect();
+    if ended.len() > ENDED_MAX {
+        ended.sort();
+        for (_, id) in ended.iter().take(ended.len() - ENDED_MAX) {
+            jobs.remove(id);
+        }
+    }
+}
+
+/// Follows job `job` on `client` until it ends, then notes that
+/// ([`PendingJob::ended`]). A job its server no longer knows, or whose
+/// client is gone (its host was re-pointed or removed), is forgotten. Holds
+/// the client only while asking, so a dropped host's `ssh` ends.
+async fn follow_job(client: Weak<Client>, job: uuid::Uuid, jobs: Pending) {
+    let id = job.to_string();
+    loop {
+        let Some(c) = client.upgrade() else {
+            break;
+        };
+        match c.wait_job(job, Some(FOLLOW_WAIT)).await {
+            Ok(j) if j.state.is_terminal() => {
+                let mut jobs = pending(&jobs);
+                if let Some(entry) = jobs.get_mut(&id) {
+                    entry.ended.get_or_insert_with(Instant::now);
+                }
+                prune(&mut jobs, Instant::now());
+                return;
+            }
+            Ok(_) => {}
+            Err(e) if jidr_client::is_lost(&e) => {
+                drop(c);
+                tokio::time::sleep(FOLLOW_RETRY).await;
+            }
+            Err(e) => {
+                tracing::debug!(%job, "job no longer followed: {e}");
+                break;
+            }
+        }
+    }
+    pending(&jobs).remove(&id);
+}
+
+/// Forgets what MCP knew about saved host `host` once its client is dropped
+/// (it was re-pointed or removed): what its server has (#171), and the jobs
+/// left running and the leases taken there, which the next server at that
+/// name doesn't have (#172).
+fn forget_host(checked: &Checks, jobs: &Pending, leases: &Held, host: &str) {
+    forget_checks(checked, Some(host));
+    pending(jobs).retain(|_, j| j.host.as_deref() != Some(host));
+    held(leases).retain(|l| l.host.as_deref() != Some(host));
 }
 
 /// A renew refused as `busy` (the server hasn't noticed the old connection is
@@ -656,9 +774,22 @@ fn track_lease(
                 host: host.map(str::to_owned),
                 // A TTL lease is not tied to the connection.
                 connection: lease["holder"]["kind"] == "connection",
+                expires: ttl_end(lease),
             };
             held(leases).push(recorded.clone());
             Some(recorded)
+        }
+        // A renew answers with the lease as it is now: a TTL lease's new end.
+        "pool.renew" | "simulator.renew" => {
+            let id = result["id"].as_str()?;
+            for l in held(leases)
+                .iter_mut()
+                .filter(|l| l.id == id && l.simulator == simulator && l.host.as_deref() == host)
+            {
+                l.connection = result["holder"]["kind"] == "connection";
+                l.expires = ttl_end(result);
+            }
+            None
         }
         "pool.release" | "simulator.release" => {
             if let Some(id) = result["released"].as_str() {
@@ -746,14 +877,17 @@ impl JidrMcp {
             watch_reconnects(client, Some(host.to_owned()), held.clone(), checks.clone());
         }));
         // A re-pointed or removed host's next client reaches another server.
-        let checks = checked.clone();
-        targets.on_drop(Box::new(move |host| forget_checks(&checks, Some(host))));
+        let jobs = Pending::default();
+        let (checks, pending, held) = (checked.clone(), jobs.clone(), leases.clone());
+        targets.on_drop(Box::new(move |host| {
+            forget_host(&checks, &pending, &held, host);
+        }));
         Self {
             targets: Arc::new(targets),
             opts,
             leases,
             checked,
-            jobs: Mutex::default(),
+            jobs,
         }
     }
 
@@ -817,13 +951,28 @@ impl JidrMcp {
         lease_host(&self.leases, lease, simulator)
     }
 
-    /// The saved host `command_run` left job `job` running on.
-    fn job_host(&self, job: &str) -> Option<String> {
-        self.jobs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(job)
-            .cloned()
+    /// The host (`Some(None)`: this machine) `command_run` left job `job`
+    /// running on; `None` for a job it didn't leave running, or one
+    /// forgotten since ([`prune`]).
+    fn job_host(&self, job: &str) -> Option<Option<String>> {
+        pending(&self.jobs).get(job).map(|j| j.host.clone())
+    }
+
+    /// Records job `job`, which `command_run` left running on `on`'s host,
+    /// and follows it until it ends ([`follow_job`]).
+    fn remember_job(&self, job: uuid::Uuid, on: &On) {
+        let mut jobs = pending(&self.jobs);
+        prune(&mut jobs, Instant::now());
+        jobs.insert(
+            job.to_string(),
+            PendingJob {
+                host: on.host.clone(),
+                ended: None,
+            },
+        );
+        drop(jobs);
+        let follow = follow_job(Arc::downgrade(&on.client), job, self.jobs.clone());
+        tokio::spawn(follow);
     }
 
     /// `host`'s jobs (`None`: this machine), each carrying its `host`,
@@ -1448,12 +1597,7 @@ impl JidrMcp {
                     v["output_on_server"] = json!(outputs);
                 }
                 v["host"] = json!(on.host);
-                if let Some(host) = &on.host {
-                    self.jobs
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .insert(job.to_string(), host.clone());
-                }
+                self.remember_job(job, on);
                 Ok(v)
             }
             Ok(Ran::Lost(e)) => Err(e),
@@ -1635,7 +1779,7 @@ impl JidrMcp {
                 let a: JobArgs = parse(args)?;
                 // `host`, else where command_run left the job, else home.
                 let host = match (&a.host, self.job_host(&a.job)) {
-                    (None, Some(recorded)) => Some(recorded),
+                    (None, Some(recorded)) => recorded,
                     _ => self.targets.host_param(a.host.as_deref())?,
                 };
                 let v = async {
@@ -1885,9 +2029,149 @@ mod tests {
         saved.remove("mini").unwrap();
         saved.add("mini", "ssh://me@older.test").unwrap();
         saved.save(&paths).unwrap();
+        for (job, host) in [("j-mini", "mini"), ("j-lab", "lab")] {
+            pending(&mcp.jobs).insert(
+                job.into(),
+                PendingJob {
+                    host: Some(host.into()),
+                    ended: None,
+                },
+            );
+            track_lease(
+                &mcp.leases,
+                "pool.get",
+                &leased(job, "connection"),
+                Some(host),
+            );
+        }
+
+        saved.remove("mini").unwrap();
+        saved.add("mini", "ssh://me@older.test").unwrap();
+        saved.save(&paths).unwrap();
         mcp.targets.served().unwrap();
         assert!(!knows("mini"), "re-pointed: checked again");
         assert!(knows("lab"));
+        // Its jobs and leases are the old server's: forgotten (#172).
+        assert_eq!(mcp.job_host("j-mini"), None);
+        assert_eq!(lease_host(&mcp.leases, "j-mini", false), None);
+        assert_eq!(mcp.job_host("j-lab"), Some(Some("lab".into())));
+        assert_eq!(
+            lease_host(&mcp.leases, "j-lab", false),
+            Some(Some("lab".into()))
+        );
+    }
+
+    /// A TTL lease is forgotten some minutes after it ends, unless a renew
+    /// through MCP moved its end; a connection lease never ends this way
+    /// (#172).
+    #[test]
+    fn ttl_leases_are_forgotten_once_they_end() {
+        let ttl = |id: &str, end: &str| json!({ "lease": { "id": id, "holder": { "kind": "ttl" }, "expires_at": end } });
+        let leases = Mutex::new(Vec::new());
+        let gone = "2020-01-01T00:00:00Z";
+        let later = (Utc::now() + chrono::TimeDelta::hours(2)).to_rfc3339();
+        track_lease(&leases, "pool.get", &ttl("old", gone), Some("mini"));
+        track_lease(&leases, "pool.get", &ttl("new", &later), Some("mini"));
+        track_lease(
+            &leases,
+            "pool.get",
+            &leased("conn", "connection"),
+            Some("mini"),
+        );
+        // In its grace period: still the connection's.
+        let mut graced = leased("graced", "connection");
+        graced["lease"]["expires_at"] = json!(gone);
+        track_lease(&leases, "simulator.lease", &graced, None);
+        assert_eq!(lease_host(&leases, "old", false), None, "ended");
+        assert_eq!(lease_host(&leases, "new", false), Some(Some("mini".into())));
+        assert_eq!(
+            lease_host(&leases, "conn", false),
+            Some(Some("mini".into()))
+        );
+        assert_eq!(lease_host(&leases, "graced", true), Some(None));
+
+        // A renew that ended it at once (another host's lease of the same
+        // id is left alone), then one that gives it time again.
+        track_lease(
+            &leases,
+            "pool.renew",
+            &ttl("new", gone)["lease"],
+            Some("lab"),
+        );
+        assert_eq!(lease_host(&leases, "new", false), Some(Some("mini".into())));
+        track_lease(
+            &leases,
+            "pool.renew",
+            &ttl("new", gone)["lease"],
+            Some("mini"),
+        );
+        assert_eq!(lease_host(&leases, "new", false), None);
+        assert_eq!(held(&leases).len(), 2, "conn and graced");
+    }
+
+    /// Ended jobs are forgotten a day after they ended, and the oldest go
+    /// first past [`ENDED_MAX`]; running jobs stay (#172).
+    #[test]
+    fn ended_jobs_are_pruned() {
+        let now = Instant::now();
+        let job = |ended: Option<Instant>| PendingJob { host: None, ended };
+        let mut jobs = HashMap::new();
+        jobs.insert("running".to_owned(), job(None));
+        jobs.insert("ended".to_owned(), job(Some(now)));
+        prune(&mut jobs, now + ENDED_KEPT / 2);
+        assert_eq!(jobs.len(), 2);
+        prune(&mut jobs, now + ENDED_KEPT);
+        assert!(jobs.contains_key("running") && !jobs.contains_key("ended"));
+
+        for i in 0..ENDED_MAX + 5 {
+            let at = now + Duration::from_secs(i as u64);
+            jobs.insert(format!("j{i}"), job(Some(at)));
+        }
+        prune(&mut jobs, now + Duration::from_secs(3600));
+        assert_eq!(jobs.len(), ENDED_MAX + 1, "the running one and 200 ended");
+        assert!(jobs.contains_key("running"));
+        assert!(
+            !jobs.contains_key("j4") && jobs.contains_key("j5"),
+            "oldest first"
+        );
+    }
+
+    /// A job `command_run` leaves running is recorded with its host, and
+    /// noted as ended by its follower; it then stays until pruned (#172).
+    #[tokio::test]
+    async fn a_pending_job_is_noted_when_it_ends() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = jidr_daemon::testing::TestDaemon::start(tmp.path())
+            .await
+            .unwrap();
+        let client = Client::connect(&d.paths.endpoint(), "mcp").await.unwrap();
+        let mcp = JidrMcp::new(client, McpOptions::default());
+        let run = |args: Value| mcp.dispatch("command_run", args.as_object().cloned());
+        run(json!({ "command": "device.create", "params": { "name": "Bot", "image": "35" } }))
+            .await
+            .unwrap();
+        let gate = d.backend.gate_starts();
+        let r = run(
+            json!({ "command": "device.start", "params": { "device": "Bot" }, "timeout_s": 1 }),
+        )
+        .await
+        .unwrap();
+        let v = r.structured_content.unwrap();
+        assert_eq!(v["pending"], true, "{v}");
+        let job = v["job"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(mcp.job_host(&job), Some(None), "this machine's");
+
+        assert!(pending(&mcp.jobs)[&job].ended.is_none());
+
+        gate.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while pending(&mcp.jobs)[&job].ended.is_none() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the job noted as ended");
+        assert_eq!(mcp.job_host(&job), Some(None), "still routed");
     }
 
     #[test]
