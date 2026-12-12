@@ -101,9 +101,8 @@ pub struct JidrMcp {
     /// connection leases on a remote host are renewed after its client
     /// reconnects (D53).
     leases: Held,
-    /// Commands each remote server is known to have, for every device tool;
-    /// `None` is this machine (or X).
-    checked: Mutex<HashMap<Option<String>, device::Checked>>,
+    /// Commands each remote server is known to have, for every device tool.
+    checked: Checks,
     /// The saved host of each job `command_run` left running there, by job
     /// id, for `jobs_cancel {job}` (D58).
     jobs: Mutex<HashMap<String, String>>,
@@ -133,6 +132,20 @@ struct HeldLease {
 /// The leases this session holds, on every host.
 type Held = Arc<Mutex<Vec<HeldLease>>>;
 
+/// The commands each host's server is known to have, by host (X under
+/// `--host X`; `None` is this machine). A host's entry is forgotten when its
+/// client reconnects or is dropped (it is re-pointed or removed), since the
+/// server there may run another release (#171).
+type Checks = Arc<Mutex<HashMap<Option<String>, device::Checked>>>;
+
+/// Forgets what `host`'s server was known to have.
+fn forget_checks(checked: &Checks, host: Option<&str>) {
+    checked
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&host.map(str::to_owned));
+}
+
 impl HeldLease {
     fn renew_command(&self) -> &'static str {
         if self.simulator {
@@ -154,10 +167,11 @@ const RENEW_GIVE_UP: Duration = Duration::from_secs(120);
 const RENEW_PAUSE_START: Duration = Duration::from_millis(300);
 const RENEW_PAUSE_MAX: Duration = Duration::from_secs(5);
 
-/// Renews `host`'s leases each time `client` reconnects, until the client is
-/// gone. Holds only a [`Weak`] reference: a dropped client ends its `ssh`.
-/// A local connection never reconnects: nothing to watch.
-fn watch_reconnects(client: &Arc<Client>, host: Option<String>, leases: Held) {
+/// Renews `host`'s leases each time `client` reconnects, and forgets what its
+/// server was known to have, until the client is gone. Holds only a [`Weak`]
+/// reference: a dropped client ends its `ssh`. A local connection never
+/// reconnects: nothing to watch.
+fn watch_reconnects(client: &Arc<Client>, host: Option<String>, leases: Held, checked: Checks) {
     if !client.is_remote() {
         return;
     }
@@ -167,6 +181,7 @@ fn watch_reconnects(client: &Arc<Client>, host: Option<String>, leases: Held) {
                 Arc::downgrade(client),
                 client.subscribe_reconnects(),
                 leases,
+                checked,
                 host,
             ));
         }
@@ -179,12 +194,15 @@ async fn renew_after_reconnects(
     client: Weak<Client>,
     mut reconnects: tokio::sync::watch::Receiver<u64>,
     leases: Held,
+    checked: Checks,
     host: Option<String>,
 ) {
     while reconnects.changed().await.is_ok() {
         let Some(client) = client.upgrade() else {
             return;
         };
+        // The server may have been replaced by another release meanwhile.
+        forget_checks(&checked, host.as_deref());
         renew_leases(&client, &leases, host.as_deref()).await;
     }
 }
@@ -716,21 +734,25 @@ impl JidrMcp {
     /// Serves `targets`: this machine and the saved hosts, or only X.
     pub fn with_targets(mut targets: Targets, opts: McpOptions) -> Self {
         let leases = Held::default();
+        let checked = Checks::default();
         // One watcher per remote client: home's now (X under `--host X`, or
         // `single`'s remote client), each saved host's at its first connect.
         if let Some(client) = targets.home() {
             let home = targets.home_host().map(str::to_owned);
-            watch_reconnects(&client, home, leases.clone());
+            watch_reconnects(&client, home, leases.clone(), checked.clone());
         }
-        let held = leases.clone();
+        let (held, checks) = (leases.clone(), checked.clone());
         targets.on_connect(Box::new(move |host, client| {
-            watch_reconnects(client, Some(host.to_owned()), held.clone());
+            watch_reconnects(client, Some(host.to_owned()), held.clone(), checks.clone());
         }));
+        // A re-pointed or removed host's next client reaches another server.
+        let checks = checked.clone();
+        targets.on_drop(Box::new(move |host| forget_checks(&checks, Some(host))));
         Self {
             targets: Arc::new(targets),
             opts,
             leases,
-            checked: Mutex::default(),
+            checked,
             jobs: Mutex::default(),
         }
     }
@@ -739,14 +761,14 @@ impl JidrMcp {
     /// known to have.
     async fn on(&self, host: Option<&str>) -> JidrResult<On> {
         let client = self.targets.client(host).await?;
+        let host = host.or(self.targets.home_host()).map(str::to_owned);
         let checked = self
             .checked
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .entry(host.map(str::to_owned))
+            .entry(host.clone())
             .or_default()
             .clone();
-        let host = host.or(self.targets.home_host()).map(str::to_owned);
         Ok(On {
             client,
             checked,
@@ -1828,6 +1850,45 @@ impl ServerHandler for JidrMcp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A saved host re-pointed in `hosts.json` loses what its old server
+    /// was known to have; the other hosts keep theirs (#171).
+    #[test]
+    fn a_dropped_host_forgets_its_known_commands() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = jidr_core::JidrPaths::under(tmp.path());
+        let mut saved = jidr_client::hosts::Hosts::default();
+        saved.add("mini", "ssh://me@mini.test").unwrap();
+        saved.add("lab", "ssh://me@lab.test").unwrap();
+        saved.save(&paths).unwrap();
+        let targets = Targets::saved_only(paths.clone(), None);
+        targets.open_cell("mini");
+        targets.open_cell("lab");
+        let mcp = JidrMcp::with_targets(targets, McpOptions::default());
+        let knows = |host: &str| {
+            mcp.checked
+                .lock()
+                .unwrap()
+                .get(&Some(host.to_owned()))
+                .is_some_and(|c| c.lock().unwrap().contains("input.tap"))
+        };
+        for host in ["mini", "lab"] {
+            let checked = device::Checked::default();
+            checked.lock().unwrap().insert("input.tap");
+            mcp.checked
+                .lock()
+                .unwrap()
+                .insert(Some(host.to_owned()), checked);
+        }
+        assert!(knows("mini") && knows("lab"));
+
+        saved.remove("mini").unwrap();
+        saved.add("mini", "ssh://me@older.test").unwrap();
+        saved.save(&paths).unwrap();
+        mcp.targets.served().unwrap();
+        assert!(!knows("mini"), "re-pointed: checked again");
+        assert!(knows("lab"));
+    }
 
     #[test]
     fn udids_route_to_simulators() {
