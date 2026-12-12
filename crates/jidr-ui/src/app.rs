@@ -1211,6 +1211,70 @@ pub(crate) mod tests {
         assert!(!app.get_save_open());
     }
 
+    fn type_text(app: &AppWindow, text: &str) {
+        for c in text.chars() {
+            let t: slint::SharedString = c.to_string().into();
+            app.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: t.clone() });
+            app.window()
+                .dispatch_event(WindowEvent::KeyReleased { text: t });
+        }
+    }
+
+    /// Regression (#164, diagnosed by Muhammad Aris): every keystroke in a
+    /// GPS coordinate field set `widgets`, which rebuilt the fields, so the
+    /// field lost the focus after one character.
+    #[test]
+    fn a_gps_field_keeps_the_focus_while_typing_and_follows_new_values() {
+        crate::offscreen::init().unwrap();
+        let app = crate::goldens::device_tab(crate::goldens::Variant::Dark, 0).unwrap();
+        app.set_player_panel_tab(1);
+        app.show().unwrap();
+        crate::offscreen::render(app.window(), 1440, 900).unwrap();
+        // Each edit is stored in `widgets`, as `widgets::gps_action` does.
+        let edits = Rc::new(RefCell::new(Vec::new()));
+        let (e, weak) = (edits.clone(), app.as_weak());
+        app.on_widget_action(move |action, value| {
+            e.borrow_mut().push((action.to_string(), value.to_string()));
+            let Some(app) = weak.upgrade() else { return };
+            let mut vm = app.get_widgets();
+            if action == "gps.lat" {
+                vm.gps_lat = value;
+            }
+            app.set_widgets(vm);
+        });
+
+        // Latitude, the first field under the map.
+        let at = slint::LogicalPosition::new(1190.0, 316.0);
+        let button = PointerEventButton::Left;
+        let w = app.window();
+        w.dispatch_event(WindowEvent::PointerPressed {
+            position: at,
+            button,
+        });
+        w.dispatch_event(WindowEvent::PointerReleased {
+            position: at,
+            button,
+        });
+        for c in ["3", ".", "8"] {
+            type_text(&app, c);
+            crate::offscreen::render(app.window(), 1440, 900).unwrap();
+        }
+        let lat = |v: &str| ("gps.lat".to_string(), v.to_string());
+        assert_eq!(*edits.borrow(), [lat("3"), lat("3."), lat("3.8")]);
+
+        // A map click sets the value from elsewhere: the field shows it.
+        let mut vm = app.get_widgets();
+        vm.gps_lat = "32.8954".into();
+        app.set_widgets(vm);
+        crate::offscreen::render(app.window(), 1440, 900).unwrap();
+        edits.borrow_mut().clear();
+        // The "1" lands wherever the cursor was, in the new value.
+        type_text(&app, "1");
+        let typed = edits.borrow().first().map(|e| e.1.replacen('1', "", 1));
+        assert_eq!(typed.as_deref(), Some("32.8954"));
+    }
+
     #[test]
     fn cmd_shortcuts_fire_from_the_window() {
         // Regression: shortcuts checked `modifiers.meta`, which is ⌃ on macOS,
