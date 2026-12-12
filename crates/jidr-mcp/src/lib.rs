@@ -21,10 +21,12 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use jidr_client::Client;
+use jidr_client::files::Prepared;
 use jidr_client::placement::{self, Candidate, Want};
 use jidr_core::provider::CommandSpec;
 use jidr_core::{
-    ConnectInfo, Device, ErrorCode, JidrError, JidrResult, PhoneConnectInfo, SimConnectInfo,
+    ConnectInfo, Device, ErrorCode, JidrError, JidrResult, Job, JobState, PhoneConnectInfo,
+    SimConnectInfo,
 };
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
@@ -68,6 +70,11 @@ const EXPIRY_SLACK_S: i64 = 300;
 const FOLLOW_WAIT: Duration = Duration::from_secs(10);
 /// The pause before a follower asks again after its host's link broke.
 const FOLLOW_RETRY: Duration = Duration::from_secs(1);
+/// The longest `jobs.wait` of `command_run` and `jobs_wait` between checks
+/// of their deadline.
+const FOLLOW_STEP: Duration = Duration::from_secs(5);
+/// What a pending job's answer says to do next.
+const PENDING_NOTE: &str = "still running: jobs_wait waits for it (and fetches the files it writes), jobs_list shows it, jobs_cancel cancels it";
 /// How long an ended job stays recorded, so `jobs_cancel {job}` still finds
 /// its host: as long as a server keeps the files of a job (#172).
 const ENDED_KEPT: Duration = Duration::from_secs(24 * 3600);
@@ -95,6 +102,17 @@ const DEVICE_TOOLS: &[&str] = &[
 pub struct McpOptions {
     /// Allow destructive commands on devices the agent doesn't own (D5).
     pub allow_destructive: bool,
+}
+
+/// How [`follow`] left a job.
+enum Followed {
+    /// It ended: succeeded, failed or cancelled.
+    Ended(Job),
+    /// Still running at the deadline: the job as last seen (its id alone
+    /// when the link was down then).
+    Running(Value),
+    /// The link broke and did not come back.
+    Lost(JidrError),
 }
 
 /// How `command_run` left a command.
@@ -201,13 +219,21 @@ struct PendingJob {
     /// The saved host it runs on (X under `--host X`); `None` is this
     /// machine.
     host: Option<String>,
-    /// When its follower saw it end: it is forgotten [`ENDED_KEPT`] later,
-    /// or sooner when more than [`ENDED_MAX`] have ended ([`prune`]).
+    /// Its client's reconnect count when the command was sent: a lease the
+    /// job takes is moved to the current connection when it is recorded
+    /// after a reconnect (#183).
+    reconnects: u64,
+    /// Its files on the server: the `in` copies, deleted when it ends, and
+    /// the `out` files `jobs_wait` fetches; taken out once settled.
+    files: Prepared,
+    /// When it was seen to end: it is forgotten [`ENDED_KEPT`] later (its
+    /// server's expiry has removed its files by then), or sooner when more
+    /// than [`ENDED_MAX`] have ended ([`prune`]).
     ended: Option<Instant>,
 }
 
 /// The jobs `command_run` left running, by id, each with a follower task
-/// that notes when it ends ([`follow_job`], #172).
+/// that settles it when it ends ([`follow_job`], #172, #183).
 type Pending = Arc<Mutex<HashMap<String, PendingJob>>>;
 
 fn pending(
@@ -235,11 +261,13 @@ fn prune(jobs: &mut HashMap<String, PendingJob>, now: Instant) {
     }
 }
 
-/// Follows job `job` on `client` until it ends, then notes that
-/// ([`PendingJob::ended`]). A job its server no longer knows, or whose
-/// client is gone (its host was re-pointed or removed), is forgotten. Holds
-/// the client only while asking, so a dropped host's `ssh` ends.
-async fn follow_job(client: Weak<Client>, job: uuid::Uuid, jobs: Pending) {
+/// Follows job `job` on `client` until it ends, then settles it
+/// ([`settle`]): a lease it took is recorded, and its `in` copies are
+/// deleted, as are its outputs when it failed (those of a job that
+/// succeeded stay for `jobs_wait`). A job its server no longer knows, or
+/// whose client is gone (its host was re-pointed or removed), is forgotten.
+/// Holds the client only while asking, so a dropped host's `ssh` ends.
+async fn follow_job(client: Weak<Client>, job: uuid::Uuid, jobs: Pending, leases: Held) {
     let id = job.to_string();
     loop {
         let Some(c) = client.upgrade() else {
@@ -247,11 +275,9 @@ async fn follow_job(client: Weak<Client>, job: uuid::Uuid, jobs: Pending) {
         };
         match c.wait_job(job, Some(FOLLOW_WAIT)).await {
             Ok(j) if j.state.is_terminal() => {
-                let mut jobs = pending(&jobs);
-                if let Some(entry) = jobs.get_mut(&id) {
-                    entry.ended.get_or_insert_with(Instant::now);
+                if let Some(files) = settle(&jobs, &leases, &c, &j, false) {
+                    files.discard(&c).await;
                 }
-                prune(&mut jobs, Instant::now());
                 return;
             }
             Ok(_) => {}
@@ -266,6 +292,115 @@ async fn follow_job(client: Weak<Client>, job: uuid::Uuid, jobs: Pending) {
         }
     }
     pending(&jobs).remove(&id);
+}
+
+/// Settles ended job `job`: the first to see it end (its follower or
+/// `jobs_wait`) records a lease it took ([`record_lease`]). Returns its
+/// files for the caller to fetch or delete (none left once taken); with
+/// `take` false, the outputs of a job that succeeded stay for `jobs_wait`
+/// instead (#183). `None` when MCP didn't leave it running.
+fn settle(
+    jobs: &Pending,
+    leases: &Held,
+    client: &Arc<Client>,
+    job: &Job,
+    take: bool,
+) -> Option<Prepared> {
+    let id = job.id.to_string();
+    let (record, files) = {
+        let mut map = pending(jobs);
+        let entry = map.get_mut(&id)?;
+        let record = entry
+            .ended
+            .is_none()
+            .then(|| (entry.host.clone(), entry.reconnects));
+        entry.ended.get_or_insert_with(Instant::now);
+        let keep = !take && job.state == JobState::Succeeded && entry.files.has_outputs();
+        let files = (!keep).then(|| std::mem::take(&mut entry.files));
+        prune(&mut map, Instant::now());
+        (record, files)
+    };
+    if let (Some((host, reconnects)), JobState::Succeeded, Some(result)) =
+        (record, job.state, &job.result)
+    {
+        let reconnected = *client.subscribe_reconnects().borrow() != reconnects;
+        record_lease(
+            client,
+            leases,
+            &job.kind,
+            result,
+            host.as_deref(),
+            reconnected,
+        );
+    }
+    files
+}
+
+/// Records the lease `command` returned on `host` (or forgets the one it
+/// ended there). A connection lease taken before the link came back
+/// (`reconnected`) is moved to the new connection now: the watcher renewed
+/// the host's leases at the reconnect, before this one was recorded, so it
+/// may still be bound to the old connection, which the server reaps after
+/// its grace period.
+fn record_lease(
+    client: &Arc<Client>,
+    leases: &Held,
+    command: &str,
+    result: &Value,
+    host: Option<&str>,
+    reconnected: bool,
+) {
+    let recorded = track_lease(leases, command, result, host);
+    if let Some(lease) = recorded.filter(|l| l.connection && reconnected) {
+        let (client, leases) = (client.clone(), leases.clone());
+        tokio::spawn(async move { renew_lease(&client, &leases, &lease).await });
+    }
+}
+
+/// Follows `job` on `client` until it ends or `deadline` passes, through a
+/// dropped link: it waits for the reconnect and asks for the same job again,
+/// like `Client::run`.
+async fn follow(client: &Client, job: uuid::Uuid, deadline: Instant) -> JidrResult<Followed> {
+    loop {
+        let step = deadline
+            .saturating_duration_since(Instant::now())
+            .min(FOLLOW_STEP);
+        let j = match client.wait_job(job, Some(step)).await {
+            Ok(j) => j,
+            // A remote link broke: the job runs on.
+            Err(e) if jidr_client::is_lost(&e) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(left, client.wait_connected()).await {
+                    Ok(Ok(())) => continue,
+                    Ok(Err(e)) => return Ok(Followed::Lost(e)),
+                    Err(_) => return Ok(Followed::Running(json!(job))),
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        if j.state.is_terminal() {
+            return Ok(Followed::Ended(j));
+        }
+        if Instant::now() >= deadline {
+            return Ok(Followed::Running(json!(j)));
+        }
+    }
+}
+
+/// An ended job's result, or its error.
+fn outcome(j: Job) -> JidrResult<Value> {
+    match j.state {
+        JobState::Succeeded => Ok(j.result.unwrap_or(Value::Null)),
+        JobState::Cancelled => Err(jidr_core::cancel::cancelled()),
+        _ => Err(j
+            .error
+            .unwrap_or_else(|| JidrError::unexpected(format!("{} failed", j.kind)))),
+    }
+}
+
+/// The answer for a job still running: `job` as last seen.
+fn pending_answer(job: Value) -> Value {
+    json!({ "job": job, "pending": true, "note": PENDING_NOTE })
 }
 
 /// Forgets what MCP knew about saved host `host` once its client is dropped
@@ -523,6 +658,20 @@ struct JobArgs {
     /// (default: the host command_run started it on, else this machine).
     #[serde(default)]
     host: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct JobWaitArgs {
+    /// Job id, from a command_run that returned `pending`.
+    job: String,
+    /// The job's host: a saved host's name or `"local"` for this machine
+    /// (default: the host command_run started it on, else this machine).
+    #[serde(default)]
+    host: Option<String>,
+    /// Seconds to wait for it to end (default 900); 0 only checks it.
+    #[serde(default)]
+    timeout_s: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -958,21 +1107,84 @@ impl JidrMcp {
         pending(&self.jobs).get(job).map(|j| j.host.clone())
     }
 
-    /// Records job `job`, which `command_run` left running on `on`'s host,
-    /// and follows it until it ends ([`follow_job`]).
-    fn remember_job(&self, job: uuid::Uuid, on: &On) {
+    /// Records job `job`, which `command_run` left running on `on`'s host
+    /// with `files` on the server, and follows it until it ends
+    /// ([`follow_job`]). `reconnects` is the client's reconnect count when
+    /// the command was sent.
+    fn remember_job(&self, job: uuid::Uuid, on: &On, files: Prepared, reconnects: u64) {
         let mut jobs = pending(&self.jobs);
         prune(&mut jobs, Instant::now());
         jobs.insert(
             job.to_string(),
             PendingJob {
                 host: on.host.clone(),
+                reconnects,
+                files,
                 ended: None,
             },
         );
         drop(jobs);
-        let follow = follow_job(Arc::downgrade(&on.client), job, self.jobs.clone());
+        let follow = follow_job(
+            Arc::downgrade(&on.client),
+            job,
+            self.jobs.clone(),
+            self.leases.clone(),
+        );
         tokio::spawn(follow);
+    }
+
+    /// `jobs_wait`: follows `job` on its host (`host`, else the one
+    /// `command_run` left it running on, else home) for up to `timeout_s`,
+    /// then answers as `command_run` would have: once it succeeded, its
+    /// result, with the `out` files it wrote fetched and a lease it took
+    /// recorded (and placed, for `pool.get` and `simulator.lease`); once it
+    /// failed, its error; while it runs, `{job, pending, host}` (#183).
+    async fn jobs_wait(&self, a: JobWaitArgs) -> JidrResult<Value> {
+        let id = uuid::Uuid::parse_str(&a.job)
+            .map_err(|_| JidrError::usage(format!("{} is not a job id", a.job)))?;
+        let host = match (&a.host, self.job_host(&a.job)) {
+            (None, Some(recorded)) => recorded,
+            _ => self.targets.host_param(a.host.as_deref())?,
+        };
+        async {
+            let on = self.on(host.as_deref()).await?;
+            let deadline =
+                Instant::now() + Duration::from_secs(a.timeout_s.unwrap_or(DEFAULT_RUN_TIMEOUT_S));
+            let j = match follow(&on.client, id, deadline).await {
+                Ok(Followed::Ended(j)) => j,
+                Ok(Followed::Running(j)) => {
+                    let mut v = pending_answer(j);
+                    v["host"] = json!(on.host);
+                    return Ok(v);
+                }
+                Ok(Followed::Lost(e)) => return Err(e),
+                Err(e) => {
+                    // The server doesn't know the job (any more).
+                    if e.code == ErrorCode::NotFound {
+                        pending(&self.jobs).remove(&a.job);
+                    }
+                    return Err(e);
+                }
+            };
+            let files = settle(&self.jobs, &self.leases, &on.client, &j, true);
+            let kind = j.kind.clone();
+            let v = match (outcome(j), files) {
+                (Ok(v), Some(files)) => files.finish(&on.client, v).await?,
+                (Ok(v), None) => v,
+                (Err(e), Some(files)) => {
+                    files.discard(&on.client).await;
+                    return Err(e);
+                }
+                (Err(e), None) => return Err(e),
+            };
+            Ok(match kind.as_str() {
+                "pool.get" => placed(v, on.host.as_deref(), "/device/name"),
+                "simulator.lease" => placed(v, on.host.as_deref(), "/udid"),
+                _ => v,
+            })
+        }
+        .await
+        .map_err(|e| from_host(host.as_deref(), e))
     }
 
     /// `host`'s jobs (`None`: this machine), each carrying its `host`,
@@ -1366,6 +1578,15 @@ impl JidrMcp {
                 "Long-running operations (boots, installs) and their progress, each with its host: on this machine and every saved host already connected, or only `host`.",
                 read_only(),
             ),
+            tool::<JobWaitArgs>(
+                "jobs_wait",
+                "Wait for a job that command_run returned as pending, on the host it runs on, up to timeout_s (0: just check it). Returns what command_run would have: the result once it succeeds (files the command wrote fetched to your paths, a pool.get or simulator.lease lease recorded, with its device_ref), its error once it fails, or the job again while it runs.",
+                ToolAnnotations::new()
+                    .read_only(false)
+                    .destructive(false)
+                    .idempotent(true)
+                    .open_world(false),
+            ),
             tool::<JobArgs>(
                 "jobs_cancel",
                 "Cancel a running job; the device stays as it was before.",
@@ -1576,28 +1797,21 @@ impl JidrMcp {
         let before = *reconnects.borrow();
         match Self::run_command(client, &spec.id, prepared.params().clone(), args.timeout_s).await {
             Ok(Ran::Done(v)) => {
-                let recorded = track_lease(&self.leases, &spec.id, &v, on.host.as_deref());
                 let reconnected = *reconnects.borrow() != before;
-                // The link came back while the job ran: the watcher renewed
-                // this host's leases before this one was recorded, so it may
-                // still be bound to the old connection, which the server
-                // reaps after its grace period. Moved to the new one now.
-                if let Some(lease) = recorded.filter(|l| l.connection && reconnected) {
-                    let (client, leases) = (on.client.clone(), self.leases.clone());
-                    tokio::spawn(async move { renew_lease(&client, &leases, &lease).await });
-                }
+                let host = on.host.as_deref();
+                record_lease(&on.client, &self.leases, &spec.id, &v, host, reconnected);
                 prepared.finish(client, v).await
             }
-            // The job still uses its files, so they stay. Nothing removes
-            // them now: the server's 24 h expiry does, and an `out` file is
-            // not fetched (it is on the server meanwhile).
+            // The job still uses its files, so they stay, with the job, until
+            // it ends: its follower then deletes the `in` copies, and
+            // `jobs_wait` fetches the `out` files.
             Ok(Ran::Pending(job, mut v)) => {
                 let outputs = prepared.server_outputs();
                 if !outputs.is_empty() {
                     v["output_on_server"] = json!(outputs);
                 }
                 v["host"] = json!(on.host);
-                self.remember_job(job, on);
+                self.remember_job(job, on, prepared, before);
                 Ok(v)
             }
             Ok(Ran::Lost(e)) => Err(e),
@@ -1621,40 +1835,10 @@ impl JidrMcp {
         };
         let deadline =
             Instant::now() + Duration::from_secs(timeout_s.unwrap_or(DEFAULT_RUN_TIMEOUT_S));
-        let pending = |j: Value| {
-            Ran::Pending(
-                job,
-                json!({ "job": j, "pending": true, "note": "still running; check jobs_list or cancel with jobs_cancel" }),
-            )
-        };
-        loop {
-            let j = match client.wait_job(job, Some(Duration::from_secs(5))).await {
-                Ok(j) => j,
-                // A remote link broke: the job runs on. Follow it again with
-                // `jobs.wait` once the link is back, like `Client::run`.
-                Err(e) if jidr_client::is_lost(&e) => {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    match tokio::time::timeout(left, client.wait_connected()).await {
-                        Ok(Ok(())) => continue,
-                        Ok(Err(e)) => return Ok(Ran::Lost(e)),
-                        Err(_) => return Ok(pending(json!(job))),
-                    }
-                }
-                Err(e) => return Err(e),
-            };
-            match j.state {
-                jidr_core::JobState::Succeeded => {
-                    return Ok(Ran::Done(j.result.unwrap_or(Value::Null)));
-                }
-                jidr_core::JobState::Failed => {
-                    return Err(j
-                        .error
-                        .unwrap_or_else(|| JidrError::unexpected(format!("{command} failed"))));
-                }
-                jidr_core::JobState::Cancelled => return Err(jidr_core::cancel::cancelled()),
-                _ if Instant::now() >= deadline => return Ok(pending(json!(j))),
-                _ => {}
-            }
+        match follow(client, job, deadline).await? {
+            Followed::Ended(j) => outcome(j).map(Ran::Done),
+            Followed::Running(j) => Ok(Ran::Pending(job, pending_answer(j))),
+            Followed::Lost(e) => Ok(Ran::Lost(e)),
         }
     }
 
@@ -1775,6 +1959,7 @@ impl JidrMcp {
                 ))
             }
             "jobs_list" => Ok(ok_json(self.jobs_list(parse(args)?).await?)),
+            "jobs_wait" => Ok(ok_json(self.jobs_wait(parse(args)?).await?)),
             "jobs_cancel" => {
                 let a: JobArgs = parse(args)?;
                 // `host`, else where command_run left the job, else home.
@@ -2034,6 +2219,8 @@ mod tests {
                 job.into(),
                 PendingJob {
                     host: Some(host.into()),
+                    reconnects: 0,
+                    files: Prepared::default(),
                     ended: None,
                 },
             );
@@ -2114,7 +2301,12 @@ mod tests {
     #[test]
     fn ended_jobs_are_pruned() {
         let now = Instant::now();
-        let job = |ended: Option<Instant>| PendingJob { host: None, ended };
+        let job = |ended: Option<Instant>| PendingJob {
+            host: None,
+            reconnects: 0,
+            files: Prepared::default(),
+            ended,
+        };
         let mut jobs = HashMap::new();
         jobs.insert("running".to_owned(), job(None));
         jobs.insert("ended".to_owned(), job(Some(now)));
