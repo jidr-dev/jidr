@@ -289,6 +289,39 @@ async fn server_commands_need_allow_destructive() {
     d.stop().await;
 }
 
+/// A phone is never agent-owned: an agent's own device named like the phone's
+/// model doesn't open `physical.shell`, which picks a phone by that name.
+#[tokio::test]
+async fn an_agents_device_named_like_a_phone_does_not_open_its_shell() {
+    let (_t, d, _human, mcp) = setup(McpOptions::default()).await;
+    phone_adb(&d.studio.join("platform-tools"), Vec::new());
+    mcp.ok(
+        "command_run",
+        json!({ "command": "device.create", "params": { "name": "Pixel 8", "image": "35" } }),
+    )
+    .await;
+    // The name does select the phone.
+    let phone = mcp
+        .ok(
+            "command_run",
+            json!({ "command": "physical.connect_info", "params": { "device": "Pixel 8" } }),
+        )
+        .await;
+    assert_eq!(phone["serial"], "R5CT1234ABC", "{phone}");
+
+    let e = mcp
+        .err(
+            "command_run",
+            json!({
+                "command": "physical.shell",
+                "params": { "device": "Pixel 8", "command": "id" },
+            }),
+        )
+        .await;
+    assert_eq!(e["data"]["policy"], "D5", "{e}");
+    d.stop().await;
+}
+
 /// The MCPB bundle's manifest (packaging/mcp/manifest.json) lists the tools
 /// for Claude Desktop and the registries; it must match what the server serves.
 #[test]

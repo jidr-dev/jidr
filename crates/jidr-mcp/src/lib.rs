@@ -1722,7 +1722,8 @@ impl JidrMcp {
 
     /// D5: destructive commands need `--allow-destructive` or an agent-owned
     /// device, asked of the host the call goes to; `server.*` (the TLS
-    /// listener and pairing, D57) always needs `--allow-destructive`.
+    /// listener and pairing, D57) and destructive `physical.*` commands (a
+    /// phone is never agent-owned) always need `--allow-destructive`.
     async fn check_policy(
         &self,
         client: &Client,
@@ -1740,9 +1741,17 @@ impl JidrMcp {
             ))
             .with_data(json!({ "policy": "D5", "command": spec.id })));
         }
+        // `device` names a phone here, by serial or model: a Jidr device of
+        // the same name says nothing about who owns the phone.
+        if spec.id.starts_with("physical.") {
+            return Err(JidrError::usage(format!(
+                "{} is destructive and a phone is never agent-owned; ask the user to run it, or to start `jidr mcp --allow-destructive`",
+                spec.id
+            ))
+            .with_data(json!({ "policy": "D5", "command": spec.id })));
+        }
         let selector = params.get("device").and_then(Value::as_str);
-        // A phone (no Jidr device) is never agent-owned; a simulator is when
-        // an agent created or leased it (D50).
+        // A simulator is agent-owned when an agent created or leased it (D50).
         if let Some(sel) = selector {
             let owned = if spec.id.starts_with("simulator.") {
                 client
