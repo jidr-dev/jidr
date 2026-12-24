@@ -39,6 +39,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+pub use magisk::pins::MagiskPin;
 pub use verify::Verification;
 
 /// Shown in `root.status` and `root.set` results so the UI and CLI agree.
@@ -54,12 +55,16 @@ pub struct RootProvider {
     /// How long a Full-root setup waits for the granted shell `su` to answer
     /// before it cold-boots once more.
     su_settle: Duration,
+    /// The releases the boot hook knows as pinned, the one to update to
+    /// first; `None`: `assets/magisk-pins.toml` (tests replace it).
+    pins: Option<Vec<MagiskPin>>,
 }
 
 impl Default for RootProvider {
     fn default() -> Self {
         Self {
             su_settle: magisk::SU_SETTLE,
+            pins: None,
         }
     }
 }
@@ -67,7 +72,19 @@ impl Default for RootProvider {
 impl RootProvider {
     /// A provider that gives the shell `su` `su_settle` to answer (tests).
     pub fn with_su_settle(su_settle: Duration) -> Self {
-        Self { su_settle }
+        Self {
+            su_settle,
+            ..Self::default()
+        }
+    }
+
+    /// A provider whose boot hook takes `pins` as the pinned releases
+    /// (tests: no offline test has the real one).
+    pub fn with_pins(pins: Vec<MagiskPin>) -> Self {
+        Self {
+            pins: Some(pins),
+            ..Self::default()
+        }
     }
 }
 
@@ -242,7 +259,13 @@ impl CommandProvider for RootProvider {
                 adb_mode::apply(ctx, device, RootMode::Adb).await?;
                 writable::on_booted(ctx, device).await
             }
-            RootMode::Magisk => magisk::on_booted(ctx, device).await,
+            RootMode::Magisk => {
+                let pins = match &self.pins {
+                    Some(pins) => pins.clone(),
+                    None => magisk::pins::pins().unwrap_or_default(),
+                };
+                magisk::on_booted(ctx, device, &pins).await
+            }
             RootMode::None => Ok(()),
         }
     }
@@ -253,13 +276,20 @@ fn to_value<T: serde::Serialize>(v: T) -> JidrResult<Value> {
 }
 
 fn status(device: &Device) -> Value {
-    json!({
+    let mut status = json!({
         "device": device.id,
         "name": device.name,
         "root": device.root,
         "adb_root_allowed": device.image.allows_adb_root(),
         "play_integrity": PLAY_INTEGRITY_NOTICE,
-    })
+    });
+    if device.root.mode == RootMode::Magisk && device.root.health != RootHealth::Ok {
+        status["note"] = json!(format!(
+            "Full root isn't verified (a data reset removes Magisk's setup): run `jidr root set {:?} magisk` again",
+            device.name
+        ));
+    }
+    status
 }
 
 fn is_running(device: &Device) -> bool {
@@ -376,6 +406,14 @@ async fn auto_grant(ctx: &CallCtx, p: AutoGrantParams) -> JidrResult<Value> {
         )));
     }
     let enabled = p.enabled;
+    // Applying it takes `adb root`: refused before it is stored.
+    let can_apply = device.image.allows_adb_root();
+    if enabled && !can_apply {
+        return Err(JidrError::usage(format!(
+            "{} images don't allow adb root, which auto-grant needs",
+            device.image.tag
+        )));
+    }
     let device = ctx
         .daemon
         .update_device(
@@ -392,8 +430,11 @@ async fn auto_grant(ctx: &CallCtx, p: AutoGrantParams) -> JidrResult<Value> {
             "applied": "next_boot",
         }));
     }
-    let adb = verify::device_adb(ctx, &device).await?;
-    magisk::auto_grant::apply(&adb, enabled).await?;
+    // Turning it off where it can't be applied leaves nothing to undo.
+    if can_apply {
+        let adb = verify::device_adb(ctx, &device).await?;
+        magisk::auto_grant::apply(&adb, enabled).await?;
+    }
     Ok(json!({
         "device": device.id,
         "auto_grant_all": enabled,
