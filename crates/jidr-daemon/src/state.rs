@@ -74,7 +74,7 @@ pub struct State {
     /// Footprint samples of running devices (D42 cost model).
     footprints: Mutex<HashMap<Uuid, Footprint>>,
     /// Serialises budget admission so parallel starts can't both slip in.
-    budget_gate: Mutex<()>,
+    pub(crate) budget_gate: Mutex<()>,
     /// When each running device last saw activity (auto-hibernate).
     pub(crate) activity: Mutex<HashMap<Uuid, std::time::Instant>>,
     /// Open `stream.open` streams per device: auto-hibernate treats one as
@@ -259,6 +259,9 @@ impl State {
                 "{} is a base (read-only); lease a clone of it with pool.get",
                 d.name
             )));
+        }
+        if !force {
+            self.list_simulators_for_budget().await;
         }
         self.admit(id, force)?;
         let r = self.start_device(id, cold_boot, cancel).await;
