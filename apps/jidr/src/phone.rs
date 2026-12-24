@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::cli::PhoneCmd;
 use crate::output::{self, Out};
-use crate::{exec, record, term};
+use crate::{exec, log_ended, log_events, record, term};
 
 pub async fn run(c: &Client, out: Out, cmd: PhoneCmd) -> JidrResult<()> {
     match cmd {
@@ -108,25 +108,25 @@ pub async fn run(c: &Client, out: Out, cmd: PhoneCmd) -> JidrResult<()> {
             follow: true,
         } => {
             let _ = lines;
-            let mut rx = c.events();
-            c.call(
-                "logcat.follow",
-                json!({ "device": phone, "filter": filter }),
-            )
-            .await?;
+            let mut rx = log_events(c);
+            let follow = json!({ "device": phone, "filter": filter });
+            let id = c.call("logcat.follow", follow).await?["following"].clone();
             loop {
                 tokio::select! {
                     _ = tokio::signal::ctrl_c() => break,
                     ev = rx.recv() => match ev {
-                        Ok(ev) if ev.topic == "logcat" => {
+                        Some(ev) if ev.topic == "logcat" => {
                             if out.json {
                                 println!("{}", json!({ "jidr_json": output::JSON_VERSION, "ok": true, "event": ev.data }));
                             } else {
                                 println!("{}", ev.data["line"].as_str().unwrap_or_default());
                             }
                         }
-                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                        Err(_) => break,
+                        Some(ev) if ev.topic == "logcat.end" && ev.data["device"] == id => {
+                            return log_ended(&phone, &ev.data);
+                        }
+                        Some(_) => {}
+                        None => break,
                     }
                 }
             }
