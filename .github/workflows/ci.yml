@@ -304,7 +304,10 @@ jobs:
     # The arm64 run happens on an Apple Silicon Mac via `cargo xtask e2e-mac` before release.
     # Skipped when only docs/site/Markdown change, like clippy-macos.
     name: emulator tests (Linux KVM, API ${{ matrix.api }}, ${{ matrix.shard.name }})
-    needs: [changes, emulator-build]
+    # After `check` too: it takes about as long as `emulator-build`, so the
+    # shards start no later, and a change that fails fmt, clippy or the
+    # offline tests doesn't spend 20 runners on booting emulators.
+    needs: [changes, check, emulator-build]
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
