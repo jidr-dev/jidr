@@ -514,12 +514,6 @@ impl std::fmt::Debug for JidrMcp {
     }
 }
 
-/// Serves MCP on stdin/stdout for `client` alone until the client
-/// disconnects.
-pub async fn serve_stdio(client: Client, opts: McpOptions) -> JidrResult<()> {
-    serve_stdio_with(Targets::single(client), opts).await
-}
-
 /// Serves MCP on stdin/stdout for `targets` until the client disconnects.
 pub async fn serve_stdio_with(targets: Targets, opts: McpOptions) -> JidrResult<()> {
     let service = JidrMcp::with_targets(targets, opts)
