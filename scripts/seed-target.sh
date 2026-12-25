@@ -32,7 +32,7 @@ if [ -z "$src" ]; then
     [ "$worktree" = "$root" ] && continue
     stamp="$worktree/target/debug/.fingerprint"
     [ -d "$stamp" ] || continue
-    mtime="$(stat -f %m "$stamp" 2>/dev/null || stat -c %Y "$stamp")"
+    mtime="$(stat -c %Y "$stamp" 2>/dev/null || stat -f %m "$stamp")"
     if [ "$mtime" -gt "$newest" ]; then
       newest="$mtime"
       src="$worktree/target"
