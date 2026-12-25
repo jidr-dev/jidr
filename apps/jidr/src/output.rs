@@ -113,7 +113,7 @@ fn hint(e: &JidrError) -> Option<&'static str> {
             "try `jidr device start <name> --cold-boot`, or get the emulator log with `jidr device logs <name>`",
         ),
         ResourceExhausted => Some(
-            "see `jidr budget`; stop a device, use `--profile agent-lean`, or start with `--force`",
+            "see `jidr budget`; stop or hibernate a device (`jidr device hibernate <name>`), or start with `--force`",
         ),
         _ => None,
     }
