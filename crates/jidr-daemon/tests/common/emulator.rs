@@ -30,20 +30,18 @@ fn local_appdata() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// `JIDR_TEST_SDK`, else Android Studio's default.
 pub fn test_sdk() -> PathBuf {
     std::env::var_os("JIDR_TEST_SDK")
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            if cfg!(windows) {
-                // Android Studio's default; `JIDR_TEST_SDK` overrides it.
-                local_appdata()
-                    .or_else(|| home().map(|h| h.join("AppData/Local")))
-                    .unwrap_or_default()
-                    .join("Android/Sdk")
-            } else {
-                home().unwrap_or_default().join("Library/Android/sdk")
-            }
+        .or_else(|| {
+            jidr_sdk::sdk::studio_default(
+                jidr_sdk::host::host_os(),
+                home(),
+                jidr_sdk::sdk::local_data_dir(),
+            )
         })
+        .unwrap()
 }
 
 /// `JIDR_TEST_IMAGE`, default API 35 `google_apis` for the host ABI (the
