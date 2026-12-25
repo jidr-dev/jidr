@@ -94,6 +94,19 @@ impl Env {
     /// Starts `jidr <args>` with its output piped, for a test that reads it
     /// while the command still runs.
     pub fn spawn(&self, args: &[&str]) -> std::process::Child {
+        self.spawn_with(args, std::process::Stdio::piped)
+    }
+
+    /// Starts `jidr <args>` for a test that ends it; its output is dropped.
+    pub fn spawn_quiet(&self, args: &[&str]) -> std::process::Child {
+        self.spawn_with(args, std::process::Stdio::null)
+    }
+
+    fn spawn_with(
+        &self,
+        args: &[&str],
+        output: fn() -> std::process::Stdio,
+    ) -> std::process::Child {
         let c = self.command(args);
         let mut std = std::process::Command::new(c.get_program());
         std.args(c.get_args());
@@ -104,8 +117,8 @@ impl Env {
             };
         }
         std.stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
+            .stdout(output())
+            .stderr(output())
             .spawn()
             .unwrap()
     }

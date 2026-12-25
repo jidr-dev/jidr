@@ -284,7 +284,7 @@ These act on the calling connection and aren't in `commands.list`:
 | `hello` | `{version, protocol?, client?}` | Handshake (above) |
 | `commands.list` | — | Every command below, with its params schema and, for commands that take a file path on the daemon's machine, `paths` (D53) |
 | `events.subscribe` | `{topics?: string[]}` | Push matching events to this connection |
-| `logcat.follow` | `{device, filter?: string[]}` | Push `logcat` events for a running device, or a ready phone by serial, until the connection closes |
+| `logcat.follow` | `{device, filter?: string[], lines?: number}` | Push `logcat` events for a running device, or a ready phone by serial, until the connection closes. `lines`: start with only the last N lines (counted before `filter`) instead of the whole buffer |
 | `daemon.shutdown` | — | Stop the daemon (allowed before `hello`; `usage` on a remote connection) |
 | `stream.open` | `{kind, target, device, command?, tty?, rows?, cols?, codecs?, max_width?, max_height?, fps?, watch_only?}` | Turns the connection into a binary stream after its answer (see [Streams](#streams)): a pipe, or a device's screen as JPEG frames (`kind: "screen"`, [Screen streams](#screen-streams)); allowed only as the first request after `hello`, on local and remote connections |
 
@@ -2250,3 +2250,4 @@ The UI hierarchy as uiautomator XML
 | 0.1 (additive) | No method, param or result changed. `logcat.subscribe` and `logcat -f` go on after a line that isn't valid UTF-8, with `U+FFFD` for the bytes that aren't; before, no line after it arrived. |
 | 0.1 (additive) | No method, param or result changed. CLI: `device shell <name> <command…>` and `phone shell <serial> <command…>` on this machine, without `--json`, copy adb's stdout and stderr byte for byte as they arrive (before, both were decoded as UTF-8 with replacement characters, printed when the command ended, and stdout lost or gained a final newline). `phone shell` runs adb itself from `physical.connect_info` for this instead of calling `physical.shell`, so its 120 s limit no longer applies there. |
 | 0.1 (additive) | No method, param or result changed. CLI: with `--json`, a `device shell` or `phone shell` command that exits non-zero prints one document (before, a success envelope and then an error): the error envelope, with the `{stdout, stderr, exit_code}` in `result` beside `error`. Still exit 1. |
+| 0.1 (additive) | `logcat.follow` gains the optional `lines`: start with only the last N log lines (`logcat -T N`, counted before `filter`) instead of the whole buffer. Without it nothing changes. The CLI sends it for `logcat -f -n N` and `phone logcat -f -n N`, which ignored `-n` before; a daemon that predates it refuses the field with `usage`. |
