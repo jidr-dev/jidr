@@ -92,5 +92,6 @@ cargo xtask i18n                                 # extract the app's strings int
 cargo nextest run -p <crate>                     # unit + integration tests
 cargo nextest run -p <crate> --features emulator # needs an emulator image
 cargo xtask e2e-mac                              # release gate on Apple Silicon (D28)
+scripts/seed-target.sh                           # in a new git worktree, before the first cargo command: clone a sibling's target/ (copy-on-write) instead of a full first build
 cd site && npm ci && npm run build               # the site
 ```
