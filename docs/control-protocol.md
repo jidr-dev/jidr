@@ -255,7 +255,7 @@ Subscribing again replaces the filter. Topics:
 | `device.hook_failed` | `{device, provider, error}`: a provider's after-boot hook failed |
 | `pool.leased`, `pool.released` | `{lease, device, base?}`: a pool clone was leased, or released (by `pool.release` or the reaper) |
 | `job.started` | `{job, kind, device}` |
-| `job.progress` | `{job, progress, message}` |
+| `job.progress` | `{job, progress, message}`, plus `bytes {done, total}` while downloading; a download sends at most 4 a second |
 | `job.finished` | the full job |
 | `job.cancelling` | `{job}` |
 | `logcat` | `{device, line}` (only after `logcat.follow`); `device` is the phone's serial when following a phone |
@@ -2264,3 +2264,6 @@ The UI hierarchy as uiautomator XML
 | 0.1 (additive) | D42: a device with a running job (`media.record`, `gps.route`, `input.gamepad.connect`, any long-running command that names it) or a `logcat.follow` is not idle for auto-hibernate, and its idle time restarts when that ends. Before, only the command's arrival counted. No command, param or result changes. |
 | 0.1 (additive) | D42: `device.reset` of a base, and `device.delete` of a base or a leased clone, fail with `usage` (use `base.delete` or `pool.release`). |
 | 0.1 (additive) | D42: pool leases are saved in `<data>/pool-leases.json`. After a daemon restart they keep their id and, for a TTL lease, their `expires_at`; a connection lease becomes a TTL lease ending within the 2 minute grace period, as simulator leases do. Before, every clone got a new lease with that grace period. No command, param or result changes. |
+| 0.1 (additive) | A download's `job.progress` events are sent at most 4 times a second, plus its first and last; before, one for every chunk. `jobs.get` still has the latest numbers. No method, param or result changed. |
+| 0.1 (additive) | No method, param or result changed. Only `physical.list` and `physical.details` read the phones' batteries; before, every `physical.*` command for one phone waited for all of them first. |
+| 0.1 (additive) | No method, param or result changed. On a Windows host the RAM reading behind `host.budget` and admission is reused for 5 s, so `available_mb` can be that old; before, each check started PowerShell. |

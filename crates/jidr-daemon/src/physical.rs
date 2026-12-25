@@ -281,12 +281,12 @@ impl CommandProvider for PhysicalProvider {
         match method {
             "physical.list" => {
                 parse_params::<NoParams>(params)?;
-                let phones = self.scan(ctx, false).await?;
+                let phones = self.scan(ctx, true, false).await?;
                 Ok(serde_json::to_value(phones).unwrap_or(Value::Null))
             }
             "physical.details" => {
                 let p: PhoneParams = parse_params(params)?;
-                let phones = self.scan(ctx, true).await?;
+                let phones = self.scan(ctx, true, true).await?;
                 let phone = pick(&phones, &p.device)?;
                 Ok(serde_json::to_value(phone).unwrap_or(Value::Null))
             }
@@ -336,7 +336,7 @@ impl CommandProvider for PhysicalProvider {
             }
             "physical.record_stop" => {
                 let p: PhoneParams = parse_params(params)?;
-                let phones = self.scan(ctx, false).await?;
+                let phones = self.scan(ctx, false, false).await?;
                 let serial = pick(&phones, &p.device)
                     .map(|ph| ph.serial.clone())
                     .unwrap_or(p.device);
@@ -500,9 +500,15 @@ impl PhysicalProvider {
         Self::default()
     }
 
-    /// The phones adb sees now, emulators left out. `details` adds the
-    /// screen size.
-    async fn scan(&self, ctx: &CallCtx, details: bool) -> JidrResult<Vec<PhysicalDevice>> {
+    /// The phones adb sees now, emulators left out. `battery` asks each one
+    /// for it (only what returns the phones needs that: one slow phone delays
+    /// every answer), `details` adds the screen size.
+    async fn scan(
+        &self,
+        ctx: &CallCtx,
+        battery: bool,
+        details: bool,
+    ) -> JidrResult<Vec<PhysicalDevice>> {
         let adb = Adb::new(ctx.daemon.adb_path()?).with_timeout(QUICK);
         let entries = adb.devices_long().await?;
         let ours = emulator_serials(ctx.daemon.as_ref()).await;
@@ -519,12 +525,14 @@ impl PhysicalProvider {
                     continue;
                 }
                 apply_props(&mut phone, &props);
-                phone.battery = one
-                    .shell("dumpsys battery")
-                    .await
-                    .ok()
-                    .and_then(|t| adbp::parse_battery(&t))
-                    .map(|(level, charging)| PhoneBattery { level, charging });
+                if battery {
+                    phone.battery = one
+                        .shell("dumpsys battery")
+                        .await
+                        .ok()
+                        .and_then(|t| adbp::parse_battery(&t))
+                        .map(|(level, charging)| PhoneBattery { level, charging });
+                }
                 if details {
                     phone.screen = screen_of(&one).await;
                 }
@@ -555,7 +563,7 @@ impl PhysicalProvider {
     /// A ready phone and its adb; `not_found` with the reason (and what to
     /// do) otherwise.
     async fn ready(&self, ctx: &CallCtx, selector: &str) -> JidrResult<(Adb, PhysicalDevice)> {
-        let phones = self.scan(ctx, false).await?;
+        let phones = self.scan(ctx, false, false).await?;
         let phone = pick(&phones, selector)?.clone();
         if phone.state != PhoneState::Ready {
             let state = serde_json::to_value(phone.state).unwrap_or(Value::Null);
