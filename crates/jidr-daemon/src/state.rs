@@ -77,14 +77,11 @@ pub struct State {
     budget_gate: Mutex<()>,
     /// When each running device last saw activity (auto-hibernate).
     pub(crate) activity: Mutex<HashMap<Uuid, std::time::Instant>>,
-    /// Open `stream.open` streams per device: auto-hibernate treats one as
-    /// an attached client.
-    pub(crate) open_streams: Mutex<HashMap<Uuid, usize>>,
+    /// Streams, jobs and followed logcats per device ([`crate::idle::Busy`]):
+    /// auto-hibernate treats one as an attached client.
+    pub(crate) busy: Mutex<HashMap<Uuid, usize>>,
     /// Pool leases (D42, Phase 13d).
     pub(crate) leases: Mutex<crate::leases::Leases>,
-    /// Running devices launched from a named snapshot (`-no-snapshot-save`):
-    /// their stop saves `default_boot` explicitly.
-    resumed: Mutex<std::collections::HashSet<Uuid>>,
     /// iOS simulators Jidr created or leased (D50).
     pub(crate) sims: crate::simulator::SimHub,
 }
@@ -163,9 +160,8 @@ impl State {
             footprints: Mutex::new(HashMap::new()),
             budget_gate: Mutex::new(()),
             activity: Mutex::new(HashMap::new()),
-            open_streams: Mutex::new(HashMap::new()),
+            busy: Mutex::new(HashMap::new()),
             leases: Mutex::new(crate::leases::Leases::default()),
-            resumed: Mutex::new(std::collections::HashSet::new()),
             sims,
         }))
         .inspect(|s| s.adopt_pool_clones())
@@ -441,7 +437,7 @@ impl State {
         let info = lock(&self.instances).remove(&id);
         if let Some(info) = info {
             self.set_status(id, DeviceStatus::Stopping, None);
-            let resumed = lock(&self.resumed).remove(&id);
+            let resumed = current.launch.resumed;
             let stopped = if shut_down && self.shut_down_guest(&info).await {
                 // Powered off: there is nothing left to save.
                 self.backend
@@ -684,6 +680,10 @@ impl DaemonContext for State {
             // Without it the headless emulator skips the exit save (13c).
             self.avds().set_save_on_exit(&device.avd, true)?;
         }
+        // Before the launch: a daemon that dies during the boot may adopt it.
+        if device.launch.resumed != resume.is_some() {
+            self.with_store(|s| s.update(id, |d| d.launch.resumed = resume.is_some()))?;
+        }
         self.set_status(id, DeviceStatus::Starting, None);
         let progress = |stage: BootStage| {
             if stage == BootStage::Spawned {
@@ -714,11 +714,6 @@ impl DaemonContext for State {
         }
         self.watch_crash(id, info);
         self.touch(id);
-        if resume.is_some() {
-            lock(&self.resumed).insert(id);
-        } else {
-            lock(&self.resumed).remove(&id);
-        }
         let device = self.with_store(|s| s.get(id).cloned())?;
         self.run_boot_hooks(&device).await;
         Ok(device)
