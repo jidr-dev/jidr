@@ -35,10 +35,16 @@ impl Out {
     /// Prints an error (to stdout as JSON, else stderr) and returns its exit code.
     pub fn err(&self, e: &JidrError) -> u8 {
         if self.json {
-            println!(
-                "{}",
-                json!({ "jidr_json": JSON_VERSION, "ok": false, "error": { "code": e.code, "exit_code": e.code.exit_code(), "message": e.message, "data": e.data } })
-            );
+            // A failed shell command's result goes beside the error.
+            let mut data = e.data.clone();
+            let result = data
+                .as_mut()
+                .and_then(|d| d.as_object_mut()?.remove("result"));
+            let mut doc = json!({ "jidr_json": JSON_VERSION, "ok": false, "error": { "code": e.code, "exit_code": e.code.exit_code(), "message": e.message, "data": data } });
+            if let Some(r) = result {
+                doc["result"] = r;
+            }
+            println!("{doc}");
         } else {
             let mut stderr = std::io::stderr().lock();
             let _ = writeln!(stderr, "error: {}", e.message);
@@ -107,7 +113,7 @@ fn hint(e: &JidrError) -> Option<&'static str> {
             "try `jidr device start <name> --cold-boot`, or get the emulator log with `jidr device logs <name>`",
         ),
         ResourceExhausted => Some(
-            "see `jidr budget`; stop a device, use `--profile agent-lean`, or start with `--force`",
+            "see `jidr budget`; stop or hibernate a device (`jidr device hibernate <name>`), or start with `--force`",
         ),
         _ => None,
     }
@@ -347,6 +353,18 @@ pub fn device(d: &Value) -> String {
             .map(|x| format!("  {x}"))
             .unwrap_or_default()
     )
+}
+
+/// A `device.stop` result.
+pub fn stopped(d: &Value) -> String {
+    let mut line = device(d);
+    if d["state_saved"] == false {
+        line.push_str(&format!(
+            "\nWarning: {}'s state was not saved: the emulator was stopped before it finished saving. The next start is a cold boot.",
+            s(d, "name")
+        ));
+    }
+    line
 }
 
 pub fn images(v: &Value) -> String {

@@ -313,9 +313,12 @@ pub struct StartParams {
 #[serde(deny_unknown_fields)]
 pub struct InstallParams {
     pub device: String,
-    /// Path of the APK on this machine.
+    /// Path of the APK on this machine (the base APK of a split app).
     pub apk: PathBuf,
-    /// Replace an installed app (`-r`).
+    /// Paths of the app's split APKs, installed together with `apk`.
+    #[serde(default)]
+    pub splits: Vec<PathBuf>,
+    /// Replace an installed app (`-r`); `false` refuses to (`-R`).
     #[serde(default = "yes")]
     pub replace: bool,
     /// Grant runtime permissions (`-g`).
@@ -789,6 +792,8 @@ impl CoreProvider {
     async fn edit(&self, p: EditParams) -> JidrResult<Value> {
         let d = self.state.device(&p.device).await?;
         let changes = hw_changes(p.ram_mb, p.cpus, p.width, p.height, p.density);
+        // The measured footprint belongs to the RAM it ran with.
+        let new_ram = p.ram_mb.is_some_and(|mb| mb != self.state.ram_mb(&d));
         if !changes.is_empty() {
             if d.status.is_active() {
                 return Err(JidrError::busy(format!(
@@ -824,6 +829,9 @@ impl CoreProvider {
                     }
                     if let Some(m) = auto {
                         d.auto_hibernate_minutes = m;
+                    }
+                    if new_ram {
+                        d.footprint_mb = None;
                     }
                 }),
             )
@@ -895,6 +903,13 @@ impl CoreProvider {
 
     async fn reset(&self, p: DeviceParams) -> JidrResult<Value> {
         let d = self.state.device(&p.device).await?;
+        // A wipe would take the snapshot its clones resume.
+        if d.base {
+            return Err(JidrError::usage(format!(
+                "{} is a base (read-only) and can't be reset; remove it with `jidr base rm` and make it again",
+                d.name
+            )));
+        }
         if d.status.is_active() {
             self.state.stop_device(d.id).await?;
         }
@@ -918,6 +933,22 @@ impl CoreProvider {
 
     async fn delete(&self, p: DeviceParams) -> JidrResult<Value> {
         let d = self.state.device(&p.device).await?;
+        // The pool deletes these itself, with the checks on their leases.
+        if d.base {
+            return Err(JidrError::usage(format!(
+                "{} is a base; remove it with `jidr base rm` (base.delete)",
+                d.name
+            )));
+        }
+        if crate::state::lock(&self.state.leases)
+            .for_device(d.id)
+            .is_some()
+        {
+            return Err(JidrError::usage(format!(
+                "{} is a leased clone; give it back with `jidr pool release` (pool.release)",
+                d.name
+            )));
+        }
         if d.status.is_active() {
             self.state.stop_device(d.id).await?;
         }
@@ -1114,7 +1145,8 @@ impl CommandProvider for CoreProvider {
             ),
             CommandSpec::new::<InstallParams>("file.install", "Install an APK on a running device")
                 .locks_device()
-                .path_in("apk"),
+                .path_in("apk")
+                .path_in("splits"),
             CommandSpec::new::<PushParams>(
                 "file.push",
                 "Copy a file to a running device (default /sdcard/Download/)",
@@ -1162,6 +1194,7 @@ impl CommandProvider for CoreProvider {
             }
             "host.budget" => {
                 parse_params::<NoParams>(params)?;
+                self.state.read_memory_ahead().await;
                 json(self.state.budget()?)
             }
             "sdk.licenses" => {
@@ -1208,7 +1241,12 @@ impl CommandProvider for CoreProvider {
             "device.stop" => {
                 let p: DeviceParams = parse_params(params)?;
                 let d = self.state.device(&p.device).await?;
-                json(self.state.stop_device(d.id).await?)
+                let (d, state_lost) = self.state.stop(d.id, false).await?;
+                let mut v = json(d)?;
+                if state_lost {
+                    v["state_saved"] = json!(false);
+                }
+                Ok(v)
             }
             "device.hibernate" => {
                 let p: DeviceParams = parse_params(params)?;
@@ -1271,10 +1309,13 @@ impl CommandProvider for CoreProvider {
             "file.install" => {
                 let p: InstallParams = parse_params(params)?;
                 let d = self.state.device(&p.device).await?;
-                if !p.apk.is_file() {
+                if let Some(missing) = std::iter::once(&p.apk)
+                    .chain(&p.splits)
+                    .find(|f| !f.is_file())
+                {
                     return Err(JidrError::usage(format!(
                         "no such APK: {}",
-                        p.apk.display()
+                        missing.display()
                     )));
                 }
                 let opts = InstallOptions {
@@ -1285,7 +1326,7 @@ impl CommandProvider for CoreProvider {
                 self.adb(&d)
                     .await?
                     .with_timeout(Duration::from_secs(600))
-                    .install(&p.apk, opts)
+                    .install_with_splits(&p.apk, &p.splits, opts)
                     .await?;
                 Ok(json!({ "installed": p.apk }))
             }

@@ -255,7 +255,7 @@ Subscribing again replaces the filter. Topics:
 | `device.hook_failed` | `{device, provider, error}`: a provider's after-boot hook failed |
 | `pool.leased`, `pool.released` | `{lease, device, base?}`: a pool clone was leased, or released (by `pool.release` or the reaper) |
 | `job.started` | `{job, kind, device}` |
-| `job.progress` | `{job, progress, message}` |
+| `job.progress` | `{job, progress, message}`, plus `bytes {done, total}` while downloading; a download sends at most 4 a second |
 | `job.finished` | the full job |
 | `job.cancelling` | `{job}` |
 | `logcat` | `{device, line}` (only after `logcat.follow`); `device` is the phone's serial when following a phone |
@@ -284,7 +284,7 @@ These act on the calling connection and aren't in `commands.list`:
 | `hello` | `{version, protocol?, client?}` | Handshake (above) |
 | `commands.list` | — | Every command below, with its params schema and, for commands that take a file path on the daemon's machine, `paths` (D53) |
 | `events.subscribe` | `{topics?: string[]}` | Push matching events to this connection |
-| `logcat.follow` | `{device, filter?: string[]}` | Push `logcat` events for a running device, or a ready phone by serial, until the connection closes |
+| `logcat.follow` | `{device, filter?: string[], lines?: number}` | Push `logcat` events for a running device, or a ready phone by serial, until the connection closes. `lines`: start with only the last N lines (counted before `filter`) instead of the whole buffer |
 | `daemon.shutdown` | — | Stop the daemon (allowed before `hello`; `usage` on a remote connection) |
 | `stream.open` | `{kind, target, device, command?, tty?, rows?, cols?, codecs?, max_width?, max_height?, fps?, watch_only?}` | Turns the connection into a binary stream after its answer (see [Streams](#streams)): a pipe, or a device's screen as JPEG frames (`kind: "screen"`, [Screen streams](#screen-streams)); allowed only as the first request after `hello`, on local and remote connections |
 
@@ -652,12 +652,13 @@ Install an APK on a running device · locks the device
 | Param | Type | Required | Description |
 |---|---|---|---|
 | `device` | string | yes |  |
-| `apk` | string | yes | Path of the APK on this machine. |
-| `replace` | boolean |  | Replace an installed app (`-r`). |
+| `apk` | string | yes | Path of the APK on this machine (the base APK of a split app). |
+| `splits` | string[] |  | Paths of the app's split APKs, installed together with `apk`. |
+| `replace` | boolean |  | Replace an installed app (`-r`); `false` refuses to (`-R`). |
 | `grant_permissions` | boolean |  | Grant runtime permissions (`-g`). |
 | `downgrade` | boolean |  | Allow a version downgrade (`-d`). |
 
-Paths: `apk` (in)
+Paths: `apk` (in), `splits` (in)
 
 #### `file.pull`
 
@@ -1145,12 +1146,13 @@ Install an APK on a phone
 | Param | Type | Required | Description |
 |---|---|---|---|
 | `device` | string | yes |  |
-| `apk` | string | yes | Path of the APK on this machine. |
-| `replace` | boolean |  | Replace an installed app (`-r`). |
+| `apk` | string | yes | Path of the APK on this machine (the base APK of a split app). |
+| `splits` | string[] |  | Paths of the app's split APKs, installed together with `apk`. |
+| `replace` | boolean |  | Replace an installed app (`-r`); `false` refuses to (`-R`). |
 | `grant_permissions` | boolean |  | Grant runtime permissions (`-g`). |
 | `downgrade` | boolean |  | Allow a version downgrade (`-d`). |
 
-Paths: `apk` (in)
+Paths: `apk` (in), `splits` (in)
 
 #### `physical.key`
 
@@ -2248,3 +2250,20 @@ The UI hierarchy as uiautomator XML
 | 0.1 (additive) | #188 (D53, D54): on a Windows host, `transfer.finish`, `transfer.delete` and a `transfer.put` that is placed at once are `busy` when another process has open the file they replace or delete (before, `unexpected`); the upload or file stays, and the same call can be tried again. Where the file system ignores letter case (Windows, macOS by default), a `path` whose start differs from the transfers folder's only in case is inside it: `transfer.read`, `transfer.delete` and the path params of a confined connection take it (before, `usage`). Where case matters nothing changes. |
 | 0.1 (additive) | #203 (D42, D53): `stream.open` with `kind: "screen"` gains the optional `watch_only` (default `false`). With `true` the stream isn't activity for auto-hibernate, neither while it is open nor when it opens or ends, and a `touch`, `key`, `text` or `wheel` event closes it with `error` "this stream is watch-only". It is accepted for every screen target (a phone or a simulator doesn't auto-hibernate, so only the input rule applies there) and is `usage` on a pipe. Streams without it are unchanged. A daemon that predates it refuses the unknown field with `usage`; `jidr-client` sends it only when it is set and doesn't retry without it. The app's Library preview uses it. |
 | 0.1 (additive) | No method, param or result changed. `logcat.subscribe` and `logcat -f` go on after a line that isn't valid UTF-8, with `U+FFFD` for the bytes that aren't; before, no line after it arrived. |
+| 0.1 (additive) | No method, param or result changed. CLI: `device shell <name> <command…>` and `phone shell <serial> <command…>` on this machine, without `--json`, copy adb's stdout and stderr byte for byte as they arrive (before, both were decoded as UTF-8 with replacement characters, printed when the command ended, and stdout lost or gained a final newline). `phone shell` runs adb itself from `physical.connect_info` for this instead of calling `physical.shell`, so its 120 s limit no longer applies there. |
+| 0.1 (additive) | No method, param or result changed. CLI: with `--json`, a `device shell` or `phone shell` command that exits non-zero prints one document (before, a success envelope and then an error): the error envelope, with the `{stdout, stderr, exit_code}` in `result` beside `error`. Still exit 1. |
+| 0.1 (additive) | `logcat.follow` gains the optional `lines`: start with only the last N log lines (`logcat -T N`, counted before `filter`) instead of the whole buffer. Without it nothing changes. The CLI sends it for `logcat -f -n N` and `phone logcat -f -n N`, which ignored `-n` before; a daemon that predates it refuses the field with `usage`. |
+| 0.1 (additive) | No method, param or result changed. `app.launch` starts an app whose launcher activity has a `$` in its name (a nested class); before, the device's shell cut the name and the launch failed. |
+| 0.1 (additive) | `file.install` and `physical.install` gain the optional `splits` (default `[]`): paths of the split APKs of the app whose base APK is `apk`, installed together in one session (`adb install-multiple`). A remote client uploads them like `apk`, and `remote_paths: confined` applies to each. A path that isn't a file is `usage`. An install refused with `INSTALL_FAILED_MISSING_SPLIT` now says in its message that the splits are missing; `data` is unchanged. Without `splits` nothing else changes. |
+| 0.1 (additive) | `file.install` and `physical.install` with `replace: false` now refuse to replace an installed app (`adb install -R`, failing with `INSTALL_FAILED_ALREADY_EXISTS`); before, Android 9 and later replaced it anyway. An omitted `replace` replaces in both: `physical.install` now declares the default `true`, as it behaved on Android 9 and later (on a phone with Android 8.1 or older an omitted `replace` refused, and now replaces). A refused install keeps Android's explanation: the message is `install failed: <code>: <explanation>` and `data` gains `detail`, absent when Android gives none. `app.launch` for a package that isn't installed is `not_found` "<package> is not installed on <device>" (before, "has no launcher activity"). |
+| 0.1 (additive) | `input.screen`, `physical.screen` and the `screen` size of an inline screenshot take the rotation from the window manager (`dumpsys window displays`, default display), with `dumpsys input` as the fallback. Before, on API 37, a turned screen was reported in its natural orientation. Params and results are unchanged. |
+| 0.1 (additive) | `ui.dump` and `physical.ui_dump` calls for one device take turns (before, two at once killed each other's `uiautomator` and one failed). A call that waits for its turn longer than the command's dump timeout (60 s) is `busy`. Params and results are unchanged. |
+| 0.1 (additive) | RAM budget (D42): a device's remembered `footprint_mb` now counts for at most its guest RAM plus 4096 MB in `expected_mb` (`host.budget`, `device.start`, `base.list`, `pool.get`); a running device's live measurement still counts in full. `device.edit` with a different `ram_mb` clears `footprint_mb`. The `resource_exhausted` message is reworded. No param, result field or error code changes. |
+| 0.1 (additive) | `device.stop`: when the emulator is killed, or runs into its kill timer, before it finished writing the quick-boot snapshot, the unfinished `default_boot` is removed (the next start cold boots) and the result, still the `Device`, gains `state_saved: false`. The field is absent otherwise. No param or error code changes. |
+| 0.1 (additive) | `LaunchPrefs` gains `resumed` (present only when `true`): the last boot resumed a named snapshot, so `device.stop` saves the quick-boot state itself. It is stored, so this no longer gets lost when the daemon restarts or a stop fails. |
+| 0.1 (additive) | D42: a device with a running job (`media.record`, `gps.route`, `input.gamepad.connect`, any long-running command that names it) or a `logcat.follow` is not idle for auto-hibernate, and its idle time restarts when that ends. Before, only the command's arrival counted. No command, param or result changes. |
+| 0.1 (additive) | D42: `device.reset` of a base, and `device.delete` of a base or a leased clone, fail with `usage` (use `base.delete` or `pool.release`). |
+| 0.1 (additive) | D42: pool leases are saved in `<data>/pool-leases.json`. After a daemon restart they keep their id and, for a TTL lease, their `expires_at`; a connection lease becomes a TTL lease ending within the 2 minute grace period, as simulator leases do. Before, every clone got a new lease with that grace period. No command, param or result changes. |
+| 0.1 (additive) | A download's `job.progress` events are sent at most 4 times a second, plus its first and last; before, one for every chunk. `jobs.get` still has the latest numbers. No method, param or result changed. |
+| 0.1 (additive) | No method, param or result changed. Only `physical.list` and `physical.details` read the phones' batteries; before, every `physical.*` command for one phone waited for all of them first. |
+| 0.1 (additive) | No method, param or result changed. On a Windows host the RAM reading behind `host.budget` and admission is reused for 5 s, so `available_mb` can be that old; before, each check started PowerShell. |

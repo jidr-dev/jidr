@@ -23,6 +23,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::Daemon;
 use crate::audit::{Origin, RemoteConn};
+use crate::idle::Busy;
 use crate::pairing;
 use crate::rpc::{
     self, HelloParams, HelloResult, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR, Request,
@@ -570,10 +571,12 @@ impl Daemon {
             let _ = crate::transfers::create_dir(dir);
         }
         // Any command naming a device is activity on it (auto-hibernate).
+        let mut named = None;
         if let Some(sel) = params.get("device").and_then(Value::as_str)
             && let Ok(d) = self.state.device(sel).await
         {
             self.state.touch(d.id);
+            named = Some(d.id);
         }
         let result: JidrResult<Value> = async {
             crate::validate::validate(&spec.params, &params)?;
@@ -622,8 +625,13 @@ impl Daemon {
                 );
             });
             let (jobs, events) = (self.jobs.clone(), daemon.clone());
+            let due = crate::jobs::DownloadEvents::default();
             let bytes: BytesFn = Arc::new(move |fraction, message, done, total| {
+                // The job itself always has the latest numbers.
                 jobs.progress_bytes(job, fraction, message, done, total);
+                if !due.due(message, done, total, std::time::Instant::now()) {
+                    return;
+                }
                 events.emit(
                     "job.progress",
                     json!({
@@ -644,6 +652,9 @@ impl Daemon {
                 client,
                 capture_folder: capture,
             };
+            // A job still running (a recording, a GPS route) keeps its device
+            // from auto-hibernating, however long ago the command arrived.
+            let busy = named.map(|id| Busy::new(self.state.clone(), id));
             let jobs = self.jobs.clone();
             daemon.emit(
                 "job.started",
@@ -651,7 +662,12 @@ impl Daemon {
             );
             tokio::spawn(async move {
                 let _guard = guard;
-                crate::jobs::run_job(jobs, daemon, job, provider.call(&ctx, &method, params)).await;
+                let call = async {
+                    // Released before the job is reported as ended.
+                    let _busy = busy;
+                    provider.call(&ctx, &method, params).await
+                };
+                crate::jobs::run_job(jobs, daemon, job, call).await;
             });
             Ok(json!({ "job": job, "pending": true }))
         }
@@ -735,7 +751,7 @@ impl Daemon {
         Ok((json!({ "subscribed": p.topics }), task))
     }
 
-    /// `logcat.follow {device, filter}`: streams `logcat` events to this connection.
+    /// `logcat.follow {device, filter, lines}`: streams `logcat` events to this connection.
     async fn logcat_follow(
         &self,
         params: Value,
@@ -743,26 +759,34 @@ impl Daemon {
     ) -> JidrResult<(Value, JoinHandle<()>)> {
         let p: LogcatFollowParams = parse_params(params)?;
         // A Jidr device by name or id, else a ready phone by serial (#92).
-        let (adb, id) = match self.state.device(&p.device).await {
+        let (adb, id, busy) = match self.state.device(&p.device).await {
             Ok(device) => {
                 let info = self.state.connect_info(device.id).await?;
                 (
                     Adb::new(info.adb_path).device(info.adb_serial),
                     json!(device.id),
+                    Some(Busy::new(self.state.clone(), device.id)),
                 )
             }
             Err(e) if e.code == jidr_core::ErrorCode::NotFound => {
                 let adb = Adb::new(self.state.adb_path()?);
                 let serial = crate::physical::ready_serial(self.state.clone(), &p.device).await?;
-                (adb.device(serial.clone()), json!(serial))
+                (adb.device(serial.clone()), json!(serial), None)
             }
             Err(e) => return Err(e),
         };
         let mut args = vec!["-v", "threadtime"];
+        // `-T`, not `-t`: that one implies `-d` and wouldn't follow.
+        let lines = p.lines.map(|n| n.to_string());
+        if let Some(n) = &lines {
+            args.extend(["-T", n]);
+        }
         args.extend(p.filter.iter().map(String::as_str));
         let mut stream = adb.logcat_follow(&args)?;
         let following = id.clone();
         let task = tokio::spawn(async move {
+            // Dropped when the follow ends or its connection closes.
+            let _busy = busy;
             while let Some(l) = stream.lines.recv().await {
                 let ev = json!({ "topic": "logcat", "data": { "device": id, "line": l } });
                 if tx
@@ -793,4 +817,8 @@ pub struct LogcatFollowParams {
     /// logcat filter specs.
     #[serde(default)]
     pub filter: Vec<String>,
+    /// Start with only the last N log lines (default: the whole buffer).
+    /// logcat counts them before it applies `filter`.
+    #[serde(default)]
+    pub lines: Option<u32>,
 }
