@@ -103,7 +103,7 @@ async fn reconnected(rx: &mut tokio::sync::watch::Receiver<u64>) {
 /// other alone.
 #[tokio::test]
 async fn fake_ssh_reaches_a_different_daemon_per_host() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = jidr_testkit::short_tempdir().unwrap();
     let hosts = MultiHost::start(
         tmp.path(),
         None,
@@ -178,7 +178,7 @@ async fn fake_ssh_reaches_a_different_daemon_per_host() {
 /// wasn't given fails like a name that doesn't resolve.
 #[tokio::test]
 async fn fake_ssh_reaches_a_host_listed_later_and_not_an_unknown_one() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = jidr_testkit::short_tempdir().unwrap();
     let hosts = MultiHost::start(tmp.path(), None, vec![HostSpec::new("late").unlisted()]).await;
     let e = hosts.connect("late", "test").await.unwrap_err();
     assert_eq!(e.code, jidr_core::ErrorCode::NotFound, "{e:?}");
@@ -207,7 +207,7 @@ async fn fake_ssh_reaches_a_host_listed_later_and_not_an_unknown_one() {
 /// device tools go where the `host/` prefix says, with the prefix removed.
 #[tokio::test]
 async fn routes_device_tools_by_host_prefix() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = jidr_testkit::short_tempdir().unwrap();
     let hosts = MultiHost::start(
         tmp.path(),
         None,
@@ -296,7 +296,7 @@ async fn routes_device_tools_by_host_prefix() {
 /// another saved host's prefix is `usage`.
 #[tokio::test]
 async fn routes_everything_to_the_only_host() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = jidr_testkit::short_tempdir().unwrap();
     let hosts = MultiHost::start(
         tmp.path(),
         None,
@@ -326,7 +326,7 @@ async fn routes_everything_to_the_only_host() {
 /// is looked up in `hosts.json` again.
 #[tokio::test]
 async fn routes_to_a_host_saved_after_start() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = jidr_testkit::short_tempdir().unwrap();
     let hosts = MultiHost::start(tmp.path(), None, vec![HostSpec::new("late").unlisted()]).await;
     let late = format!("late/{SERIAL}");
     phones(hosts.daemon(None), &[SERIAL, &late], 1000, "local says hi");
@@ -347,7 +347,7 @@ async fn routes_to_a_host_saved_after_start() {
 /// and `host: "mini"` isn't a host any more, although MCP had connected it.
 #[tokio::test]
 async fn a_removed_or_repointed_host_is_cut_off() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = jidr_testkit::short_tempdir().unwrap();
     let hosts = MultiHost::start(
         tmp.path(),
         None,
@@ -402,7 +402,7 @@ async fn a_removed_or_repointed_host_is_cut_off() {
 /// for the next call instead of its `ssh` being killed half way.
 #[tokio::test]
 async fn a_connect_outlives_a_caller_that_stopped_waiting() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = jidr_testkit::short_tempdir().unwrap();
     let mut hosts = MultiHost::start(tmp.path(), None, vec![HostSpec::new("mini")]).await;
     // mini's ssh reaches a gate instead of its daemon: the connect is under
     // way once the gate has it, and can't finish before the gate opens.
@@ -461,7 +461,7 @@ fn device_names(list: &Value) -> Vec<String> {
 /// `host: "any"`, is `usage`.
 #[tokio::test]
 async fn host_params_route_command_run_and_command_list() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = jidr_testkit::short_tempdir().unwrap();
     let hosts = MultiHost::start(
         tmp.path(),
         None,
@@ -581,7 +581,7 @@ fn listed_jobs(list: &Value) -> Vec<(String, Value)> {
 /// is listed under `unreachable`.
 #[tokio::test]
 async fn host_params_follow_a_job_to_its_host() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = jidr_testkit::short_tempdir().unwrap();
     let hosts = MultiHost::start(
         tmp.path(),
         None,
@@ -739,7 +739,7 @@ async fn only_lease(c: &Client) -> Value {
 /// `pool_release` by lease or by `device_ref` releases each where it is.
 #[tokio::test]
 async fn pool_lease_on_host_is_renewed_and_released_there() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = jidr_testkit::short_tempdir().unwrap();
     let hosts = MultiHost::start(
         tmp.path(),
         None,
@@ -834,7 +834,7 @@ async fn any_lease(c: &Client) -> Option<Value> {
 /// mini.
 #[tokio::test]
 async fn a_lease_recorded_after_a_reconnect_moves_to_the_new_connection() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = jidr_testkit::short_tempdir().unwrap();
     let hosts = MultiHost::start(tmp.path(), None, vec![HostSpec::new("mini")]).await;
     let mini = base_on(hosts.daemon(Some("mini"))).await;
     let mcp = hosts.mcp().await;
@@ -928,7 +928,7 @@ async fn a_lease_recorded_after_a_reconnect_moves_to_the_new_connection() {
 /// pool.release {lease}` without `host` releases it on mini.
 #[tokio::test]
 async fn a_lease_whose_job_outlived_command_run_is_recorded_and_renewed() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = jidr_testkit::short_tempdir().unwrap();
     let hosts = MultiHost::start(tmp.path(), None, vec![HostSpec::new("mini")]).await;
     let mini = base_on(hosts.daemon(Some("mini"))).await;
     let mcp = hosts.mcp().await;
@@ -1049,7 +1049,7 @@ fn recorder(d: &TestDaemon, video: Vec<u8>) {
 /// it on its host and fetches the file to the path the agent gave (#183).
 #[tokio::test]
 async fn jobs_wait_fetches_a_pending_jobs_output() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = jidr_testkit::short_tempdir().unwrap();
     let hosts = MultiHost::start(tmp.path(), None, vec![HostSpec::new("mini")]).await;
     let video = b"an MP4 from mini".to_vec();
     recorder(hosts.daemon(Some("mini")), video.clone());
@@ -1089,7 +1089,7 @@ async fn jobs_wait_fetches_a_pending_jobs_output() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn simulator_lease_on_host_goes_to_that_host() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = jidr_testkit::short_tempdir().unwrap();
     let hosts = MultiHost::start(tmp.path(), None, vec![HostSpec::new("mini")]).await;
     let mcp = hosts.mcp().await;
     let e = mcp.err("simulator_lease", json!({ "host": "mini" })).await;
@@ -1136,7 +1136,7 @@ fn candidate(v: &Value, host: Value) -> Value {
 /// instead, and never fails the tool. Under `--host mini`, only mini.
 #[tokio::test]
 async fn hosts_list_lists_every_host_with_its_budget() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = jidr_testkit::short_tempdir().unwrap();
     let hosts = MultiHost::start(
         tmp.path(),
         Some(16 * 1024),
@@ -1225,7 +1225,7 @@ async fn hosts_list_lists_every_host_with_its_budget() {
 /// unreachable: lab, and mini is listed as `unreachable`.
 #[tokio::test]
 async fn any_places_a_pool_lease_on_the_host_with_the_most_room() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = jidr_testkit::short_tempdir().unwrap();
     let hosts = MultiHost::start(
         tmp.path(),
         Some(16 * 1024),
@@ -1318,7 +1318,7 @@ async fn any_places_a_pool_lease_on_the_host_with_the_most_room() {
 /// host's answer in `data.candidates`.
 #[tokio::test]
 async fn any_places_on_the_only_host_with_the_base() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = jidr_testkit::short_tempdir().unwrap();
     let hosts = MultiHost::start(
         tmp.path(),
         None,
@@ -1384,7 +1384,7 @@ async fn any_places_on_the_only_host_with_the_base() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn any_simulator_lease_without_a_mac_is_sdk() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = jidr_testkit::short_tempdir().unwrap();
     let hosts = MultiHost::start(tmp.path(), None, vec![HostSpec::new("mini")]).await;
     let mcp = hosts.mcp().await;
     let e = mcp.err("simulator_lease", json!({ "host": "any" })).await;

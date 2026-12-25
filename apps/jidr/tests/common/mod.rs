@@ -28,7 +28,7 @@ impl Env {
     }
 
     fn with_server_flag(server: bool) -> Self {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = jidr_testkit::short_tempdir().unwrap();
         let rt = tokio::runtime::Runtime::new().unwrap();
         let daemon = rt
             .block_on(async {
