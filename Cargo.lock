@@ -3198,6 +3198,7 @@ dependencies = [
  "jidr-daemon",
  "jidr-sdk",
  "jidr-testkit",
+ "jidr-tls",
  "jidr-widgets",
  "png",
  "rmcp",
@@ -3206,6 +3207,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "uuid",
 ]

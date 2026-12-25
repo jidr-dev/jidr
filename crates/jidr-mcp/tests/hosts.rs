@@ -7,9 +7,10 @@ mod common;
 
 use std::time::Duration;
 
-use common::hosts::{HostSpec, MultiHost};
+use common::hosts::{HostSpec, MultiHost, TlsHost};
 use common::{Mcp, text};
 use jidr_client::Client;
+use jidr_core::provider::{CommandSpec, NoParams};
 use jidr_daemon::testing::TestDaemon;
 use jidr_mcp::McpOptions;
 use serde_json::{Value, json};
@@ -1308,6 +1309,42 @@ async fn any_places_a_pool_lease_on_the_host_with_the_most_room() {
     mcp.ok("pool_release", json!({ "device": got["device_ref"] }))
         .await;
     assert_eq!(lab.call("pool.list", json!({})).await.unwrap(), json!([]));
+
+    drop(mcp);
+    hosts.stop().await;
+}
+
+/// One `jidr mcp` serves a `jidr://` host next to an `ssh` one (D57, D58):
+/// the calls go there over TLS, without the `host/` prefix.
+#[tokio::test]
+async fn a_jidr_host_is_served_over_tls_next_to_an_ssh_host() {
+    let tmp = jidr_testkit::short_tempdir().unwrap();
+    let hosts = MultiHost::start(tmp.path(), None, vec![HostSpec::new("mini")]).await;
+    let lab = TlsHost::start(&hosts.paths, "lab", |method, params| {
+        Some(match method {
+            "host.budget" => json!({ "budget_mb": 9000, "used_mb": 1000 }),
+            "commands.list" => json!([CommandSpec::new::<NoParams>("device.details", "x")]),
+            _ => params.clone(),
+        })
+    })
+    .await;
+    let mcp = hosts.mcp().await;
+
+    let list = mcp.ok("hosts_list", json!({})).await;
+    let [_, mini, on_lab] = list["hosts"].as_array().unwrap().as_slice() else {
+        panic!("three hosts: {list}");
+    };
+    assert_eq!(mini["host"], "mini", "{list}");
+    assert!(mini.get("error").is_none(), "{list}");
+    assert_eq!(on_lab["host"], "lab", "{list}");
+    assert_eq!(on_lab["budget"]["free_mb"], 8000, "{list}");
+
+    mcp.ok(
+        "command_run",
+        json!({ "command": "device.details", "params": { "device": "lab/P" } }),
+    )
+    .await;
+    assert_eq!(lab.calls("device.details"), [json!({ "device": "P" })]);
 
     drop(mcp);
     hosts.stop().await;
