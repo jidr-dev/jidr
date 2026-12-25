@@ -208,3 +208,64 @@ async fn hibernate_candidates_in_resource_exhausted() {
     assert_eq!(cands[0]["name"], "Idle", "{done}");
     h.stop().await;
 }
+
+/// Regression: an emulator killed while saving left a half-written
+/// `default_boot`, and the stop reported nothing.
+#[tokio::test]
+async fn a_cut_short_stop_drops_the_unfinished_quick_boot_state() {
+    let h = Harness::start().await;
+    let mut c = h.client().await;
+    c.ok("device.create", json!({ "name": "K", "image": "35" }))
+        .await;
+    let dir = c.ok("device.details", json!({ "device": "K" })).await["avd_dir"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let snapshots = std::path::Path::new(&dir).join("snapshots");
+    let named = snapshots.join("Logged_in");
+    std::fs::create_dir_all(&named).unwrap();
+    std::fs::write(named.join("ram.bin"), b"").unwrap();
+
+    c.run("device.start", json!({ "device": "K" })).await;
+    let s = c.ok("device.stop", json!({ "device": "K" })).await;
+    assert!(s.get("state_saved").is_none(), "{s}");
+
+    c.run("device.start", json!({ "device": "K" })).await;
+    h.backend.cut_short_stops(std::path::Path::new(&dir));
+    let s = c.ok("device.stop", json!({ "device": "K" })).await;
+    assert_eq!(s["status"]["state"], "stopped");
+    assert_eq!(s["state_saved"], false, "{s}");
+    assert!(!snapshots.join("default_boot").exists());
+    assert!(named.join("ram.bin").is_file(), "named snapshots stay");
+    h.stop().await;
+}
+
+/// An unfinished state that can't be removed isn't loaded by the next start.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unfinished_state_that_stays_forces_a_cold_boot() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Harness::start().await;
+    let mut c = h.client().await;
+    c.ok("device.create", json!({ "name": "K", "image": "35" }))
+        .await;
+    let details = c.ok("device.details", json!({ "device": "K" })).await;
+    let dir = std::path::PathBuf::from(details["avd_dir"].as_str().unwrap());
+    let snapshots = dir.join("snapshots");
+    std::fs::create_dir_all(snapshots.join("default_boot")).unwrap();
+    let mode = |m| std::fs::set_permissions(&snapshots, PermissionsExt::from_mode(m)).unwrap();
+
+    c.run("device.start", json!({ "device": "K" })).await;
+    h.backend.cut_short_stops(&dir);
+    mode(0o555);
+    let s = c.ok("device.stop", json!({ "device": "K" })).await;
+    let left = snapshots.join("default_boot").exists();
+    mode(0o755);
+    assert_eq!(s["state_saved"], false, "{s}");
+    // Root ignores the permission.
+    if left {
+        c.run("device.start", json!({ "device": "K" })).await;
+        assert!(h.backend.launches().last().unwrap().1.cold_boot);
+    }
+    h.stop().await;
+}
