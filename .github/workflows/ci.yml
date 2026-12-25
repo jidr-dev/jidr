@@ -243,12 +243,68 @@ jobs:
           path: dist/jidr-*-x86_64.msi
           if-no-files-found: error
 
+  # Every Linux emulator shard runs the same test binaries, so they are built
+  # once here (about 3 minutes of compiling that each of the 20 shards used to
+  # repeat) and handed over as a nextest archive, with the on-device helper,
+  # the fake tools and the fingerprint injector the tests use.
+  emulator-build:
+    name: emulator tests (Linux KVM, build)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust (from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # The cache the shards saved when they built for themselves.
+          shared-key: emulator
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: GUI build deps
+        # `--workspace --features emulator` also builds the Slint crates.
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev libudev-dev
+      - name: Build the on-device helper (ADR-0003)
+        run: cargo xtask helper --arch x86_64
+      - name: Build the tests' fake tools once (jidr-fake-tool)
+        run: cargo build -p jidr-fake-tool --locked
+      - uses: actions/setup-java@v4
+        # The fingerprint scenario injector is a dex (D52): javac, then D8 from
+        # R8's Maven release. Nothing from the Android SDK is needed.
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Build the fingerprint scenario injector (D52)
+        run: cargo xtask fingerprint-dex
+      - name: Build the emulator test binaries
+        run: |
+          mkdir -p "$RUNNER_TEMP/emulator-tests"
+          cargo nextest archive --workspace --features emulator --archive-file "$RUNNER_TEMP/emulator-tests/tests.tar.zst"
+          # A tar keeps the executable bits an artifact would drop.
+          tar -cf "$RUNNER_TEMP/emulator-tests/extras.tar" -C target \
+            debug/jidr-fake-tool jidr-helper/x86_64/jidr-helper jidr-helper/jidr-fingerprint.dex
+          ls -lh "$RUNNER_TEMP/emulator-tests"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: emulator-tests
+          path: ${{ runner.temp }}/emulator-tests
+          # Already compressed; only this run's shards read it.
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
   emulator:
     # Emulator integration tests on Linux KVM with x86_64 images (D28).
     # The arm64 run happens on an Apple Silicon Mac via `cargo xtask e2e-mac` before release.
     # Skipped when only docs/site/Markdown change, like clippy-macos.
     name: emulator tests (Linux KVM, API ${{ matrix.api }}, ${{ matrix.shard.name }})
-    needs: changes
+    needs: [changes, emulator-build]
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -303,16 +359,9 @@ jobs:
           fi
       - name: Install Rust (from rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
-      - uses: arduino/setup-protoc@v3
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-      - name: GUI build deps
-        # `--workspace --features emulator` also builds the Slint crates.
-        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev libudev-dev
       - name: ffmpeg for media_emulator
         # It checks recordings with ffprobe: WebM on Linux (D55), as the
         # Mac's release gate checks MP4. Only this shard runs media_emulator;
@@ -335,24 +384,29 @@ jobs:
             sleep $((attempt * 20))
           done
           exit 1
-      - name: Build the on-device helper (ADR-0003)
-        run: cargo xtask helper --arch x86_64
-      - name: Build the tests' fake tools once (jidr-fake-tool)
-        # Without JIDR_FAKE_TOOL, jidr-testkit builds it in every test process.
-        run: |
-          cargo build -p jidr-fake-tool --locked
-          echo "JIDR_FAKE_TOOL=$PWD/target/debug/jidr-fake-tool" >> "$GITHUB_ENV"
       - uses: actions/setup-java@v4
-        # The fingerprint scenario injector is a dex (D52): javac, then D8 from
-        # R8's Maven release. Nothing from the Android SDK is needed.
+        # javac for the test apps that tests/fixtures/build-hello-apk.sh builds.
         with:
           distribution: temurin
           java-version: "17"
-      - name: Build the fingerprint scenario injector (D52)
-        run: cargo xtask fingerprint-dex
+      - uses: actions/download-artifact@v4
+        with:
+          name: emulator-tests
+          path: ${{ runner.temp }}/emulator-tests
+      - name: Unpack the helper, the fake tools and the fingerprint injector
+        # Where the build job had them: tests look for the helper and the dex
+        # in target/jidr-helper. Without JIDR_FAKE_TOOL, jidr-testkit builds
+        # the fake tool in every test process.
+        run: |
+          mkdir -p target
+          tar -xf "$RUNNER_TEMP/emulator-tests/extras.tar" -C target
+          echo "JIDR_FAKE_TOOL=$PWD/target/debug/jidr-fake-tool" >> "$GITHUB_ENV"
       - name: Emulator tests
         # Only this shard's tests, all of which boot a device; the check job
-        # already runs the offline tests. `--no-fail-fast` so one flaky test
+        # already runs the offline tests. The binaries come from the
+        # `emulator-build` job's archive, unpacked into the checkout so the
+        # paths compiled into them (CARGO_MANIFEST_DIR, CARGO_BIN_EXE_jidr)
+        # still exist. `--no-fail-fast` so one flaky test
         # doesn't hide the result of the ones after it. `--retries 1` because
         # hosted runners have 4 vCPUs and the emulator occasionally dies while
         # booting (a hung QEMU main loop); a test that passes on the retry is
@@ -362,7 +416,9 @@ jobs:
           JIDR_TEST_IMAGE: system-images;android-${{ matrix.api }};google_apis;x86_64
           JIDR_TEST_API: ${{ matrix.api }}
         run: >-
-          cargo nextest run --workspace --features emulator --no-tests=pass --test-threads 1
+          cargo nextest run --archive-file "$RUNNER_TEMP/emulator-tests/tests.tar.zst"
+          --extract-to "$GITHUB_WORKSPACE" --extract-overwrite
+          --no-tests=pass --test-threads 1
           --no-fail-fast --retries 1 -E '${{ matrix.shard.filter }}'
 
   emulator-windows:
@@ -497,9 +553,10 @@ jobs:
     # required names. A matrix job's result covers every shard and API, so a
     # failure anywhere fails all three. Skipped emulator tests pass only for
     # docs-only changes. The tests are also skipped when `changes` fails, so
-    # the gate needs that job too and passes a skip only when it says so.
+    # the gate needs that job too and passes a skip only when it says so. A
+    # failed build also skips the shards, which fails here the same way.
     name: emulator tests (Linux KVM, API ${{ matrix.api }})
-    needs: [changes, emulator]
+    needs: [changes, emulator-build, emulator]
     if: always()
     runs-on: ubuntu-latest
     strategy:
