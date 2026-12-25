@@ -753,8 +753,8 @@ struct LogcatArgs {
 struct ProxyArgs {
     /// Device name or id; `host/device` for one on a saved host.
     device: String,
-    /// Proxy host as the device sees it (default `10.0.2.2`, the machine the
-    /// device runs on).
+    /// Proxy host as the device sees it, not a saved host's name (default
+    /// `10.0.2.2`, the machine the device runs on).
     #[serde(default)]
     host: Option<String>,
     /// Proxy port, e.g. 8080 for Burp.
@@ -2119,14 +2119,23 @@ impl JidrMcp {
             "proxy_set" => {
                 let a: ProxyArgs = parse(args)?;
                 let host = a.host.as_deref().unwrap_or(PROXY_HOST);
-                Ok(ok_json(
-                    client
-                        .call(
-                            "network.proxy.set",
-                            json!({ "device": a.device, "host": host, "port": a.port }),
-                        )
-                        .await?,
-                ))
+                let mut v = client
+                    .call(
+                        "network.proxy.set",
+                        json!({ "device": a.device, "host": host, "port": a.port }),
+                    )
+                    .await?;
+                if self.targets.is_saved(host)
+                    && let Some(o) = v.as_object_mut()
+                {
+                    o.insert(
+                        "warning".into(),
+                        json!(format!(
+                            "{host} is also a saved host's name, but `host` here is the proxy's address as the device sees it; for a device on that host pass device \"{host}/<device>\", and leave `host` out for a proxy on the machine the device runs on"
+                        )),
+                    );
+                }
+                Ok(ok_json(v))
             }
             "proxy_clear" => {
                 let a: DeviceArgs = parse(args)?;

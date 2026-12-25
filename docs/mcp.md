@@ -94,7 +94,7 @@ Use a device of your own, never the user's (for example not `emulator-5554`):
 - Windows clients are untested with saved hosts, as for the CLI ([remote hosts](remote.md)).
 - An error from a remote host carries `data.host`, the host it came from.
 - D5 is applied on the host the call goes to, with that host's agent-owned flag, and `--allow-destructive` covers every host MCP serves.
-- `proxy_set`'s `host` is the proxy's host as the device sees it; its default `10.0.2.2` is the machine the device runs on.
+- `proxy_set`'s `host` is the proxy's host as the device sees it; its default `10.0.2.2` is the machine the device runs on. When it equals a saved host's name the proxy is still set, and the result has a `warning`.
 
 `jidr mcp --host mini` (or `JIDR_HOST=mini`) narrows MCP to that one host: every tool runs on its devices, a plain name means a device on `mini` (as does `mini/name`), and a prefix naming another saved host is `usage`, as is a `host` param other than `mini` (`"local"` included). Add it to Claude with the flag in the arguments:
 

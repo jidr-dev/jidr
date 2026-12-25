@@ -1315,7 +1315,8 @@ async fn any_places_a_pool_lease_on_the_host_with_the_most_room() {
 }
 
 /// One `jidr mcp` serves a `jidr://` host next to an `ssh` one (D57, D58):
-/// the calls go there over TLS, without the `host/` prefix.
+/// the calls go there over TLS, without the `host/` prefix. A proxy `host`
+/// that is a saved host's name is set as given, with a warning.
 #[tokio::test]
 async fn a_jidr_host_is_served_over_tls_next_to_an_ssh_host() {
     let tmp = jidr_testkit::short_tempdir().unwrap();
@@ -1345,6 +1346,17 @@ async fn a_jidr_host_is_served_over_tls_next_to_an_ssh_host() {
     )
     .await;
     assert_eq!(lab.calls("device.details"), [json!({ "device": "P" })]);
+
+    let set = async |host: &str| {
+        let args = json!({ "device": "lab/P", "host": host, "port": 8080 });
+        mcp.ok("proxy_set", args).await
+    };
+    let plain = set("10.0.0.9").await;
+    assert!(plain.get("warning").is_none(), "{plain}");
+    let named = set("mini").await;
+    assert_eq!(named["host"], "mini", "set all the same: {named}");
+    let warning = named["warning"].as_str().unwrap();
+    assert!(warning.contains("saved host"), "{warning}");
 
     drop(mcp);
     hosts.stop().await;
