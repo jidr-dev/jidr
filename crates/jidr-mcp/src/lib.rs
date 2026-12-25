@@ -978,8 +978,8 @@ fn lease_host(leases: &Mutex<Vec<HeldLease>>, id: &str, simulator: bool) -> Opti
 
 /// The hosts `host: "any"` calls (D58): the best ranked candidate
 /// ([`placement::rank`]), and, when another one's known need also fits, that
-/// one, tried once if the first answers `resource_exhausted`. `None` when no
-/// candidate is eligible.
+/// one, tried once if the first can't take the lease ([`JidrMcp::place`]).
+/// `None` when no candidate is eligible.
 fn attempts(cands: &[Candidate]) -> Option<(&Candidate, Option<&Candidate>)> {
     let fits = |c: &&Candidate| matches!((c.need_mb, c.free_mb), (Some(n), Some(f)) if n <= f);
     let mut ranked = placement::rank(cands)
@@ -1264,16 +1264,17 @@ impl JidrMcp {
 
     /// Runs a lease command on `host` (from [`Targets::host_param`]) and
     /// says where its device is ([`placed`]); the lease is recorded under
-    /// that host.
+    /// that host. `sent` is as in [`run_on`](Self::run_on).
     async fn lease_on(
         &self,
         host: Option<String>,
         run: CommandRunArgs,
         name: &str,
+        sent: &mut bool,
     ) -> JidrResult<Value> {
         async {
             let on = self.on(host.as_deref()).await?;
-            let v = self.command_run(&on, run).await?;
+            let v = self.run_on(&on, run, sent).await?;
             Ok(placed(v, on.host.as_deref(), name))
         }
         .await
@@ -1476,8 +1477,10 @@ impl JidrMcp {
     /// (`{host, free_mb, need_mb, candidates}`). `run` builds the call for a
     /// `pool.get` wait: the first call waits [`FIRST_TRY_TIMEOUT_S`] when
     /// another candidate also fits, and that one gets the call with the
-    /// agent's `timeout_s` if the first answers `resource_exhausted`; else
-    /// the first gets `timeout_s`. Nothing eligible: `not_found` for a base,
+    /// agent's `timeout_s` if the first answers `resource_exhausted`, or if
+    /// its connection fails before the lease command was sent (after that it
+    /// may hold a lease, so nothing else is tried); else the first gets
+    /// `timeout_s`. Nothing eligible: `not_found` for a base,
     /// `sdk` for a simulator, with `data.candidates`.
     async fn place(
         &self,
@@ -1497,14 +1500,24 @@ impl JidrMcp {
         let quick =
             next.map(|_| timeout_s.map_or(FIRST_TRY_TIMEOUT_S, |t| t.min(FIRST_TRY_TIMEOUT_S)));
         let mut chosen = first;
+        let mut sent = false;
         let mut got = self
-            .lease_on(first.host.clone(), run(quick.or(timeout_s)), name)
+            .lease_on(
+                first.host.clone(),
+                run(quick.or(timeout_s)),
+                name,
+                &mut sent,
+            )
             .await;
         if let (Err(e), Some(next)) = (&got, next)
-            && e.code == ErrorCode::ResourceExhausted
+            && (e.code == ErrorCode::ResourceExhausted
+                || !sent
+                    && (jidr_client::is_lost(e) || !self.targets.connected(first.host.as_deref())))
         {
             chosen = next;
-            got = self.lease_on(next.host.clone(), run(timeout_s), name).await;
+            got = self
+                .lease_on(next.host.clone(), run(timeout_s), name, &mut false)
+                .await;
         }
         let mut v = got?;
         if let Some(o) = v.as_object_mut() {
@@ -1787,6 +1800,13 @@ impl JidrMcp {
     /// A job still running at `timeout_s` comes back with its `host`, which
     /// is recorded for `jobs_cancel`.
     async fn command_run(&self, on: &On, args: CommandRunArgs) -> JidrResult<Value> {
+        self.run_on(on, args, &mut false).await
+    }
+
+    /// [`command_run`](Self::command_run), setting `sent` right before the
+    /// command itself goes out: an error with `sent` false means the host
+    /// never got it.
+    async fn run_on(&self, on: &On, args: CommandRunArgs, sent: &mut bool) -> JidrResult<Value> {
         let client = on.client.as_ref();
         if NOT_CALLABLE.contains(&args.command.as_str()) {
             return Err(JidrError::usage(format!(
@@ -1814,6 +1834,7 @@ impl JidrMcp {
         let prepared = client.prepare_files(&spec.id, params).await?;
         let reconnects = client.subscribe_reconnects();
         let before = *reconnects.borrow();
+        *sent = true;
         match Self::run_command(client, &spec.id, prepared.params().clone(), args.timeout_s).await {
             Ok(Ran::Done(v)) => {
                 let reconnected = *reconnects.borrow() != before;
@@ -1947,7 +1968,7 @@ impl JidrMcp {
                     self.place(want, a.timeout_s, run, "/device/name").await?
                 } else {
                     let host = self.targets.host_param(a.host.as_deref())?;
-                    self.lease_on(host, run(a.timeout_s), "/device/name")
+                    self.lease_on(host, run(a.timeout_s), "/device/name", &mut false)
                         .await?
                 };
                 Ok(ok_json(v))
@@ -1978,7 +1999,7 @@ impl JidrMcp {
                         .await?
                 } else {
                     let host = self.targets.host_param(a.host.as_deref())?;
-                    self.lease_on(host, run(None), "/udid").await?
+                    self.lease_on(host, run(None), "/udid", &mut false).await?
                 };
                 Ok(ok_json(v))
             }

@@ -1362,6 +1362,64 @@ async fn a_jidr_host_is_served_over_tls_next_to_an_ssh_host() {
     hosts.stop().await;
 }
 
+/// The `jidr://` host `lab`, which has the base and more room than any other
+/// host, and closes the connection when it is asked for `hangs_up_on`.
+async fn roomy_lab(hosts: &MultiHost, hangs_up_on: &'static str) -> TlsHost {
+    TlsHost::start(&hosts.paths, "lab", move |method, _| {
+        (method != hangs_up_on).then(|| match method {
+            "host.budget" => json!({ "budget_mb": 1 << 30, "used_mb": 0 }),
+            "base.list" => json!([{ "name": "Base", "expected_mb": 1024 }]),
+            "commands.list" => json!([CommandSpec::new::<NoParams>("pool.get", "x")]),
+            _ => Value::Null,
+        })
+    })
+    .await
+}
+
+/// `host: "any"` goes on to the next host that fits when the first one's
+/// link breaks before the lease command was sent (#189).
+#[tokio::test]
+async fn any_tries_the_next_host_when_the_link_breaks_before_the_lease() {
+    let tmp = jidr_testkit::short_tempdir().unwrap();
+    let hosts = MultiHost::start(tmp.path(), None, vec![]).await;
+    let local = base_on(hosts.daemon(None)).await;
+    let lab = roomy_lab(&hosts, "commands.list").await;
+    let mcp = hosts.mcp().await;
+
+    let got = mcp
+        .ok("pool_get", json!({ "base": "Base", "host": "any" }))
+        .await;
+    assert_eq!(got["placed"]["host"], Value::Null, "{got}");
+    assert_eq!(lab.calls("commands.list").len(), 1, "lab was tried first");
+    assert!(lab.calls("pool.get").is_empty());
+    assert!(any_lease(&local).await.is_some());
+
+    drop(mcp);
+    hosts.stop().await;
+}
+
+/// A link lost after `pool.get` went out may leave a lease on that host, so
+/// `host: "any"` fails and takes no second one (#189).
+#[tokio::test]
+async fn any_tries_no_other_host_once_the_lease_was_asked_for() {
+    let tmp = jidr_testkit::short_tempdir().unwrap();
+    let hosts = MultiHost::start(tmp.path(), None, vec![]).await;
+    let local = base_on(hosts.daemon(None)).await;
+    let lab = roomy_lab(&hosts, "pool.get").await;
+    let mcp = hosts.mcp().await;
+
+    let e = mcp
+        .err("pool_get", json!({ "base": "Base", "host": "any" }))
+        .await;
+    assert_eq!(e["data"]["host"], "lab", "{e}");
+    assert_eq!(e["data"]["lost"], true, "{e}");
+    assert_eq!(lab.calls("pool.get").len(), 1);
+    assert_eq!(any_lease(&local).await, None);
+
+    drop(mcp);
+    hosts.stop().await;
+}
+
 /// With the base only on lab, `host: "any"` picks lab and says why the
 /// others were skipped; a base no host has is `not_found` with every
 /// host's answer in `data.candidates`.
