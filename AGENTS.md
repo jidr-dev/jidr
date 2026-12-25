@@ -68,6 +68,15 @@ See [docs/clean-room.md](docs/clean-room.md). In short: use only Genymotion's pu
 - `JIDR_TEST_PHONE_SERIAL` names a USB phone (debugging on, authorized) for `cargo nextest run -p jidr-daemon --test physical_device`; without it the test skips. It only reads and copies one file under `/sdcard/Download/jidr-test/`.
 - On a pull request, CI also builds, lints and tests the workspace on `windows-latest` (job `build, clippy, tests (Windows)`, non-required, D54). When the release code changes, the job `Windows x86_64 zip` builds the unsigned `jidr-<version>-x86_64-pc-windows-msvc.zip` and per-user MSI, smoke-tests the MSI's install, upgrade and uninstall (`packaging/windows/smoke.ps1`) and uploads the MSI as the artifact `windows-msi`. The job `emulator tests (Windows WHPX, API 35, <shard>)` runs a subset of the emulator tests on `windows-2025` (API 35 x86_64, WHPX, `-gpu swiftshader`, three shards, non-required; the left-out binaries are in `docs/parity.md`). Code behind `cfg(windows)` can't be compiled on a Mac: keep it thin and let `build, clippy, tests (Windows)` compile it. CI runs the emulator tests on Linux KVM with x86_64 images (API 30, 33, 35 and 37.0). `cargo xtask e2e-mac` is the arm64 release gate on an Apple Silicon Mac (D28).
 
+## Keep builds cheap
+
+Several agents often work on one Mac at the same time, each in its own git worktree, and builds are where the CPU, RAM and disk go.
+
+- Name the test target while you iterate: `cargo nextest run -p <crate> --test <file> <test name>` (or `--lib`). With only `-p <crate>` and a test name, cargo still builds and links every test binary of that crate (26 in `jidr-daemon`, 18 in `jidr-root`).
+- `jidr-ui` and `jidr-gui` compile Slint and are the slowest crates by far. Check the crates you changed (`cargo clippy -p <crate> --all-targets`), and leave `--workspace`, `-p jidr-ui` and `cargo xtask ci` for when the UI changed or for the one run before the pull request.
+- One heavy job at a time on the machine: don't start a second `cargo` build, or a build next to an emulator test, in the background. A booted emulator takes 2–4 GB of RAM, and an overloaded machine shows up as boot timeouts and flaky UI tests, not as a slow build.
+- Use the worktree's own `target/`; don't make more with `CARGO_TARGET_DIR`. A full one is 8–16 GB and costs a cold build of several minutes. Delete `target/` when the work in a worktree is done.
+
 ## Protocol
 
 The control protocol is frozen at the tag `protocol-v0.1` ([docs/control-protocol.md](docs/control-protocol.md)). Any change to the wire format, an existing command's params or result, error codes or event topics needs a row in that file's changelog. New commands from providers are additive. The generated command reference is kept in sync by `cargo nextest run -p jidr protocol_doc` (`JIDR_UPDATE_DOCS=1` rewrites it).
