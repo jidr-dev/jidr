@@ -443,17 +443,16 @@ jobs:
     # part of `emulator-gate`, so a red run here never blocks a merge.
     # Skipped when only docs/site/Markdown change, like the Linux job.
     #
-    # Three shards, written out (the Linux `rest` catch-all is not reused).
+    # Four shards, written out (the Linux `rest` catch-all is not reused).
     # Left out on purpose; docs/parity.md lists them:
     #   cacert_emulator, agent_tasks, module_emulator, writable_emulator,
-    #   helper_emulator, media_emulator, player_emulator, identity_emulator,
-    #   screen_emulator, and the widget binaries audio, gamepad, gps, proxy and
-    #   widgets_emulator.
+    #   helper_emulator, media_emulator, identity_emulator, screen_emulator, and
+    #   the widget binaries audio, gamepad, gps, proxy and widgets_emulator.
     #
-    # No on-device helper and no fingerprint dex steps: nothing in these three
+    # No on-device helper and no fingerprint dex steps: nothing in these four
     # shards uses them. The helper is started by `root.helper.status`,
     # `identity.set` and `network.shaping.*` (helper_emulator and
-    # identity_emulator call them; none of the three shards does), and the
+    # identity_emulator call them; none of the four shards does), and the
     # dex only by the fingerprint widget (widgets_emulator). Neither is built
     # on a Windows host (see the `windows-helper` job).
     name: emulator tests (Windows WHPX, API 35, ${{ matrix.shard.name }})
@@ -479,6 +478,8 @@ jobs:
             filter: binary(~props_emulator) | binary(~magisk_emulator) | binary(~adb_emulator) | binary(~magisk_base_emulator)
           - name: lifecycle
             filter: binary(~launch_emulator) | binary(~avd_emulator) | binary(~snapshot_emulator)
+          - name: ui
+            filter: binary(~player_emulator)
     steps:
       - name: Allow long paths in the git checkout
         run: git config --global core.longpaths true
