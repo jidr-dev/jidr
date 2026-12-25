@@ -654,7 +654,7 @@ Install an APK on a running device · locks the device
 | `device` | string | yes |  |
 | `apk` | string | yes | Path of the APK on this machine (the base APK of a split app). |
 | `splits` | string[] |  | Paths of the app's split APKs, installed together with `apk`. |
-| `replace` | boolean |  | Replace an installed app (`-r`). |
+| `replace` | boolean |  | Replace an installed app (`-r`); `false` refuses to (`-R`). |
 | `grant_permissions` | boolean |  | Grant runtime permissions (`-g`). |
 | `downgrade` | boolean |  | Allow a version downgrade (`-d`). |
 
@@ -1148,7 +1148,7 @@ Install an APK on a phone
 | `device` | string | yes |  |
 | `apk` | string | yes | Path of the APK on this machine (the base APK of a split app). |
 | `splits` | string[] |  | Paths of the app's split APKs, installed together with `apk`. |
-| `replace` | boolean |  | Replace an installed app (`-r`). |
+| `replace` | boolean |  | Replace an installed app (`-r`); `false` refuses to (`-R`). |
 | `grant_permissions` | boolean |  | Grant runtime permissions (`-g`). |
 | `downgrade` | boolean |  | Allow a version downgrade (`-d`). |
 
@@ -2255,3 +2255,4 @@ The UI hierarchy as uiautomator XML
 | 0.1 (additive) | `logcat.follow` gains the optional `lines`: start with only the last N log lines (`logcat -T N`, counted before `filter`) instead of the whole buffer. Without it nothing changes. The CLI sends it for `logcat -f -n N` and `phone logcat -f -n N`, which ignored `-n` before; a daemon that predates it refuses the field with `usage`. |
 | 0.1 (additive) | No method, param or result changed. `app.launch` starts an app whose launcher activity has a `$` in its name (a nested class); before, the device's shell cut the name and the launch failed. |
 | 0.1 (additive) | `file.install` and `physical.install` gain the optional `splits` (default `[]`): paths of the split APKs of the app whose base APK is `apk`, installed together in one session (`adb install-multiple`). A remote client uploads them like `apk`, and `remote_paths: confined` applies to each. A path that isn't a file is `usage`. An install refused with `INSTALL_FAILED_MISSING_SPLIT` now says in its message that the splits are missing; `data` is unchanged. Without `splits` nothing else changes. |
+| 0.1 (additive) | `file.install` and `physical.install` with `replace: false` now refuse to replace an installed app (`adb install -R`, failing with `INSTALL_FAILED_ALREADY_EXISTS`); before, Android 9 and later replaced it anyway. An omitted `replace` replaces in both: `physical.install` now declares the default `true`, as it behaved on Android 9 and later (on a phone with Android 8.1 or older an omitted `replace` refused, and now replaces). A refused install keeps Android's explanation: the message is `install failed: <code>: <explanation>` and `data` gains `detail`, absent when Android gives none. `app.launch` for a package that isn't installed is `not_found` "<package> is not installed on <device>" (before, "has no launcher activity"). |
