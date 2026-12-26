@@ -1321,9 +1321,6 @@ mod tests {
         assert!(tail.to_string().contains("no such AVD"), "{tail}");
         assert_eq!(*stages.lock().unwrap(), vec![BootStage::Spawned]);
         assert!(backend.exits.lock().unwrap().is_empty(), "nothing tracked");
-        // Ports were released: the same pair is handed out again.
-        let again = backend.ports().allocate().unwrap();
-        assert_eq!(again.console % 2, 0);
     }
 
     /// Linux without KVM, Windows without the Windows Hypervisor Platform

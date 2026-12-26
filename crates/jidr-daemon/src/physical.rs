@@ -31,6 +31,7 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use crate::core_provider::{logcat_args, tail_lines};
+use crate::state::lock;
 
 /// Quick adb calls (props, battery, input).
 const QUICK: Duration = Duration::from_secs(10);
@@ -40,8 +41,6 @@ const SLOW: Duration = Duration::from_secs(600);
 pub const RECORD_MAX_S: u32 = 180;
 /// Wait before re-running `track-devices` after it ends.
 const RETRACK: Duration = Duration::from_secs(2);
-
-// ---- params -------------------------------------------------------------
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -185,8 +184,6 @@ pub struct TextParams {
     /// Printable ASCII to type into the focused field.
     pub text: String,
 }
-
-// ---- the provider -------------------------------------------------------
 
 /// A recording in progress, by serial.
 type Recordings = Arc<Mutex<HashMap<String, Arc<Notify>>>>;
@@ -682,10 +679,6 @@ impl Drop for Forget {
     }
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 /// Emits events for what changed between `known` and a new listing.
 pub(crate) fn publish(
     daemon: &dyn DaemonContext,
@@ -863,7 +856,7 @@ pub(crate) fn pick<'a>(
     }
 }
 
-fn write_file(path: &std::path::Path, bytes: &[u8]) -> JidrResult<()> {
+pub(crate) fn write_file(path: &std::path::Path, bytes: &[u8]) -> JidrResult<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)
             .map_err(|e| JidrError::unexpected(format!("{}: {e}", dir.display())))?;

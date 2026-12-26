@@ -222,3 +222,13 @@ impl Conn {
             .unwrap_or_else(|| panic!("{method} unexpectedly succeeded: {r}"))
     }
 }
+
+/// Reads notifications until one with `topic` arrives.
+pub async fn next_event(c: &mut Conn, topic: &str) -> Value {
+    loop {
+        let v = c.read().await;
+        if v["method"] == "event" && v["params"]["topic"] == topic {
+            return v["params"]["data"].clone();
+        }
+    }
+}

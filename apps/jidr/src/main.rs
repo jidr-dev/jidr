@@ -407,6 +407,29 @@ async fn install(
     Ok(())
 }
 
+/// `logcat.follow` with `params`: prints each line until Ctrl-C.
+async fn follow_logcat(c: &Client, out: Out, params: Value) -> JidrResult<()> {
+    let mut rx = c.events();
+    c.call("logcat.follow", params).await?;
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            ev = rx.recv() => match ev {
+                Ok(ev) if ev.topic == "logcat" => {
+                    if out.json {
+                        println!("{}", json!({ "jidr_json": output::JSON_VERSION, "ok": true, "event": ev.data }));
+                    } else {
+                        println!("{}", ev.data["line"].as_str().unwrap_or_default());
+                    }
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(_) => break,
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A `record` command (`media.record`, `physical.record`, `simulator.record`):
 /// starts it, stops it on Ctrl-C and returns the finished job's result, with
 /// the recording on this machine (fetched first when the host is remote).
@@ -1439,28 +1462,11 @@ async fn dispatch(c: &Client, cmd: Cmd, out: Out) -> JidrResult<()> {
                 let v = exec(c, out, "logcat.clear", json!({ "device": device })).await?;
                 out.ok(&v, |_| String::new());
             } else if follow {
-                let mut rx = c.events();
                 let mut p = json!({ "device": device, "filter": filter });
                 if let Some(n) = lines {
                     p["lines"] = json!(n);
                 }
-                c.call("logcat.follow", p).await?;
-                loop {
-                    tokio::select! {
-                        _ = tokio::signal::ctrl_c() => break,
-                        ev = rx.recv() => match ev {
-                            Ok(ev) if ev.topic == "logcat" => {
-                                if out.json {
-                                    println!("{}", json!({ "jidr_json": output::JSON_VERSION, "ok": true, "event": ev.data }));
-                                } else {
-                                    println!("{}", ev.data["line"].as_str().unwrap_or_default());
-                                }
-                            }
-                            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                            Err(_) => break,
-                        }
-                    }
-                }
+                follow_logcat(c, out, p).await?;
             } else {
                 let mut p = json!({ "device": device, "filter": filter });
                 if let Some(n) = lines {

@@ -180,8 +180,6 @@ fn probe_gui_session(program: &std::ffi::OsStr, uid: u32, timeout: Duration) -> 
     }
 }
 
-// ---- params -------------------------------------------------------------
-
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateParams {
@@ -437,8 +435,6 @@ pub struct DeviceDetails {
     pub pristine_ramdisk_sha256: Option<String>,
 }
 
-// ---- helpers ------------------------------------------------------------
-
 /// The root mode `device.create` uses without `root_mode`: the setting, but
 /// `none` instead of `adb` on images that refuse adb root (Play Store).
 fn default_root(setting: RootMode, image: &ImageRef) -> RootMode {
@@ -593,7 +589,7 @@ pub(crate) fn validate_device_name(name: &str) -> JidrResult<()> {
     Ok(())
 }
 
-fn json<T: Serialize>(v: T) -> JidrResult<Value> {
+pub(crate) fn json<T: Serialize>(v: T) -> JidrResult<Value> {
     serde_json::to_value(v).map_err(|e| JidrError::unexpected(format!("encoding result: {e}")))
 }
 
@@ -738,8 +734,6 @@ impl CoreProvider {
                 image.tag
             )));
         }
-        let profile_audio = profile.audio;
-        let profile_cameras = (profile.camera_back.clone(), profile.camera_front.clone());
         let avds = self.state.avds();
         let avd = self
             .state
@@ -754,7 +748,7 @@ impl CoreProvider {
         let device = Device {
             id: Uuid::new_v4(),
             name,
-            avd: avd.clone(),
+            avd,
             profile: profile.id,
             image,
             sdk_root: sdk.root,
@@ -765,9 +759,9 @@ impl CoreProvider {
             agent_owned: p.agent_owned.unwrap_or(false),
             created_at: chrono::Utc::now(),
             launch: LaunchPrefs {
-                audio: (!profile_audio).then_some(false),
-                camera_back: profile_cameras.0,
-                camera_front: profile_cameras.1,
+                audio: (!profile.audio).then_some(false),
+                camera_back: profile.camera_back,
+                camera_front: profile.camera_front,
                 ..Default::default()
             },
             status: Default::default(),
@@ -778,14 +772,7 @@ impl CoreProvider {
             pool_base: None,
             network_shaping: Default::default(),
         };
-        if let Err(e) = self.state.with_store(|s| s.insert(device.clone())) {
-            let _ = avds.delete(&avd);
-            return Err(e);
-        }
-        self.state.emit(
-            "device.created",
-            json!({ "device": device.id, "name": device.name }),
-        );
+        self.state.insert_device(&device)?;
         json(device)
     }
 
@@ -879,7 +866,7 @@ impl CoreProvider {
         let device = Device {
             id: Uuid::new_v4(),
             name,
-            avd: avd.clone(),
+            avd,
             created_at: chrono::Utc::now(),
             launch,
             root,
@@ -890,14 +877,7 @@ impl CoreProvider {
             pool_base: None,
             ..src
         };
-        if let Err(e) = self.state.with_store(|s| s.insert(device.clone())) {
-            let _ = avds.delete(&avd);
-            return Err(e);
-        }
-        self.state.emit(
-            "device.created",
-            json!({ "device": device.id, "name": device.name }),
-        );
+        self.state.insert_device(&device)?;
         json(device)
     }
 
@@ -949,16 +929,7 @@ impl CoreProvider {
                 d.name
             )));
         }
-        if d.status.is_active() {
-            self.state.stop_device(d.id).await?;
-        }
-        let avds = self.state.avds();
-        if avds.exists(&d.avd) {
-            avds.delete(&d.avd)?;
-        }
-        self.state.with_store(|s| s.remove(d.id))?;
-        self.state
-            .emit("device.deleted", json!({ "device": d.id, "name": d.name }));
+        let d = self.state.remove_device(d.id).await?;
         Ok(json!({ "deleted": d.id, "name": d.name }))
     }
 

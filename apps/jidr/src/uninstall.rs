@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use jidr_backend::aosp::process_alive;
 use jidr_core::process::NoConsole;
 use jidr_core::{ErrorCode, JidrError, JidrPaths, JidrResult, ResultExt};
 use jidr_sdk::host::process::{self, Kill};
@@ -225,10 +226,6 @@ pub struct Report {
     pub purged: bool,
 }
 
-async fn alive(pid: u32) -> bool {
-    jidr_backend::aosp::process_alive(pid).await
-}
-
 async fn kill(pid: u32, how: Kill) {
     let _ = tokio::task::spawn_blocking(move || process::terminate(pid, how)).await;
 }
@@ -287,7 +284,7 @@ pub async fn run(paths: &JidrPaths, home: &Path, purge: bool) -> JidrResult<Repo
         let Some(info) = jidr_backend::adopt::instance_from(&d, &paths.avd_home()) else {
             continue;
         };
-        if !alive(info.pid).await {
+        if !process_alive(info.pid).await {
             continue;
         }
         // Its QEMU child too: Windows has no SIGTERM, so `Soft` ends only
@@ -298,13 +295,13 @@ pub async fn run(paths: &JidrPaths, home: &Path, purge: bool) -> JidrResult<Repo
             .unwrap_or_else(|_| vec![pid]);
         kill(pid, Kill::Soft).await;
         for _ in 0..50 {
-            if !alive(pid).await {
+            if !process_alive(pid).await {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         for p in tree.into_iter().rev() {
-            if alive(p).await {
+            if process_alive(p).await {
                 kill(p, Kill::Hard).await;
             }
         }
@@ -317,7 +314,6 @@ pub async fn run(paths: &JidrPaths, home: &Path, purge: bool) -> JidrResult<Repo
         .flatten();
     report.mcp = clean_mcp_configs(home, appdata.as_deref());
 
-    // 4. Files.
     if cfg!(windows) {
         stop_adb_server(paths).await;
     }

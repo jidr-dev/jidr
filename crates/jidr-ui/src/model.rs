@@ -676,7 +676,6 @@ impl Exhausted {
 
 /// An iOS simulator's view model (D50).
 pub fn sim_vm(s: &jidr_core::Simulator) -> crate::SimVm {
-    use crate::i18n::tr;
     use jidr_core::SimState as S;
     let look = match s.state {
         S::Booted => crate::PhoneLook::Ready,

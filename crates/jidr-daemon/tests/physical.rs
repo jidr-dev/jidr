@@ -10,7 +10,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use common::Harness;
+use common::{Harness, next_event};
 use jidr_testkit::{Call, Reply, install_fake_fn};
 use serde_json::{Value, json};
 
@@ -119,16 +119,6 @@ fn fake_adb(h: &Harness) -> PathBuf {
 
 fn calls(dir: &Path) -> String {
     std::fs::read_to_string(dir.join("calls.log")).unwrap_or_default()
-}
-
-/// Reads notifications until one with `topic` arrives.
-async fn next_event(c: &mut common::Conn, topic: &str) -> Value {
-    loop {
-        let v = c.read().await;
-        if v["method"] == "event" && v["params"]["topic"] == topic {
-            return v["params"]["data"].clone();
-        }
-    }
 }
 
 #[tokio::test]

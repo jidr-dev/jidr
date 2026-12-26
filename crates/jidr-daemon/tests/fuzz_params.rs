@@ -159,7 +159,7 @@ async fn fuzz_ten_thousand_cases() {
         Config::default(),
         TestRng::deterministic_rng(proptest::test_runner::RngAlgorithm::ChaCha),
     );
-    let (mut answered, mut errors) = (0usize, 0usize);
+    let mut errors = 0usize;
     for i in 0..CASES {
         let tree = strategy.new_tree(&mut runner).unwrap();
         match tree.current() {
@@ -190,9 +190,7 @@ async fn fuzz_ten_thousand_cases() {
                 }
             }
         }
-        answered += 1;
     }
-    assert_eq!(answered, CASES);
     assert!(
         errors > CASES / 2,
         "most fuzz cases should be rejected ({errors})"

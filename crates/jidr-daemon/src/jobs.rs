@@ -2,7 +2,7 @@
 //! background with progress, cancel and a waitable result.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -14,6 +14,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use uuid::Uuid;
+
+use crate::state::lock;
 
 /// Finished jobs kept for `jobs.get` / `jobs.list`.
 const KEEP_FINISHED: usize = 200;
@@ -51,10 +53,6 @@ struct Entry {
 #[derive(Debug, Default)]
 pub struct JobManager {
     entries: Mutex<VecDeque<(Uuid, Entry)>>,
-}
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl JobManager {
