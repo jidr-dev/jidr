@@ -628,7 +628,7 @@ mod remote_hosts {
 
     #[tokio::test]
     async fn remote_host_lists_commands_takes_screenshots_and_taps() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = jidr_testkit::short_tempdir().unwrap();
         let d = TestDaemon::start(tmp.path()).await.unwrap();
         let calls = Arc::new(Mutex::new(Vec::new()));
         let seen = calls.clone();
@@ -682,7 +682,7 @@ mod remote_hosts {
 
     #[tokio::test]
     async fn remote_host_command_run_uploads_the_apk_it_installs() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = jidr_testkit::short_tempdir().unwrap();
         let d = TestDaemon::start(tmp.path()).await.unwrap();
         running_device(&d).await;
         let calls = Arc::new(Mutex::new(Vec::new()));
@@ -722,7 +722,7 @@ mod remote_hosts {
 
     #[tokio::test]
     async fn remote_host_without_the_input_commands_is_daemon_stale() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = jidr_testkit::short_tempdir().unwrap();
         // No widgets provider: this server has no `input.tap`.
         let d = TestDaemon::start(tmp.path()).await.unwrap();
         running_device(&d).await;
@@ -788,7 +788,7 @@ mod remote_hosts {
     /// deleted while the job still uses it (it is, once the job ended).
     #[tokio::test]
     async fn command_run_follows_its_job_through_a_killed_ssh() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = jidr_testkit::short_tempdir().unwrap();
         let (started, release) = (
             Arc::new(tokio::sync::Notify::new()),
             Arc::new(tokio::sync::Notify::new()),
@@ -844,7 +844,7 @@ mod remote_hosts {
     /// `ssh` dies, so it doesn't run into the grace period.
     #[tokio::test]
     async fn lease_survives_a_killed_ssh() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = jidr_testkit::short_tempdir().unwrap();
         let d = TestDaemon::start(tmp.path()).await.unwrap();
         let human = Client::connect(&d.paths.endpoint(), "test").await.unwrap();
         human

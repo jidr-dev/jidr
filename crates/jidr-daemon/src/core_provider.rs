@@ -1568,6 +1568,33 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn daemon_status_probes_again_only_once_its_cache_is_old() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = jidr_core::JidrPaths::under(tmp.path());
+        let tls = TlsListener::new(&paths, Default::default());
+        let state = State::new(
+            crate::DaemonConfig::new(paths.clone()),
+            Arc::new(jidr_backend::fake::FakeBackend::default()),
+            None,
+        )
+        .unwrap();
+        let p = CoreProvider::new(state, false, Arc::default(), Arc::new(tls));
+        remember(&p.gui_session, Some(false));
+        let bytes = async || p.daemon_status().await.unwrap()["transfers"]["bytes"].clone();
+        assert_eq!(bytes().await, 0);
+
+        std::fs::create_dir_all(paths.transfers_dir()).unwrap();
+        std::fs::write(paths.transfers_dir().join("f"), b"12345").unwrap();
+        assert_eq!(bytes().await, 0, "not measured again");
+        let status = p.daemon_status().await.unwrap();
+        assert_eq!(status["gui_session"], false, "not probed again");
+
+        let old = Instant::now().checked_sub(STATUS_CACHE).unwrap();
+        *p.transfers_bytes.lock().unwrap() = Some((old, 0));
+        assert_eq!(bytes().await, 5, "the old value is not reused");
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn the_gui_session_probe_follows_launchctl_print() {

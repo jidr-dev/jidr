@@ -3141,6 +3141,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-stream",
  "tracing",
+ "tracing-subscriber",
  "uuid",
  "windows-sys 0.61.2",
  "zip",
@@ -3197,6 +3198,7 @@ dependencies = [
  "jidr-daemon",
  "jidr-sdk",
  "jidr-testkit",
+ "jidr-tls",
  "jidr-widgets",
  "png",
  "rmcp",
@@ -3205,6 +3207,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "uuid",
 ]
