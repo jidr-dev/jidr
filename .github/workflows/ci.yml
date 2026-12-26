@@ -332,26 +332,27 @@ jobs:
         api: [30, 33, 35, "37.0"]
         # Every emulator test boots its own device, so the tests are split
         # across five jobs per API level, balanced by measured run times
-        # (each under about 15 minutes of tests). `rest` takes every binary
-        # the other shards don't name, so a new `*_emulator` binary always
-        # runs; keep its exclusion list in sync and move binaries out when it
-        # gets slow.
+        # (each about 12 minutes of tests on API 37.0, the slowest). `rest`
+        # takes every binary the other shards don't name, so a new
+        # `*_emulator` binary always runs; keep its exclusion list in sync and
+        # move binaries out when it gets slow.
         shard:
           - name: daemon
-            filter: binary(~pool_emulator) | binary(~budget_emulator) | binary(~hibernate_emulator) | binary(~resilience_emulator)
+            filter: binary(~pool_emulator) | binary(~budget_emulator) | binary(~hibernate_emulator) | binary(~resilience_emulator) | binary(~launch_emulator) | binary(~avd_emulator)
           - name: root
-            filter: binary(~props_emulator) | binary(~magisk_emulator) | binary(~adb_emulator)
+            filter: binary(~props_emulator) | binary(~magisk_emulator) | binary(~adb_emulator) | binary(~magisk_base_emulator)
           - name: cacert, mcp, ui
             filter: binary(~cacert_emulator) | binary(agent_tasks) | binary(~player_emulator) | binary(~media_emulator)
           - name: root, helper
-            filter: binary(~magisk_base_emulator) | binary(~module_emulator) | binary(~writable_emulator) | binary(~helper_emulator)
+            filter: binary(~module_emulator) | binary(~writable_emulator) | binary(~helper_emulator) | binary(~identity_emulator)
           - name: rest
             filter: >-
               (binary(~_emulator) | binary(agent_tasks))
               - (binary(~pool_emulator) | binary(~budget_emulator) | binary(~hibernate_emulator) | binary(~resilience_emulator)
-              | binary(~props_emulator) | binary(~magisk_emulator) | binary(~adb_emulator)
+              | binary(~launch_emulator) | binary(~avd_emulator)
+              | binary(~props_emulator) | binary(~magisk_emulator) | binary(~adb_emulator) | binary(~magisk_base_emulator)
               | binary(~cacert_emulator) | binary(agent_tasks) | binary(~player_emulator) | binary(~media_emulator)
-              | binary(~magisk_base_emulator) | binary(~module_emulator) | binary(~writable_emulator) | binary(~helper_emulator))
+              | binary(~module_emulator) | binary(~writable_emulator) | binary(~helper_emulator) | binary(~identity_emulator))
     steps:
       - uses: actions/checkout@v4
       - name: Enable KVM
@@ -443,16 +444,17 @@ jobs:
     # part of `emulator-gate`, so a red run here never blocks a merge.
     # Skipped when only docs/site/Markdown change, like the Linux job.
     #
-    # Four shards, written out (the Linux `rest` catch-all is not reused).
+    # Six shards, written out (the Linux `rest` catch-all is not reused), each
+    # about 12 minutes of tests or less: a test takes 3 to 8 minutes under WHPX.
     # Left out on purpose; docs/parity.md lists them:
     #   cacert_emulator, agent_tasks, module_emulator, writable_emulator,
     #   helper_emulator, media_emulator, identity_emulator, screen_emulator, and
     #   the widget binaries audio, gamepad, gps, proxy and widgets_emulator.
     #
-    # No on-device helper and no fingerprint dex steps: nothing in these four
+    # No on-device helper and no fingerprint dex steps: nothing in these
     # shards uses them. The helper is started by `root.helper.status`,
     # `identity.set` and `network.shaping.*` (helper_emulator and
-    # identity_emulator call them; none of the four shards does), and the
+    # identity_emulator call them; none of these shards does), and the
     # dex only by the fingerprint widget (widgets_emulator). Neither is built
     # on a Windows host (see the `windows-helper` job).
     name: emulator tests (Windows WHPX, API 35, ${{ matrix.shard.name }})
@@ -473,11 +475,15 @@ jobs:
       matrix:
         shard:
           - name: daemon
-            filter: binary(~pool_emulator) | binary(~budget_emulator) | binary(~hibernate_emulator) | binary(~resilience_emulator)
+            filter: binary(~budget_emulator) | binary(~hibernate_emulator) | binary(~resilience_emulator)
+          - name: pool, snapshot
+            filter: binary(~pool_emulator) | binary(~snapshot_emulator)
           - name: root
-            filter: binary(~props_emulator) | binary(~magisk_emulator) | binary(~adb_emulator) | binary(~magisk_base_emulator)
+            filter: binary(~props_emulator) | binary(~magisk_emulator)
+          - name: root, base
+            filter: binary(~adb_emulator) | binary(~magisk_base_emulator)
           - name: lifecycle
-            filter: binary(~launch_emulator) | binary(~avd_emulator) | binary(~snapshot_emulator)
+            filter: binary(~launch_emulator) | binary(~avd_emulator)
           - name: ui
             filter: binary(~player_emulator)
     steps:
