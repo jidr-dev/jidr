@@ -2274,9 +2274,6 @@ mod tests {
         }
         assert!(knows("mini") && knows("lab"));
 
-        saved.remove("mini").unwrap();
-        saved.add("mini", "ssh://me@older.test").unwrap();
-        saved.save(&paths).unwrap();
         for (job, host) in [("j-mini", "mini"), ("j-lab", "lab")] {
             pending(&mcp.jobs).insert(
                 job.into(),

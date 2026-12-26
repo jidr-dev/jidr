@@ -456,27 +456,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_clap_error_from_an_old_jidr_is_a_server_too_old_error() {
-        let f = Failure {
-            host: "mini",
-            destination: "me@mini",
-            port: None,
-        };
-        let e = classify(
-            &f,
-            Some(2),
-            "error: unrecognized subcommand 'dial'\n\nUsage: jidr daemon [OPTIONS]\n",
-        );
-        assert_eq!(e.code, ErrorCode::DaemonStale);
-        let data = e.data.unwrap();
-        assert_eq!(data["remote"], true);
-        assert_eq!(data["server_too_old"], true);
-        let usage = JidrError::usage("invalid params: unknown field `protocol`");
-        assert!(is_old_hello(&usage));
-        assert!(!is_old_hello(&JidrError::usage("unknown field `name`")));
-    }
-
     /// RV2-8 / R4a-2: `is_old_hello` matches what a daemon from before D53
     /// answers to a `hello` that carries `protocol`, made the way it made it:
     /// its `HelloParams` had no `protocol` and denied unknown fields, and
@@ -531,7 +510,9 @@ mod tests {
         };
         let classified = classify(&f, Some(e.exit_code()), &stderr);
         assert_eq!(classified.code, ErrorCode::DaemonStale, "{classified:?}");
-        assert_eq!(classified.data.unwrap()["server_too_old"], true);
+        let data = classified.data.unwrap();
+        assert_eq!(data["remote"], true);
+        assert_eq!(data["server_too_old"], true);
 
         let other = classify(&f, Some(2), "error: unexpected argument '--x' found\n");
         assert_ne!(other.code, ErrorCode::DaemonStale, "{other:?}");

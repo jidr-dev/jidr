@@ -214,19 +214,38 @@ async fn cache_prune_takes_any_age() {
     h.stop().await;
 }
 
+fn schemas() -> &'static [Value] {
+    static SCHEMAS: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
+    SCHEMAS.get_or_init(|| {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemon = jidr_daemon::Daemon::builder(
+            jidr_daemon::DaemonConfig {
+                paths: jidr_core::JidrPaths::under(tmp.path()),
+                studio_sdk: None,
+                idle_timeout: None,
+                sdk_repo: None,
+            },
+            std::sync::Arc::new(jidr_backend::fake::FakeBackend::new()),
+        )
+        .build()
+        .unwrap();
+        daemon
+            .registry()
+            .list()
+            .iter()
+            .map(|spec| spec.params.clone())
+            .collect()
+    })
+}
+
 proptest! {
     #![proptest_config(Config { cases: 2_000, .. Config::default() })]
 
     /// The validator itself never panics, whatever the schema's params.
     #[test]
     fn validator_never_panics(params in json_value()) {
-        let tmp = tempfile::tempdir().unwrap();
-        let daemon = jidr_daemon::Daemon::builder(
-            jidr_daemon::DaemonConfig { paths: jidr_core::JidrPaths::under(tmp.path()), studio_sdk: None, idle_timeout: None, sdk_repo: None, },
-            std::sync::Arc::new(jidr_backend::fake::FakeBackend::new()),
-        ).build().unwrap();
-        for spec in daemon.registry().list() {
-            let _ = jidr_daemon::validate::validate(&spec.params, &params);
+        for schema in schemas() {
+            let _ = jidr_daemon::validate::validate(schema, &params);
         }
     }
 }

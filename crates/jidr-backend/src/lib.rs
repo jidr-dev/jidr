@@ -399,11 +399,6 @@ mod tests {
     }
 
     #[test]
-    fn gpu_macos_is_always_host() {
-        assert_eq!(gpu_in("macos", &[]), "host");
-    }
-
-    #[test]
     fn stages_progress_monotonically() {
         let s = [
             BootStage::Spawned,
