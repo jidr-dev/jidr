@@ -132,7 +132,6 @@ impl std::fmt::Display for ConfigIni {
     }
 }
 
-/// What to create.
 #[derive(Debug, Clone)]
 pub struct AvdSpec {
     /// AVD id: `[A-Za-z0-9._-]`, ≤ 64 chars.
@@ -404,23 +403,19 @@ impl AvdManager {
         }
         let to = self.dir(dst);
         let result = copy_tree(&from, &to, RUNTIME_ENTRIES).and_then(|()| {
-            let mut c = ConfigIni::read(&to.join("config.ini"))?;
-            c.set("AvdId", dst);
-            c.set("avd.ini.displayname", display_name);
-            c.write(&to.join("config.ini"))?;
-            let api = c
-                .get("target")
-                .and_then(|t| t.strip_prefix("android-"))
-                .and_then(|a| a.parse().ok())
-                .unwrap_or(0);
+            let api = rename_clone(&to, dst, display_name)?;
             self.write_pointer(dst, api)?;
             self.info(dst)
         });
         if result.is_err() {
-            let _ = std::fs::remove_dir_all(&to);
-            let _ = std::fs::remove_file(self.ini(dst));
+            self.discard_clone(dst);
         }
         result
+    }
+
+    fn discard_clone(&self, dst: &str) {
+        let _ = std::fs::remove_dir_all(self.dir(dst));
+        let _ = std::fs::remove_file(self.ini(dst));
     }
 
     /// Copies an AVD with one of its snapshots (D42, Phase 13b): a
@@ -446,10 +441,7 @@ impl AvdManager {
         let to = self.dir(dst);
         let result = crate::cow::cow_copy(&from, &to).and_then(|method| {
             prune_clone(&to, snapshot)?;
-            let mut c = ConfigIni::read(&to.join("config.ini"))?;
-            c.set("AvdId", dst);
-            c.set("avd.ini.displayname", display_name);
-            c.write(&to.join("config.ini"))?;
+            let api = rename_clone(&to, dst, display_name)?;
             for ini in [
                 to.join("hardware-qemu.ini"),
                 to.join("snapshots").join(snapshot).join("hardware.ini"),
@@ -461,17 +453,11 @@ impl AvdManager {
                         .ctx(ErrorCode::Sdk, format!("writing {}", ini.display()))?;
                 }
             }
-            let api = c
-                .get("target")
-                .and_then(|t| t.strip_prefix("android-"))
-                .and_then(|a| a.parse().ok())
-                .unwrap_or(0);
             self.write_pointer(dst, api)?;
             Ok(method)
         });
         if result.is_err() {
-            let _ = std::fs::remove_dir_all(&to);
-            let _ = std::fs::remove_file(self.ini(dst));
+            self.discard_clone(dst);
         }
         result
     }
@@ -493,18 +479,7 @@ impl AvdManager {
         let dir = self.require(name)?;
         self.ensure_stopped(name)?;
         for entry in USER_DATA_ENTRIES {
-            let p = dir.join(entry);
-            let res = if p.is_dir() {
-                std::fs::remove_dir_all(&p)
-            } else {
-                std::fs::remove_file(&p)
-            };
-            match res {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(JidrError::sdk(format!("removing {}: {e}", p.display())));
-                }
-                _ => {}
-            }
+            remove_any(&dir.join(entry))?;
         }
         Ok(())
     }
@@ -634,6 +609,17 @@ fn remove_locks(dir: &Path) -> JidrResult<()> {
         }
     }
     Ok(())
+}
+
+fn rename_clone(dir: &Path, name: &str, display_name: &str) -> JidrResult<u32> {
+    let mut c = ConfigIni::read(&dir.join("config.ini"))?;
+    c.set("AvdId", name);
+    c.set("avd.ini.displayname", display_name);
+    c.write(&dir.join("config.ini"))?;
+    Ok(c.get("target")
+        .and_then(|t| t.strip_prefix("android-"))
+        .and_then(|a| a.parse().ok())
+        .unwrap_or(0))
 }
 
 fn remove_any(path: &Path) -> JidrResult<()> {

@@ -57,20 +57,11 @@ impl Out {
 
     /// Progress of a job, on stderr.
     pub fn progress(&self, job: &Job) {
-        if self.json || self.quiet {
-            return;
-        }
         let pct = job
             .progress
             .map(|p| format!("{:>3.0}%", p * 100.0))
             .unwrap_or_else(|| "  …".into());
-        let mut stderr = std::io::stderr().lock();
-        if std::io::stderr().is_terminal() {
-            let _ = write!(stderr, "\r\x1b[2K[{pct}] {} {}", job.kind, job.message);
-        } else {
-            let _ = writeln!(stderr, "[{pct}] {} {}", job.kind, job.message);
-        }
-        let _ = stderr.flush();
+        self.progress_text(&format!("[{pct}] {} {}", job.kind, job.message));
     }
 
     /// Ends a progress line.
@@ -461,7 +452,6 @@ pub fn commands(v: &Value) -> String {
     table(&["COMMAND", "FLAGS", "DESCRIPTION"], rows)
 }
 
-/// Pretty JSON for results without a dedicated view.
 /// Any `root.cacert.*` result: install, list/verify or remove.
 pub fn certs(v: &Value) -> String {
     let s = |v: &Value| v.as_str().unwrap_or("?").to_string();
@@ -774,6 +764,7 @@ pub fn identity(v: &Value) -> String {
     )
 }
 
+/// Pretty JSON for results without a dedicated view.
 pub fn pretty(v: &Value) -> String {
     serde_json::to_string_pretty(v).unwrap_or_default()
 }

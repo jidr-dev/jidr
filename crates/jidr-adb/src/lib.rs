@@ -147,12 +147,10 @@ impl Adb {
             .map_err(|e| JidrError::sdk(format!("cannot run adb at {}: {e}", self.bin.display())))
     }
 
-    /// Runs adb and returns its output, whatever the exit status.
-    pub async fn raw(&self, args: &[&str]) -> JidrResult<Output> {
-        let child = self.command(args).spawn().map_err(|e| {
-            JidrError::sdk(format!("cannot run adb at {}: {e}", self.bin.display()))
-        })?;
-        let out = tokio::time::timeout(self.timeout, child.wait_with_output())
+    /// Runs adb until it exits or the timeout passes.
+    async fn wait(&self, args: &[&str]) -> JidrResult<std::process::Output> {
+        let child = self.spawn(args)?;
+        tokio::time::timeout(self.timeout, child.wait_with_output())
             .await
             .map_err(|_| {
                 JidrError::unexpected(format!(
@@ -161,7 +159,12 @@ impl Adb {
                     self.timeout.as_secs()
                 ))
             })?
-            .map_err(|e| JidrError::unexpected(format!("adb {}: {e}", args.join(" "))))?;
+            .map_err(|e| JidrError::unexpected(format!("adb {}: {e}", args.join(" "))))
+    }
+
+    /// Runs adb and returns its output, whatever the exit status.
+    pub async fn raw(&self, args: &[&str]) -> JidrResult<Output> {
+        let out = self.wait(args).await?;
         Ok(Output {
             status: out.status.code(),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -212,19 +215,7 @@ impl Adb {
     pub async fn exec_out(&self, args: &[&str]) -> JidrResult<Vec<u8>> {
         let mut all = vec!["exec-out"];
         all.extend_from_slice(args);
-        let child = self.command(&all).spawn().map_err(|e| {
-            JidrError::sdk(format!("cannot run adb at {}: {e}", self.bin.display()))
-        })?;
-        let out = tokio::time::timeout(self.timeout, child.wait_with_output())
-            .await
-            .map_err(|_| {
-                JidrError::unexpected(format!(
-                    "adb {} timed out after {} s",
-                    all.join(" "),
-                    self.timeout.as_secs()
-                ))
-            })?
-            .map_err(|e| JidrError::unexpected(format!("adb {}: {e}", all.join(" "))))?;
+        let out = self.wait(&all).await?;
         if out.status.success() {
             return Ok(out.stdout);
         }
@@ -610,10 +601,6 @@ impl Adb {
                 out.stdout.trim()
             )))
         }
-    }
-
-    pub async fn disconnect(&self, addr: &str) -> JidrResult<()> {
-        self.raw(&["disconnect", addr]).await.map(|_| ())
     }
 
     /// Waits until `adb -s <serial>` reports `device`.

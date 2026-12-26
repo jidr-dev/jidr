@@ -413,12 +413,7 @@ impl Bridge {
             // It updates its job's row (`app::job_progress`): a reload a
             // tick would ask the daemon, and adb, for everything again.
             "job.progress" => false,
-            t => {
-                t.starts_with("device.")
-                    || t.starts_with("job.")
-                    || t.starts_with("pool.")
-                    || t.starts_with("physical.")
-            }
+            t => t.starts_with("device.") || t.starts_with("job.") || t.starts_with("pool."),
         }
     }
 

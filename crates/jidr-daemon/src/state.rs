@@ -365,6 +365,20 @@ impl State {
         f(&mut lock(&self.store))
     }
 
+    /// Stores a device whose AVD was just made; the AVD goes when the store
+    /// refuses it.
+    pub(crate) fn insert_device(&self, device: &Device) -> JidrResult<()> {
+        if let Err(e) = self.with_store(|s| s.insert(device.clone())) {
+            let _ = self.avds().delete(&device.avd);
+            return Err(e);
+        }
+        self.emit(
+            "device.created",
+            json!({ "device": device.id, "name": device.name }),
+        );
+        Ok(())
+    }
+
     pub fn instance(&self, id: Uuid) -> Option<InstanceInfo> {
         lock(&self.instances).get(&id).cloned()
     }
@@ -552,9 +566,9 @@ impl State {
         off
     }
 
-    fn launch_spec(&self, d: &Device) -> JidrResult<(LaunchSpec, Sdk)> {
+    fn launch_spec(&self, d: &Device) -> JidrResult<LaunchSpec> {
         let sdks = self.sdks();
-        let image_sdk = sdks.find_image(&d.image).cloned().ok_or_else(|| {
+        let image_sdk = sdks.find_image(&d.image).ok_or_else(|| {
             JidrError::sdk(format!(
                 "system image {} is not installed; run `jidr image install {}:{}`",
                 d.image.package(),
@@ -563,18 +577,15 @@ impl State {
             ))
         })?;
         let tools = sdks.tools()?.clone();
-        Ok((
-            LaunchSpec {
-                avd: d.avd.clone(),
-                avd_home: self.paths.avd_home(),
-                sdk_root: image_sdk.root.clone(),
-                sysdir: image_sdk.image_dir(&d.image),
-                emulator: tools.emulator(),
-                adb: tools.adb(),
-                log_dir: self.paths.device_logs(&d.avd),
-            },
-            image_sdk,
-        ))
+        Ok(LaunchSpec {
+            avd: d.avd.clone(),
+            avd_home: self.paths.avd_home(),
+            sdk_root: image_sdk.root.clone(),
+            sysdir: image_sdk.image_dir(&d.image),
+            emulator: tools.emulator(),
+            adb: tools.adb(),
+            log_dir: self.paths.device_logs(&d.avd),
+        })
     }
 
     async fn run_boot_hooks(&self, device: &Device) {
@@ -660,7 +671,7 @@ impl DaemonContext for State {
             }
             lock(&self.instances).remove(&id);
         }
-        let (spec, _) = self.launch_spec(&device)?;
+        let spec = self.launch_spec(&device)?;
         for cam in [&device.launch.camera_back, &device.launch.camera_front]
             .into_iter()
             .flatten()

@@ -129,7 +129,10 @@ impl Emu {
         let link = paths.sdk().join(image.sysdir());
         if !dir.starts_with(test_sdk()) {
             std::fs::create_dir_all(link.parent().unwrap()).unwrap();
-            link_dir(&dir, &link.trim_end());
+            link_dir(
+                &dir,
+                &PathBuf::from(link.to_string_lossy().trim_end_matches('/')),
+            );
         }
         let daemon = Daemon::builder(
             DaemonConfig {
@@ -196,16 +199,5 @@ impl Emu {
         if let Some(t) = self.task.take() {
             let _ = t.await;
         }
-    }
-}
-
-/// `Path::trim_end` for a sysdir with a trailing slash.
-trait TrimEnd {
-    fn trim_end(&self) -> PathBuf;
-}
-
-impl TrimEnd for PathBuf {
-    fn trim_end(&self) -> PathBuf {
-        PathBuf::from(self.to_string_lossy().trim_end_matches('/'))
     }
 }

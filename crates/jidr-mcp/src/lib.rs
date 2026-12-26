@@ -527,8 +527,6 @@ pub async fn serve_stdio_with(targets: Targets, opts: McpOptions) -> JidrResult<
     Ok(())
 }
 
-// ---- tool params --------------------------------------------------------
-
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct CommandListArgs {
@@ -1558,11 +1556,7 @@ impl JidrMcp {
             tool::<PoolGetArgs>(
                 "pool_get",
                 "Get your own throwaway Android device: a fresh clone of a base, booted in seconds, on this machine, on the saved host `host`, or with host \"any\" on the host that has the base and the most free RAM (`placed` says where and why). Returns its serial, its `host` and its `device_ref`: pass device_ref as `device` to the other tools. Use that device, never the user's (e.g. not emulator-5554). Call pool_release when done.",
-                ToolAnnotations::new()
-                    .read_only(false)
-                    .destructive(false)
-                    .idempotent(false)
-                    .open_world(false),
+                interacts(),
             ),
             tool::<PoolReleaseArgs>(
                 "pool_release",
@@ -1576,11 +1570,7 @@ impl JidrMcp {
             tool::<SimLeaseArgs>(
                 "simulator_lease",
                 "Get your own fresh iOS simulator (needs Xcode on this Mac, on the saved Mac `host`, or with host \"any\" on the Mac with the most free RAM): created, booted and slimmed for you (about 1 GB of RAM; `slim: false` for a stock one), with input ready (a few minutes; longer the first time or on a busy Mac). Returns its UDID, its `host` and its `device_ref`; pass device_ref as `device` to screenshot/tap/swipe/type_text/press_key/ui_dump, never another simulator's. It's deleted when this session ends; call simulator_release when done. Other simulator.* commands (install, launch, open_url, location, appearance, privacy…) go through command_run.",
-                ToolAnnotations::new()
-                    .read_only(false)
-                    .destructive(false)
-                    .idempotent(false)
-                    .open_world(false),
+                interacts(),
             ),
             tool::<SimReleaseArgs>(
                 "simulator_release",
@@ -1599,20 +1589,12 @@ impl JidrMcp {
             tool::<JobWaitArgs>(
                 "jobs_wait",
                 "Wait for a job that command_run returned as pending, on the host it runs on, up to timeout_s (0: just check it). Returns what command_run would have: the result once it succeeds (files the command wrote fetched to your paths, a pool.get or simulator.lease lease recorded, with its device_ref), its error once it fails, or the job again while it runs.",
-                ToolAnnotations::new()
-                    .read_only(false)
-                    .destructive(false)
-                    .idempotent(true)
-                    .open_world(false),
+                idempotent(),
             ),
             tool::<JobArgs>(
                 "jobs_cancel",
                 "Cancel a running job; the device stays as it was before.",
-                ToolAnnotations::new()
-                    .read_only(false)
-                    .destructive(false)
-                    .idempotent(true)
-                    .open_world(false),
+                idempotent(),
             ),
             tool::<DeviceArgs>(
                 "screenshot",

@@ -19,7 +19,7 @@ use crate::licenses::{self, PendingLicense};
 use crate::model::Exhausted;
 use crate::{AppWindow, DeviceForm, PaletteItem, RootChoice};
 
-fn models<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
+pub(crate) fn models<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
     ModelRc::new(VecModel::from(v))
 }
 
@@ -679,19 +679,16 @@ fn submit(c: &Rc<Ctx>, form: DeviceForm) {
         bridge.call("device.create", params, move |r| match r {
             Ok(dev) => {
                 toast(&w, tr!("Created {}", name));
-                if full_root
-                    && let Some(id) = dev
-                        .get("id")
-                        .and_then(|v| v.as_str())
-                        .and_then(|s| uuid::Uuid::parse_str(s).ok())
-                {
+                let Some(id) = dev
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| uuid::Uuid::parse_str(s).ok())
+                else {
+                    return;
+                };
+                if full_root {
                     crate::root::start_later(id, jidr_core::RootMode::Magisk);
-                } else if start
-                    && let Some(id) = dev
-                        .get("id")
-                        .and_then(|v| v.as_str())
-                        .and_then(|s| uuid::Uuid::parse_str(s).ok())
-                {
+                } else if start {
                     start_device(&b2, &w, id, false);
                 }
             }
@@ -836,15 +833,6 @@ fn run_palette(c: &Rc<Ctx>, item: &PaletteItem) {
         }
         _ => {}
     }
-}
-
-/// Exposed for tests: the params the sheet would send.
-pub fn create_params_for(
-    form: &DeviceForm,
-    profiles: &[HardwareProfile],
-    images: &[SystemImage],
-) -> Result<Value, String> {
-    device_form::create_params(form, profiles, images)
 }
 
 #[cfg(test)]

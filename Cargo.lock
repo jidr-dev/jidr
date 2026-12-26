@@ -3390,7 +3390,6 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tracing",
- "tracing-subscriber",
  "uuid",
  "zip",
 ]
