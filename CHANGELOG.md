@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.14.0](https://github.com/jidr-dev/jidr/compare/v0.13.0...v0.14.0) (2026-12-26)
+
+
+### Features
+
+* **mcp:** warn when proxy_set's host is a saved host's name ([558d03a](https://github.com/jidr-dev/jidr/commit/558d03af784485cb8cab91facce1c3508ef3296c))
+
+
+### Bug Fixes
+
+* **cli:** stop launchd from throttling the server daemon ([a7be652](https://github.com/jidr-dev/jidr/commit/a7be652168323ef21eb6f15c304bc405d3e3a6e0))
+* **mcp:** place on the next host when the first is lost before the lease ([679a005](https://github.com/jidr-dev/jidr/commit/679a0051530770ea0e43a7784671497984537623))
+* **scripts:** find a sibling worktree's target/ on Linux ([58b7c12](https://github.com/jidr-dev/jidr/commit/58b7c120457d8a31a319a7cca995607011c4d67b))
+
 ## [0.13.0](https://github.com/jidr-dev/jidr/compare/v0.12.0...v0.13.0) (2026-12-25)
 
 
