@@ -23,8 +23,8 @@ component SetTab inherits Rectangle {
         colorize: on ? Theme.text-primary : Theme.text-secondary;
     }
     T {
-        y: 31px;
-        height: 12px;
+        y: 31px - self.spill;
+        height: 12px + 2 * self.spill;
         text: root.text;
         font-size: 11px;
         font-weight: 500;
@@ -43,9 +43,9 @@ component Row inherits Rectangle {
     height: row-height;
     T {
         x: Theme.rtl ? parent.width - 180px : 0px;
-        y: 6px;
+        y: 6px - self.spill;
         width: 180px;
-        height: 18px;
+        height: 18px + 2 * self.spill;
         text: root.label;
         role: Role.label;
         color: Theme.text-secondary;
@@ -183,9 +183,9 @@ component HostPanel inherits Panel {
     height: 96px;
     name := T {
         x: Theme.rtl ? parent.width - 16px - self.width : 16px;
-        y: 12px;
+        y: 12px - self.spill;
         width: min(self.preferred-width, parent.width - 340px);
-        height: 18px;
+        height: 18px + 2 * self.spill;
         text: root.host.name;
         font-weight: 600;
     }
@@ -215,9 +215,9 @@ component HostPanel inherits Panel {
     }
     T {
         x: 16px;
-        y: 56px;
+        y: 56px - self.spill;
         width: parent.width - 32px;
-        height: 16px;
+        height: 16px + 2 * self.spill;
         text: root.host.testing ? @tr("Testing…") : root.host.probe == "" ? @tr("Not tested yet.") : root.host.probe;
         font-size: 12px;
         color: root.host.probe-failed && !root.host.testing ? Theme.negative : Theme.text-secondary;
@@ -225,9 +225,9 @@ component HostPanel inherits Panel {
     }
     if root.host.hint != "" && !root.host.testing: Hint {
         x: 16px;
-        y: 74px;
+        y: 74px - self.spill;
         width: parent.width - 32px;
-        height: 15px;
+        height: 15px + 2 * self.spill;
         text: root.host.hint;
     }
     HorizontalLayout {
@@ -410,7 +410,7 @@ export component SettingsWindow inherits Window {
         Rectangle { height: 1px; background: Theme.border-subtle; }
         Row {
             label: @tr("Map tiles");
-            row-height: 100px;
+            row-height: tiles-hint.y + tiles-hint.height;
             Select {
                 y: 0px;
                 options: root.tile-options;
@@ -428,11 +428,11 @@ export component SettingsWindow inherits Window {
                 enabled: root.tile-choice == root.tile-options.length - 1;
                 accepted(t) => { root.tiles-changed(root.tile-choice, t); }
             }
-            Hint {
+            tiles-hint := Hint {
                 x: 0px;
                 y: 76px;
                 width: parent.cw;
-                height: 24px;
+                height: max(24px, self.preferred-height);
                 text: @tr("Pick Custom to use your own tile server. The attribution stays visible on the GPS map.");
             }
         }
@@ -565,9 +565,9 @@ export component SettingsWindow inherits Window {
             }
             Hint {
                 x: Theme.rtl ? 120px : 70px;
-                y: 44px;
+                y: 44px - self.spill;
                 width: parent.cw - 200px;
-                height: 15px;
+                height: 15px + 2 * self.spill;
                 text: root.sdk-note;
             }
             Button {
@@ -600,7 +600,7 @@ export component SettingsWindow inherits Window {
             Hint {
                 x: Theme.rtl ? 110px : 64px;
                 width: parent.cw - 180px;
-                height: 15px;
+                height: 15px + 2 * self.spill;
                 text: @tr("Magisk and finished downloads. Safe to clear.");
             }
             Button {
@@ -619,12 +619,12 @@ export component SettingsWindow inherits Window {
         width: bw;
         spacing: 14px;
         T {
-            height: 20px;
+            height: 20px + 2 * self.spill;
             text: @tr("Add Jidr to Claude");
             role: Role.title;
         }
         T {
-            height: 38px;
+            height: max(38px, self.preferred-height);
             text: @tr("Jidr runs an MCP server, so an agent can take screenshots, tap, type and read logs. While it drives, the device shows Busy · in use by agent and you can watch in the device window.");
             color: Theme.text-secondary;
             wrap: word-wrap;
@@ -634,17 +634,17 @@ export component SettingsWindow inherits Window {
             height: 62px;
             T {
                 x: Theme.rtl ? parent.width - 16px - self.width : 16px;
-                y: 13px;
+                y: 13px - self.spill;
                 width: parent.width - 220px;
-                height: 18px;
+                height: 18px + 2 * self.spill;
                 text: @tr("Claude Desktop");
                 font-weight: 600;
             }
             T {
                 x: Theme.rtl ? parent.width - 16px - self.width : 16px;
-                y: 32px;
+                y: 32px - self.spill;
                 width: parent.width - 220px;
-                height: 16px;
+                height: 16px + 2 * self.spill;
                 text: @tr("Adds the server to claude_desktop_config.json. Restart Claude after.");
                 font-size: 12px;
                 color: Theme.text-secondary;
@@ -656,14 +656,14 @@ export component SettingsWindow inherits Window {
                 clicked => { root.add-to-claude(); }
             }
         }
-        T { height: 14px; text: @tr("Claude Code"); role: Role.caption; font-weight: 600; color: Theme.text-secondary; }
+        T { height: 14px + 2 * self.spill; text: @tr("Claude Code"); role: Role.caption; font-weight: 600; color: Theme.text-secondary; }
         Cli {
             caption: @tr("Terminal");
             code: root.mcp-command;
             prompt: true;
             copy(c) => { root.copy(c); }
         }
-        T { height: 14px; text: @tr("Any other MCP client"); role: Role.caption; font-weight: 600; color: Theme.text-secondary; }
+        T { height: 14px + 2 * self.spill; text: @tr("Any other MCP client"); role: Role.caption; font-weight: 600; color: Theme.text-secondary; }
         Cli {
             caption: @tr("mcp config (JSON)");
             code: root.mcp-json;
@@ -687,11 +687,12 @@ export component SettingsWindow inherits Window {
         y: by;
         width: bw;
         height: root.height - by - 20px;
+        property <length> list-y: intro.y + intro.height + 10px;
         T {
             x: Theme.rtl ? parent.width - self.width : 0px;
-            y: 2px;
+            y: 2px - self.spill;
             width: parent.width - 180px;
-            height: 20px;
+            height: 20px + 2 * self.spill;
             text: @tr("Remote hosts");
             role: Role.title;
         }
@@ -706,11 +707,11 @@ export component SettingsWindow inherits Window {
                 root.add-open = true;
             }
         }
-        T {
+        intro := T {
             x: 0px;
             y: 30px;
             width: parent.width;
-            height: 36px;
+            height: max(36px, self.preferred-height);
             text: @tr("Devices on these computers show in the sidebar under each host's name. The jidr CLI shares this list (jidr remote).");
             color: Theme.text-secondary;
             wrap: word-wrap;
@@ -718,9 +719,9 @@ export component SettingsWindow inherits Window {
         }
         if root.hosts-error != "": T {
             x: 0px;
-            y: 74px;
+            y: intro.y + intro.height + 8px;
             width: parent.width;
-            height: 32px;
+            height: max(32px, self.preferred-height);
             text: root.hosts-error;
             font-size: 12px;
             color: Theme.negative;
@@ -728,27 +729,27 @@ export component SettingsWindow inherits Window {
             vertical-alignment: top;
         }
         if root.hosts.length == 0 && root.hosts-error == "": Panel {
-            y: 76px;
-            height: 72px;
+            y: list-y;
+            height: max(72px, add-hint-t.y + add-hint-t.height + 19px);
             T {
                 x: 16px;
-                y: 16px;
+                y: 16px - self.spill;
                 width: parent.width - 32px;
-                height: 18px;
+                height: 18px + 2 * self.spill;
                 text: @tr("No remote hosts yet.");
                 font-weight: 600;
             }
-            Hint {
+            add-hint-t := Hint {
                 x: 16px;
                 y: 38px;
                 width: parent.width - 32px;
-                height: 15px;
+                height: max(15px, self.preferred-height);
                 text: @tr("Add one as user@host to reach it over ssh, or as jidr://host:port with a pairing token.");
             }
         }
         Scroll {
-            y: 76px;
-            height: parent.height - 76px;
+            y: list-y;
+            height: parent.height - list-y;
             content-height: root.hosts.length * 106px;
             for h[i] in root.hosts: HostPanel {
                 x: 0px;
@@ -780,9 +781,9 @@ export component SettingsWindow inherits Window {
             }
             T {
                 x: Theme.rtl ? parent.width - 80px - self.width : 80px;
-                y: 10px;
+                y: 10px - self.spill;
                 width: self.preferred-width;
-                height: 26px;
+                height: 26px + 2 * self.spill;
                 text: "Jidr";
                 role: Role.headline;
             }
@@ -831,7 +832,7 @@ export component SettingsWindow inherits Window {
                 clicked => { root.update-action(); }
             }
         }
-        T { height: 14px; text: @tr("Licences"); role: Role.caption; font-weight: 600; color: Theme.text-secondary; }
+        T { height: 14px + 2 * self.spill; text: @tr("Licences"); role: Role.caption; font-weight: 600; color: Theme.text-secondary; }
         VerticalLayout {
             spacing: 6px;
             for l in [
@@ -869,7 +870,7 @@ export component SettingsWindow inherits Window {
             Button { small: true; kind: ButtonKind.tertiary; text: @tr("Sponsor Jidr"); clicked => { root.sponsor(); } }
         }
         Hint {
-            height: 15px;
+            height: max(15px, self.preferred-height);
             text: @tr("Android is a trademark of Google LLC. Jidr is not affiliated with Google or Genymotion.");
         }
     }
@@ -878,24 +879,24 @@ export component SettingsWindow inherits Window {
     property <bool> pairing: root.needs-token(root.add-address);
     property <length> add-body: root.pairing ? 300px : 220px;
     TopLayer { layer: root.remove-open ? 2 : root.add-open ? 1 : 0; }
-    if root.add-open: Sheet {
+    if root.add-open: add-sheet := Sheet {
         y: 0px;
         height: root.height;
         title: @tr("Add a host");
         subtitle: @tr("Run devices on another computer that has jidr installed.");
         sheet-width: 520px;
-        body-height: root.add-body;
+        body-height: max(root.add-body, add-form.preferred-height + 12px);
         dismiss => {
             if !root.add-busy {
                 root.add-open = false;
                 root.add-token = "";
             }
         }
-        VerticalLayout {
+        add-form := VerticalLayout {
             x: 20px;
             y: 0px;
             width: 480px;
-            height: root.add-body - 12px;
+            height: add-sheet.body-height - 12px;
             spacing: 12px;
             alignment: start;
             Field {
@@ -931,7 +932,7 @@ export component SettingsWindow inherits Window {
                 }
             }
             if root.add-error != "": T {
-                height: 32px;
+                height: max(32px, self.preferred-height);
                 text: root.add-error;
                 font-size: 12px;
                 color: Theme.negative;
@@ -940,14 +941,14 @@ export component SettingsWindow inherits Window {
                 overflow: elide;
             }
             if root.add-hint != "": Hint {
-                height: 30px;
+                height: max(30px, self.preferred-height);
                 text: root.add-hint;
                 wrap: word-wrap;
                 vertical-alignment: top;
             }
         }
         SheetFooter {
-            y: root.add-body;
+            y: add-sheet.body-height;
             width: 520px;
             HorizontalLayout {
                 x: Theme.rtl ? 20px : parent.width - 20px - self.preferred-width;

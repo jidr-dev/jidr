@@ -197,8 +197,8 @@ export component SidebarDevice inherits Rectangle {
         }
         T {
             x: Theme.rtl ? badge.x + badge.width + 6px : 8px;
-            y: 8px;
-            height: 20px;
+            y: 8px - self.spill;
+            height: 20px + 2 * self.spill;
             width: parent.width - 22px - badge.width;
             text: device.name;
             role: Role.label;
@@ -248,9 +248,9 @@ export component BudgetMeter inherits Rectangle {
     }
     T {
         x: Theme.rtl ? 12px : 32px;
-        y: 10px;
+        y: 10px - self.spill;
         width: parent.width - 44px;
-        height: 18px;
+        height: 18px + 2 * self.spill;
         text: @tr("{} of ~{n} device fit" | "{} of ~{n} devices fit" % root.budget.fit, root.budget.running);
         role: Role.label;
         font-weight: 600;
@@ -313,9 +313,9 @@ export component JobRow inherits Rectangle {
     property <bool> stacked: job.eta != "" && detail.preferred-width + 8px + eta.preferred-width > text-w;
     T {
         x: text-x;
-        y: 11px;
+        y: 11px - self.spill;
         width: text-w;
-        height: 16px;
+        height: 16px + 2 * self.spill;
         text: job.title;
         role: Role.label;
         font-weight: 600;
@@ -329,9 +329,9 @@ export component JobRow inherits Rectangle {
     }
     detail := T {
         x: text-x;
-        y: 39px;
+        y: 39px - self.spill;
         width: text-w;
-        height: 14px;
+        height: 14px + 2 * self.spill;
         text: job.detail;
         role: Role.caption;
         mono: true;
@@ -339,9 +339,9 @@ export component JobRow inherits Rectangle {
     }
     eta := T {
         x: text-x;
-        y: stacked ? 55px : 39px;
+        y: (stacked ? 55px : 39px) - self.spill;
         width: text-w;
-        height: 14px;
+        height: 14px + 2 * self.spill;
         text: job.eta;
         role: Role.caption;
         color: Theme.text-tertiary;
@@ -373,7 +373,7 @@ export component HostHeader inherits Rectangle {
         : host.state == ConnState.offline ? Tone.negative
         : host.state == ConnState.needs-attention ? Tone.warning
         : Tone.transition;
-    height: 30px + (unreachable ? 28px : 0px) + (attention ? 54px : 0px);
+    height: 30px + (unreachable ? 28px : 0px) + (attention ? why.height + 24px : 0px);
     head := Rectangle {
         y: 0px;
         height: 30px;
@@ -402,9 +402,9 @@ export component HostHeader inherits Rectangle {
         }
         T {
             x: Theme.rtl ? 8px : 42px;
-            y: 8px;
+            y: 8px - self.spill;
             width: parent.width - 50px;
-            height: 14px;
+            height: 14px + 2 * self.spill;
             text: root.host.text;
             font-size: 11px;
             font-weight: 600;
@@ -425,11 +425,12 @@ export component HostHeader inherits Rectangle {
         text: @tr("Try again");
         clicked => { root.retry(); }
     }
-    if root.attention: T {
+    why := T {
+        visible: root.attention;
         x: Theme.rtl ? 8px : 42px;
         y: 31px;
         width: parent.width - 50px;
-        height: 30px;
+        height: max(30px, self.preferred-height);
         text: root.host.attention;
         role: Role.caption;
         color: Theme.text-secondary;
@@ -439,7 +440,7 @@ export component HostHeader inherits Rectangle {
     }
     if root.attention: Rectangle {
         x: Theme.rtl ? parent.width - 42px - self.width : 42px;
-        y: 63px;
+        y: why.y + why.height + 2px;
         width: link.preferred-width;
         height: 18px;
         link := T {
@@ -507,7 +508,7 @@ component HostSection inherits VerticalLayout {
             }
         }
         if root.host.devices.length == 0: T {
-            height: 40px;
+            height: max(40px, self.preferred-height);
             x: 8px;
             width: parent.width - 16px;
             text: !root.host.local ? @tr("No devices on this host.")
@@ -634,7 +635,7 @@ export component Sidebar inherits Rectangle {
                 }
             }
             if root.devices.length == 0: T {
-                height: 40px;
+                height: max(40px, self.preferred-height);
                 x: 8px;
                 width: parent.width - 16px;
                 text: root.sdk-ready ? @tr("No devices yet. Create one with {}.", Platform.cmd("N")) : @tr("No devices yet. They appear here once the SDK is ready.");

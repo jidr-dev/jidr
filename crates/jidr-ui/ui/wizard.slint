@@ -77,9 +77,9 @@ component DownloadRow inherits Rectangle {
     property <length> tw: root.width - 68px;
     T {
         x: tx;
-        y: 12px;
+        y: 12px - self.spill;
         width: tw;
-        height: 18px;
+        height: 18px + 2 * self.spill;
         text: job.title;
         font-weight: 600;
     }
@@ -91,9 +91,9 @@ component DownloadRow inherits Rectangle {
     }
     T {
         x: tx;
-        y: job.tone == JobTone.running ? 46px : 34px;
+        y: (job.tone == JobTone.running ? 46px : 34px) - self.spill;
         width: tw;
-        height: 14px;
+        height: 14px + 2 * self.spill;
         text: job.detail;
         role: Role.caption;
         mono: true;
@@ -101,9 +101,9 @@ component DownloadRow inherits Rectangle {
     }
     T {
         x: tx;
-        y: job.tone == JobTone.running ? 46px : 34px;
+        y: (job.tone == JobTone.running ? 46px : 34px) - self.spill;
         width: tw;
-        height: 14px;
+        height: 14px + 2 * self.spill;
         text: job.eta;
         role: Role.caption;
         color: Theme.text-tertiary;
@@ -204,20 +204,20 @@ export component SetupWindow inherits Window {
     // Heading + lede per step.
     T {
         x: bx;
-        y: by;
+        y: by - self.spill;
         width: bw;
-        height: 26px;
+        height: 26px + 2 * self.spill;
         role: Role.headline;
         text: root.step == 1 ? (root.sdk-found ? @tr("Found an Android SDK") : (Platform.mac ? @tr("No Android SDK on this Mac") : @tr("No Android SDK on this computer")))
             : root.step == 2 ? @tr("Accept Google's SDK license")
             : root.step == 3 ? (root.downloads-done ? @tr("Downloaded") : @tr("Downloading"))
             : @tr("Create your first device");
     }
-    T {
+    lede := T {
         x: bx;
         y: by + 32px;
         width: bw;
-        height: 36px;
+        height: max(36px, self.preferred-height);
         wrap: word-wrap;
         vertical-alignment: top;
         color: Theme.text-secondary;
@@ -227,10 +227,12 @@ export component SetupWindow inherits Window {
             : @tr("Defaults are filled in. Change what you need, then create.");
     }
 
+    property <length> body-y: lede.y + lede.height + 12px;
+
     // 1 · detection + plan.
     if root.step == 1: Rectangle {
         x: bx;
-        y: by + 80px;
+        y: body-y;
         width: bw;
         height: root.detect.length * 41px;
         border-radius: Theme.radius-lg;
@@ -269,9 +271,9 @@ export component SetupWindow inherits Window {
     }
     if root.step == 1: T {
         x: bx;
-        y: by + 96px + root.detect.length * 41px;
+        y: body-y + 16px + root.detect.length * 41px - self.spill;
         width: bw;
-        height: 14px;
+        height: 14px + 2 * self.spill;
         text: @tr("Jidr will download, after you accept Google's license");
         role: Role.caption;
         font-weight: 600;
@@ -279,7 +281,7 @@ export component SetupWindow inherits Window {
     }
     if root.step == 1: Rectangle {
         x: bx;
-        y: by + 118px + root.detect.length * 41px;
+        y: body-y + 38px + root.detect.length * 41px;
         width: bw;
         height: 28px + (root.plan.length + 1) * 26px + 8px;
         border-radius: Theme.radius-lg;
@@ -334,7 +336,7 @@ export component SetupWindow inherits Window {
     // 2 · license (scroll to the end to accept).
     if root.step == 2: LicenseView {
         x: bx;
-        y: by + 80px;
+        y: body-y;
         width: bw;
         height: 250px;
         license-title: root.license-title;
@@ -343,9 +345,9 @@ export component SetupWindow inherits Window {
     }
     if root.step == 2: T {
         x: bx;
-        y: by + 342px;
+        y: body-y + 262px - self.spill;
         width: bw;
-        height: 16px;
+        height: 16px + 2 * self.spill;
         text: root.license-read ? @tr("You reached the end. Accept to continue, or decline to leave the SDK uninstalled.") : @tr("Scroll to the end to accept. Declining leaves the SDK uninstalled.");
         font-size: 12px;
         color: Theme.text-secondary;
@@ -354,16 +356,16 @@ export component SetupWindow inherits Window {
     // 3 · downloads.
     if root.step == 3: VerticalLayout {
         x: bx;
-        y: by + 80px;
+        y: body-y;
         width: bw;
         spacing: 12px;
         for d in root.downloads: DownloadRow { job: d; }
     }
     if root.step == 3 && root.error != "": T {
         x: bx;
-        y: parent.height - 70px - 24px;
+        y: parent.height - 70px - 24px - self.spill;
         width: bw;
-        height: 18px;
+        height: 18px + 2 * self.spill;
         text: root.error;
         color: Theme.negative;
     }
@@ -418,9 +420,9 @@ export component SetupWindow inherits Window {
     }
     if root.step == 4: FieldLabel {
         x: Theme.rtl ? bx + bw - self.preferred-width : bx;
-        y: by + 202px;
+        y: by + 202px - self.spill;
         width: self.preferred-width;
-        height: 16px;
+        height: 16px + 2 * self.spill;
         text: @tr("Root mode");
     }
     if root.step == 4: VerticalLayout {
@@ -437,7 +439,7 @@ export component SetupWindow inherits Window {
             changed(c) => { root.form.root = c; }
         }
         if root.error != "": T {
-            height: 18px;
+            height: 18px + 2 * self.spill;
             text: root.error;
             color: Theme.negative;
         }

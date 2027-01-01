@@ -17,6 +17,9 @@ export component T inherits Text {
     in property <bool> mono: role == Role.code || role == Role.metric || role == Role.metric-lg;
     /// Code, serials and logcat never mirror.
     in property <bool> ltr: false;
+    /// What a one-line text in a fixed box adds above and below it: a Noto Kufi
+    /// Arabic line is much taller than Geist's, and `Text` clips to its box.
+    out property <length> spill: Theme.arabic ? 0.25 * self.font-size : 0px;
     font-family: mono ? Theme.font-mono : Theme.font-ui;
     font-size: role == Role.hero ? Theme.type-hero-size
         : role == Role.display ? Theme.type-display-size
@@ -748,9 +751,9 @@ export component SectionHeader inherits Rectangle {
     height: 30px;
     T {
         x: 8px;
-        y: 12px;
+        y: 12px - self.spill;
         width: parent.width - 16px;
-        height: 14px;
+        height: 14px + 2 * self.spill;
         text: root.text;
         font-size: 11px;
         font-weight: 600;
@@ -758,8 +761,8 @@ export component SectionHeader inherits Rectangle {
     }
     if trailing != "": T {
         x: Theme.rtl ? 8px : parent.width - 8px - self.preferred-width;
-        y: 12px;
-        height: 14px;
+        y: 12px - self.spill;
+        height: 14px + 2 * self.spill;
         width: self.preferred-width;
         text: root.trailing;
         font-size: 11px;

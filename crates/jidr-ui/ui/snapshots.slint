@@ -56,9 +56,9 @@ component SnapCard inherits Rectangle {
     // Body (`.sb`).
     T {
         x: 14px;
-        y: 232px;
+        y: 232px - self.spill;
         width: parent.width - 28px;
-        height: 18px;
+        height: 18px + 2 * self.spill;
         text: snap.name;
         font-weight: 600;
     }
@@ -142,9 +142,9 @@ export component SnapshotsPage inherits Rectangle {
         }
         T {
             x: px;
-            y: 50px;
+            y: 50px - self.spill;
             width: cw;
-            height: 34px;
+            height: 34px + 2 * self.spill;
             text: @tr("Snapshots");
             role: Role.display;
         }
@@ -196,7 +196,7 @@ export component SnapshotsPage inherits Rectangle {
             x: px;
             y: 164px;
             width: cw;
-            height: 40px;
+            height: max(40px, self.preferred-height);
             text: @tr("No snapshots yet. A snapshot saves memory and disk exactly as they are, tagged with the root mode.");
             color: Theme.text-secondary;
             wrap: word-wrap;
@@ -217,14 +217,14 @@ export component SaveSnapshotDialog inherits Sheet {
     title: @tr("Save snapshot of {}", device-name);
     subtitle: @tr("Saves memory and disk exactly as they are now. Android pauses for a few seconds while it saves.");
     sheet-width: 440px;
-    body-height: 124px;
+    body-height: max(124px, form.preferred-height + 13px);
     dismiss => { root.cancel(); }
-    VerticalLayout {
+    form := VerticalLayout {
         x: 20px;
         y: 0px;
         width: root.sheet-width - 40px;
         spacing: 10px;
-        FieldLabel { height: 16px; text: @tr("Name"); }
+        FieldLabel { height: 16px + 2 * self.spill; text: @tr("Name"); }
         name-field := TextField {
             layer: root.layer;
             text: root.name;
@@ -247,7 +247,7 @@ export component SaveSnapshotDialog inherits Sheet {
                 text: root.root-tag;
             }
         }
-        Hint { height: 15px; text: root.sizes-hint; }
+        Hint { height: max(15px, self.preferred-height); text: root.sizes-hint; }
     }
     // The suggested name, selected: typing replaces it, Return keeps it.
     init => {
@@ -281,15 +281,15 @@ export component RefuseRestoreDialog inherits Sheet {
     title: @tr("Can't restore “{}”", snapshot-name);
     subtitle: "";
     sheet-width: 440px;
-    body-height: 150px;
+    body-height: max(150px, form.preferred-height + 2px);
     dismiss => { root.cancel(); }
-    VerticalLayout {
+    form := VerticalLayout {
         x: 20px;
         y: -26px;
         width: root.sheet-width - 40px;
         spacing: 10px;
         T {
-            height: 52px;
+            height: max(52px, self.preferred-height);
             text: root.body;
             font-size: 12px;
             color: Theme.text-secondary;
@@ -298,7 +298,7 @@ export component RefuseRestoreDialog inherits Sheet {
         }
         KV { key: @tr("Snapshot"); value: root.snapshot-line; key-width: 90px; }
         KV { key: @tr("Device now"); value: root.device-line; key-width: 90px; }
-        Hint { height: 30px; text: root.hint; }
+        Hint { height: max(30px, self.preferred-height); text: root.hint; }
     }
     SheetFooter {
         y: root.body-height;

@@ -58,7 +58,7 @@ export component PropsBlock inherits VerticalLayout {
     }
 
     if !editing: T {
-        height: 16px;
+        height: 16px + 2 * self.spill;
         font-size: 12px;
         color: custom ? Theme.text-secondary : Theme.text-tertiary;
         overflow: elide;
@@ -72,7 +72,7 @@ export component PropsBlock inherits VerticalLayout {
             spacing: 4px;
             property <bool> mono: i >= 4;
             T {
-                height: 14px;
+                height: 14px + 2 * self.spill;
                 role: Role.label;
                 font-size: 12px;
                 color: Theme.text-secondary;
@@ -89,7 +89,7 @@ export component PropsBlock inherits VerticalLayout {
                 accepted => { root.action("save"); }
             }
             if error-field == i: T {
-                height: 14px;
+                height: 14px + 2 * self.spill;
                 font-size: 11px;
                 color: Theme.negative;
                 overflow: elide;
@@ -100,7 +100,7 @@ export component PropsBlock inherits VerticalLayout {
         // Wrapped text reports a one-line preferred height in a layout, so
         // these get room for two lines.
         if error != "" && error-field < 0: T {
-            height: 30px;
+            height: max(30px, self.preferred-height);
             font-size: 11px;
             color: Theme.negative;
             wrap: word-wrap;
@@ -110,7 +110,7 @@ export component PropsBlock inherits VerticalLayout {
             text: error;
         }
         T {
-            height: 30px;
+            height: max(30px, self.preferred-height);
             font-size: 11px;
             color: Theme.text-tertiary;
             wrap: word-wrap;

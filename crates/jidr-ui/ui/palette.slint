@@ -106,15 +106,15 @@ export component Palette inherits Rectangle {
             }
             T {
                 x: Theme.rtl ? 12px + kb.width + 8px : 40px;
-                y: item.subtitle != "" ? 4px : 0px;
-                height: item.subtitle != "" ? 18px : parent.height;
+                y: item.subtitle != "" ? 4px - self.spill : 0px;
+                height: item.subtitle != "" ? 18px + 2 * self.spill : parent.height;
                 width: parent.width - 60px - kb.width;
                 text: item.title;
             }
             if item.subtitle != "" && item.kind != PaletteKind.device: T {
                 x: Theme.rtl ? 12px + kb.width + 8px : 40px;
-                y: 21px;
-                height: 15px;
+                y: 21px - self.spill;
+                height: 15px + 2 * self.spill;
                 width: parent.width - 60px - kb.width;
                 text: item.subtitle;
                 role: Role.caption;

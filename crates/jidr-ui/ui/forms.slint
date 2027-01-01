@@ -149,9 +149,17 @@ export component Field inherits VerticalLayout {
     in property <string> label;
     in property <string> hint;
     spacing: 5px;
-    FieldLabel { text: root.label; height: 16px; }
+    Rectangle {
+        height: 16px;
+        FieldLabel {
+            y: -self.spill;
+            width: parent.width;
+            height: 16px + 2 * self.spill;
+            text: root.label;
+        }
+    }
     @children
-    if root.hint != "": Hint { text: root.hint; height: 15px; }
+    if root.hint != "": Hint { text: root.hint; height: max(15px, self.preferred-height); }
 }
 
 /// Sheet over a scrim (`.scrim` + `.sheet`), dropped from the title bar.
@@ -188,18 +196,18 @@ export component Sheet inherits Rectangle {
         TouchArea {}
         T {
             x: 20px;
-            y: 18px;
+            y: 18px - self.spill;
             width: parent.width - 40px;
-            height: 20px;
+            height: 20px + 2 * self.spill;
             text: root.title;
             font-size: 15px;
             font-weight: 600;
         }
         T {
             x: 20px;
-            y: 42px;
+            y: 42px - self.spill;
             width: parent.width - 40px;
-            height: 17px;
+            height: 17px + 2 * self.spill;
             text: root.subtitle;
             font-size: 12px;
             color: Theme.text-secondary;
@@ -243,13 +251,13 @@ export component ConfirmDialog inherits Sheet {
     callback ok();
     callback cancel();
     sheet-width: 440px;
-    body-height: 64px;
+    body-height: max(64px, body-t.height + 8px);
     dismiss => { root.cancel(); }
-    T {
+    body-t := T {
         x: 20px;
         y: 0px;
         width: root.sheet-width - 40px;
-        height: 56px;
+        height: max(56px, self.preferred-height);
         text: root.body;
         color: Theme.text-secondary;
         wrap: word-wrap;
@@ -296,15 +304,15 @@ export component ExhaustedDialog inherits Sheet {
     subtitle: @tr("It needs about {}, and {} of the {} RAM budget is free.", need, free, budget);
     sheet-width: 520px;
     property <length> cw: root.sheet-width - 40px;
-    property <length> list-h: rows.length > 0 ? 22px + rows.length * 34px + 2px : 40px;
-    body-height: list-h + 52px;
+    property <length> list-h: rows.length > 0 ? 22px + rows.length * 34px + 2px : none-t.height;
+    body-height: list-h + 22px + hint-t.height;
     dismiss => { root.cancel(); }
 
     if rows.length > 0: FieldLabel {
         x: Theme.rtl ? 20px + cw - self.preferred-width : 20px;
-        y: 0px;
+        y: -self.spill;
         width: self.preferred-width;
-        height: 16px;
+        height: 16px + 2 * self.spill;
         text: @tr("Running devices, longest idle first");
     }
     if rows.length > 0: Rectangle {
@@ -351,21 +359,22 @@ export component ExhaustedDialog inherits Sheet {
             }
         }
     }
-    if rows.length == 0: T {
+    none-t := T {
+        visible: rows.length == 0;
         x: 20px;
         y: 0px;
         width: cw;
-        height: 40px;
+        height: max(40px, self.preferred-height);
         text: @tr("No running device has sat idle. Stop one in the Library, or start anyway.");
         color: Theme.text-secondary;
         wrap: word-wrap;
         vertical-alignment: top;
     }
-    Hint {
+    hint-t := Hint {
         x: 20px;
         y: list-h + 8px;
         width: cw;
-        height: 30px;
+        height: max(30px, self.preferred-height);
         text: Platform.mac ? @tr("Hibernating saves a device's whole state; Resume brings it back in seconds. Starting anyway can make the Mac swap and slow down.")
             : @tr("Hibernating saves a device's whole state; Resume brings it back in seconds. Starting anyway can make the computer swap and slow down.");
     }
@@ -430,9 +439,9 @@ export component LicenseView inherits Rectangle {
         }
         T {
             x: 0px;
-            y: 0px;
+            y: -self.spill;
             width: parent.width;
-            height: 18px;
+            height: 18px + 2 * self.spill;
             text: root.license-title;
             font-weight: 600;
             font-size: 12px;
@@ -472,13 +481,14 @@ export component LicenseDialog inherits Sheet {
     title: @tr("Accept Google's SDK license");
     sheet-width: 600px;
     property <length> cw: root.sheet-width - 40px;
-    body-height: 52px + 260px + 12px + 16px + 12px;
+    property <length> license-y: intro.height + 4px;
+    body-height: license-y + 260px + 12px + 16px + 12px;
     dismiss => { root.cancel(); }
-    T {
+    intro := T {
         x: 20px;
         y: 0px;
         width: cw;
-        height: 48px;
+        height: max(48px, self.preferred-height);
         text: Platform.mac ? @tr("Jidr downloads Google's Android Emulator and a system image to your Mac. Google's license applies to those files. Jidr shows it in full, unchanged.")
             : @tr("Jidr downloads Google's Android Emulator and a system image to this computer. Google's license applies to those files. Jidr shows it in full, unchanged.");
         color: Theme.text-secondary;
@@ -487,7 +497,7 @@ export component LicenseDialog inherits Sheet {
     }
     LicenseView {
         x: 20px;
-        y: 52px;
+        y: license-y;
         width: cw;
         height: 260px;
         license-title: root.license-title;
@@ -496,9 +506,9 @@ export component LicenseDialog inherits Sheet {
     }
     T {
         x: 20px;
-        y: 52px + 260px + 12px;
+        y: license-y + 260px + 12px - self.spill;
         width: cw;
-        height: 16px;
+        height: 16px + 2 * self.spill;
         text: root.read ? @tr("You reached the end. Accept to continue, or decline to leave the SDK uninstalled.") : @tr("Scroll to the end to accept. Declining leaves the SDK uninstalled.");
         font-size: 12px;
         color: Theme.text-secondary;

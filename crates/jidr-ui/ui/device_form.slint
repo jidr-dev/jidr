@@ -99,9 +99,9 @@ export component DeviceSheet inherits Sheet {
     // Root mode.
     FieldLabel {
         x: Theme.rtl ? 20px + cw - self.preferred-width : 20px;
-        y: root-y;
+        y: root-y - self.spill;
         width: self.preferred-width;
-        height: 16px;
+        height: 16px + 2 * self.spill;
         text: @tr("Root mode");
     }
     cards := RootModeSelector {
@@ -161,12 +161,13 @@ export component DeviceSheet inherits Sheet {
     }
     // Memory: the Lean preset, and auto-hibernate when editing (D42).
     property <length> mem-y: hw-y + 84px;
-    property <length> end-y: form.edit ? mem-y + 60px + 71px : mem-y + 51px;
+    property <length> lean-end: lean-t.y + lean-t.height;
+    property <length> end-y: form.edit ? lean-end + 9px + 71px : lean-end;
     FieldLabel {
         x: Theme.rtl ? 20px + cw - self.preferred-width : 20px;
-        y: mem-y;
+        y: mem-y - self.spill;
         width: self.preferred-width;
-        height: 16px;
+        height: 16px + 2 * self.spill;
         text: @tr("Memory");
     }
     lean-b := Button {
@@ -187,16 +188,16 @@ export component DeviceSheet inherits Sheet {
         text: @tr("Lean");
     }
     property <length> lean-w: lean-b.width + 10px + (root.form.lean ? lean-on.width + 10px : 0px);
-    Hint {
+    lean-t := Hint {
         x: Theme.rtl ? 20px : 20px + lean-w;
-        y: mem-y + 21px;
+        y: mem-y + 36px - self.height / 2;
         width: cw - lean-w;
-        height: 30px;
+        height: max(30px, self.preferred-height);
         text: @tr("720×1280, 2 GB, 2 cores, no audio or cameras. About 4 GB of host RAM instead of about 6.");
     }
     if form.edit: Field {
         x: colx(0, half, 14px);
-        y: mem-y + 60px;
+        y: lean-end + 9px;
         width: half;
         label: @tr("Auto-hibernate");
         hint: @tr("Saves its whole state and frees its RAM when idle.");
@@ -209,9 +210,9 @@ export component DeviceSheet inherits Sheet {
 
     if root.form.error != "": T {
         x: 20px;
-        y: end-y + 10px;
+        y: end-y + 10px - self.spill;
         width: cw;
-        height: 18px;
+        height: 18px + 2 * self.spill;
         text: root.form.error;
         color: Theme.negative;
     }

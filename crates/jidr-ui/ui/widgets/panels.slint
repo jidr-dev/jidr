@@ -84,7 +84,7 @@ component Cap inherits T {
     role: Role.caption;
     font-weight: 600;
     color: Theme.text-secondary;
-    height: 14px;
+    height: 14px + 2 * self.spill;
 }
 
 /// A labelled toggle row.
@@ -93,12 +93,12 @@ component ToggleRow inherits Rectangle {
     in property <string> hint;
     in property <bool> checked;
     callback toggled(bool);
-    height: hint != "" ? 40px : 22px;
+    height: hint != "" ? max(40px, hint-t.y + hint-t.height + 2px) : 22px;
     T {
         x: Theme.rtl ? 44px : 0px;
-        y: 0px;
+        y: -self.spill;
         width: parent.width - 44px;
-        height: 20px;
+        height: 20px + 2 * self.spill;
         text: root.text;
     }
     LinkedToggle {
@@ -107,11 +107,12 @@ component ToggleRow inherits Rectangle {
         value: root.checked;
         toggled(v) => { root.toggled(v); }
     }
-    if root.hint != "": Hint {
+    hint-t := Hint {
+        visible: root.hint != "";
         x: 0px;
         y: 22px;
         width: parent.width - 44px;
-        height: 16px;
+        height: max(16px, self.preferred-height);
         text: root.hint;
     }
 }
@@ -152,7 +153,7 @@ export component BatteryPanel inherits VerticalLayout {
             toggled(v) => { root.action("battery.charging", v ? "true" : "false"); }
         }
         Hint {
-            height: 30px;
+            height: max(30px, self.preferred-height);
             text: @tr("Off: the level drops as Android uses power. Turn on to simulate a charger.");
         }
     }
@@ -250,7 +251,7 @@ export component NetworkPanel inherits VerticalLayout {
             value: root.vm.signal;
             changed(i) => { root.action("phone.signal", i); }
         }
-        Hint { height: 15px; text: @tr("Bars shown in Android's status bar."); }
+        Hint { height: max(15px, self.preferred-height); text: @tr("Bars shown in Android's status bar."); }
     }
     // Global HTTP proxy (`network.proxy.*`): Burp or mitmproxy on this Mac.
     VerticalLayout {
@@ -291,7 +292,7 @@ export component NetworkPanel inherits VerticalLayout {
             }
         }
         Hint {
-            height: root.vm.proxy != "" ? 44px : 30px;
+            height: max(root.vm.proxy != "" ? 44px : 30px, self.preferred-height);
             text: root.vm.proxy != "" ? @tr("HTTP(S) traffic goes through {}. For HTTPS, trust the proxy's CA under More › Developer tools › CA certificates.", root.vm.proxy)
                 : Platform.mac ? @tr("Off. 10.0.2.2 is this Mac; Burp and mitmproxy listen on 8080.") : @tr("Off. 10.0.2.2 is this computer; Burp and mitmproxy listen on 8080.");
         }
@@ -338,7 +339,7 @@ export component SensorsPanel inherits VerticalLayout {
             value: root.vm.rotation;
             changed(i) => { root.action("sensor.rotate", i * 90); }
         }
-        Hint { height: 15px; text: @tr("Turns the device; apps that allow rotation follow."); }
+        Hint { height: max(15px, self.preferred-height); text: @tr("Turns the device; apps that allow rotation follow."); }
     }
     VerticalLayout {
         spacing: 8px;
@@ -372,8 +373,8 @@ export component MorePanel inherits Rectangle {
     in property <WidgetsVm> vm;
     callback action(string, string);
     Scroll {
-        content-height: 1290px + 116px + 80px + root.vm.syncs.length * 40px;
-        VerticalLayout {
+        content-height: Theme.arabic ? sections.preferred-height : 1290px + 116px + 80px + root.vm.syncs.length * 40px;
+        sections := VerticalLayout {
             padding: 16px;
             padding-left: 14px;
             padding-right: 14px;
@@ -410,7 +411,7 @@ export component MorePanel inherits Rectangle {
             VerticalLayout {
                 spacing: 8px;
                 Cap { text: @tr("Identifiers"); }
-                T { height: 16px; text: @tr("Android ID"); color: Theme.text-secondary; }
+                T { height: 16px + 2 * self.spill; text: @tr("Android ID"); color: Theme.text-secondary; }
                 HorizontalLayout {
                     spacing: 6px;
                     LinkedField {
@@ -430,11 +431,11 @@ export component MorePanel inherits Rectangle {
                 }
                 HorizontalLayout {
                     spacing: 8px;
-                    T { height: 16px; text: @tr("IMEI"); color: Theme.text-secondary; }
+                    T { height: 16px + 2 * self.spill; text: @tr("IMEI"); color: Theme.text-secondary; }
                     T { height: 16px; text: root.vm.imei-now != "" ? root.vm.imei-now : "—"; mono: true; ltr: true; }
                 }
                 Hint {
-                    height: 44px;
+                    height: max(44px, self.preferred-height);
                     text: root.vm.identity-busy ? @tr("Applying… Android restarts, and the app you're testing with it.")
                         : @tr("Needs Shell or Full root. Apps installed later get their own ID. The emulator's IMEI can't be changed.");
                 }
@@ -482,7 +483,7 @@ export component MorePanel inherits Rectangle {
                 ToggleRow { text: @tr("Show taps"); checked: root.vm.show-taps; toggled(v) => { root.action("dev.show_taps", v ? "true" : "false"); } }
                 ToggleRow { text: @tr("Pointer location"); checked: root.vm.pointer-location; toggled(v) => { root.action("dev.pointer_location", v ? "true" : "false"); } }
                 ToggleRow { text: @tr("Layout bounds"); checked: root.vm.layout-bounds; toggled(v) => { root.action("dev.layout_bounds", v ? "true" : "false"); } }
-                T { height: 16px; text: @tr("Animation scale"); color: Theme.text-secondary; }
+                T { height: 16px + 2 * self.spill; text: @tr("Animation scale"); color: Theme.text-secondary; }
                 LinkedSegmented {
                     items: ["0", "0.5", "1", "1.5", "2", "5", "10"];
                     mono: true;
@@ -518,7 +519,7 @@ export component MorePanel inherits Rectangle {
                     Button { small: true; text: @tr("Unrecognised"); clicked => { root.action("fingerprint.touch", "9"); } }
                     Button { small: true; kind: ButtonKind.tertiary; text: @tr("Lift"); clicked => { root.action("fingerprint.remove", ""); } }
                 }
-                Hint { height: 30px; text: @tr("Recognised uses finger 1; enrol it once in Android's Security settings."); }
+                Hint { height: max(30px, self.preferred-height); text: @tr("Recognised uses finger 1; enrol it once in Android's Security settings."); }
                 // Scenarios beyond a touch (D52): sent to whatever is authenticating.
                 HorizontalLayout {
                     spacing: 6px;
@@ -533,7 +534,7 @@ export component MorePanel inherits Rectangle {
                     Button { small: true; kind: ButtonKind.tertiary; text: @tr("Too fast"); clicked => { root.action("fingerprint.scenario", "too_fast"); } }
                     Button { small: true; kind: ButtonKind.tertiary; text: @tr("Too slow"); clicked => { root.action("fingerprint.scenario", "too_slow"); } }
                 }
-                Hint { height: 30px; text: @tr("These reach the app that is asking for a fingerprint. Android 12 or later."); }
+                Hint { height: max(30px, self.preferred-height); text: @tr("These reach the app that is asking for a fingerprint. Android 12 or later."); }
             }
             // Camera (R7).
             VerticalLayout {
@@ -545,7 +546,7 @@ export component MorePanel inherits Rectangle {
                     value: root.vm.camera-back;
                     changed(i) => { root.action("camera.back", i); }
                 }
-                Hint { height: 15px; text: @tr("Applies the next time the device starts."); }
+                Hint { height: max(15px, self.preferred-height); text: @tr("Applies the next time the device starts."); }
             }
             // Synced folders (#27): one-way copies of folders on this Mac.
             VerticalLayout {
@@ -555,9 +556,9 @@ export component MorePanel inherits Rectangle {
                     height: 32px;
                     spacing: 8px;
                     VerticalLayout {
-                        T { height: 16px; text: s.folder + " → " + s.remote; ltr: true; overflow: elide; }
+                        T { height: 16px + 2 * self.spill; text: s.folder + " → " + s.remote; ltr: true; overflow: elide; }
                         T {
-                            height: 16px;
+                            height: 16px + 2 * self.spill;
                             text: s.status;
                             font-size: 11px;
                             color: s.failed ? Theme.negative : s.busy ? Theme.text-secondary : Theme.text-tertiary;
@@ -570,7 +571,7 @@ export component MorePanel inherits Rectangle {
                     alignment: Theme.rtl ? LayoutAlignment.end : LayoutAlignment.start;
                     Button { small: true; has-icon: true; icon: Icons.folder-open; text: @tr("Sync a folder…"); clicked => { root.action("sync.choose", ""); } }
                 }
-                Hint { height: 44px; text: Platform.mac ? @tr("Copies a folder on this Mac to the device and keeps it up to date, deletions included. Skips .git and node_modules.") : @tr("Copies a folder on this computer to the device and keeps it up to date, deletions included. Skips .git and node_modules."); }
+                Hint { height: max(44px, self.preferred-height); text: Platform.mac ? @tr("Copies a folder on this Mac to the device and keeps it up to date, deletions included. Skips .git and node_modules.") : @tr("Copies a folder on this computer to the device and keeps it up to date, deletions included. Skips .git and node_modules."); }
             }
             // Game controller (#23).
             VerticalLayout {
@@ -597,7 +598,17 @@ component GpsField inherits VerticalLayout {
     callback edited(string);
     callback accepted();
     spacing: 5px;
-    T { height: 16px; text: root.label; role: Role.label; color: Theme.text-secondary; }
+    Rectangle {
+        height: 16px;
+        T {
+            y: -self.spill;
+            width: parent.width;
+            height: 16px + 2 * self.spill;
+            text: root.label;
+            role: Role.label;
+            color: Theme.text-secondary;
+        }
+    }
     LinkedField {
         value: root.value;
         unit: root.unit;
@@ -753,9 +764,9 @@ export component GpsPanel inherits VerticalLayout {
         border-color: Theme.border-default;
         if root.vm.route-name == "": T {
             x: 12px;
-            y: 12px;
+            y: 12px - self.spill;
             width: parent.width - 24px;
-            height: 18px;
+            height: 18px + 2 * self.spill;
             text: @tr("Replay a GPX or KML route");
             font-weight: 500;
         }
