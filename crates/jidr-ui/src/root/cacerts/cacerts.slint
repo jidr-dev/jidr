@@ -59,9 +59,9 @@ export component CertsBlock inherits VerticalLayout {
         height: 36px;
         T {
             x: Theme.rtl ? 80px : 0px;
-            y: 0px;
+            y: -self.spill;
             width: parent.width - 80px - (tag.width + 8px);
-            height: 18px;
+            height: 18px + 2 * self.spill;
             overflow: elide;
             horizontal-alignment: Theme.rtl ? right : left;
             text: c.subject;
@@ -74,9 +74,9 @@ export component CertsBlock inherits VerticalLayout {
         }
         T {
             x: Theme.rtl ? 80px : 0px;
-            y: 19px;
+            y: 19px - self.spill;
             width: parent.width - 80px;
-            height: 15px;
+            height: 15px + 2 * self.spill;
             font-size: 11px;
             font-family: Theme.font-mono;
             color: Theme.text-tertiary;
@@ -99,7 +99,7 @@ export component CertsBlock inherits VerticalLayout {
     // Wrapped text reports a one-line preferred height in a layout, so
     // these get room for two lines.
     T {
-        height: 30px;
+        height: max(30px, self.preferred-height);
         font-size: 11px;
         color: failed ? Theme.negative : Theme.text-tertiary;
         wrap: word-wrap;

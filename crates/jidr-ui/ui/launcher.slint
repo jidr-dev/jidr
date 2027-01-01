@@ -123,9 +123,9 @@ component SnapCard inherits Rectangle {
     property <length> tw: root.width - 24px - th.width - btn.width - 24px;
     T {
         x: tx;
-        y: 12px;
+        y: 12px - self.spill;
         width: tw;
-        height: 16px;
+        height: 16px + 2 * self.spill;
         text: snap.name;
         role: Role.label;
         font-weight: 600;
@@ -163,7 +163,7 @@ component SnapCard inherits Rectangle {
 component H inherits T {
     font-size: 13px;
     font-weight: 600;
-    height: 18px;
+    height: 18px + 2 * self.spill;
 }
 
 /// Populated library: the selected device's detail.
@@ -267,17 +267,17 @@ export component DeviceDetail inherits Rectangle {
         property <length> tw: cw - sil.width - acts.preferred-width - 40px;
         T {
             x: tx;
-            y: 28px;
+            y: 28px - self.spill;
             width: tw;
-            height: 38px;
+            height: 38px + 2 * self.spill;
             text: device.name;
             role: Role.hero;
         }
         T {
             x: tx;
-            y: 70px;
+            y: 70px - self.spill;
             width: tw;
-            height: 18px;
+            height: 18px + 2 * self.spill;
             text: device.profile + " · " + device.screen;
             color: Theme.text-secondary;
         }
@@ -317,9 +317,9 @@ export component DeviceDetail inherits Rectangle {
             : "";
         if note != "": T {
             x: tx;
-            y: 130px;
+            y: 130px - self.spill;
             width: tw;
-            height: 18px;
+            height: 18px + 2 * self.spill;
             text: note;
             role: Role.caption;
             color: Theme.text-secondary;
@@ -336,7 +336,7 @@ export component DeviceDetail inherits Rectangle {
             height: 152px;
             H {
                 x: 16px;
-                y: 14px;
+                y: 14px - self.spill;
                 width: parent.width - 32px;
                 text: i == 0 ? @tr("Android") : i == 1 ? @tr("Hardware") : @tr("Root health");
             }
@@ -383,14 +383,14 @@ export component DeviceDetail inherits Rectangle {
         // Snapshots.
         H {
             x: Theme.rtl ? px + cw - self.preferred-width : px;
-            y: 352px;
+            y: 352px - self.spill;
             width: self.preferred-width;
             text: @tr("Snapshots");
         }
         T {
             x: Theme.rtl ? px + cw - 90px - self.preferred-width : px + 82px;
-            y: 352px;
-            height: 18px;
+            y: 352px - self.spill;
+            height: 18px + 2 * self.spill;
             width: self.preferred-width;
             text: root.snapshots.length;
             color: Theme.text-secondary;
@@ -424,7 +424,7 @@ export component DeviceDetail inherits Rectangle {
         // Session.
         H {
             x: px;
-            y: 474px;
+            y: 474px - self.spill;
             width: cw;
             text: @tr("Session");
         }

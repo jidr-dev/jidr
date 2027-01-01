@@ -227,9 +227,9 @@ component StepRow inherits Rectangle {
     property <length> text-w: root.width - 2 * 14px - 24px - 2 * 12px - trail-t.width;
     T {
         x: root.text-x;
-        y: root.sub != "" ? 7px : 0px;
+        y: root.sub != "" ? 7px - self.spill : 0px;
         width: root.text-w;
-        height: root.sub != "" ? 18px : parent.height;
+        height: root.sub != "" ? 18px + 2 * self.spill : parent.height;
         text: root.title;
         font-size: 13px;
         font-weight: vm.state == RootStepState.now || vm.state == RootStepState.failed ? 600 : 400;
@@ -237,9 +237,9 @@ component StepRow inherits Rectangle {
     }
     if root.sub != "": T {
         x: root.text-x;
-        y: 26px;
+        y: 26px - self.spill;
         width: root.text-w;
-        height: 17px;
+        height: 17px + 2 * self.spill;
         text: root.sub;
         mono: vm.step == RootStep.verify;
         font-size: 12px;
@@ -635,9 +635,9 @@ component ModeCard inherits Rectangle {
     }
     title-t := T {
         x: Theme.rtl ? ico.x - 7px - self.width : ico.x + 16px + 7px;
-        y: compact ? (parent.height - self.height) / 2 : pad;
+        y: compact ? (parent.height - self.height) / 2 : pad - self.spill;
         width: self.preferred-width;
-        height: 18px;
+        height: 18px + 2 * self.spill;
         text: root.title;
         font-size: 13px;
         font-weight: 600;
@@ -788,7 +788,7 @@ export component RootDevTools inherits VerticalLayout {
         }
     }
     if RootUi.tools-full: T {
-        height: 16px;
+        height: 16px + 2 * self.spill;
         font-size: 12px;
         color: Theme.text-tertiary;
         text: RootUi.tools-verified != "" ? @tr("Verified {}", RootUi.tools-verified) : @tr("Not verified yet");
@@ -827,12 +827,12 @@ export component RootDevTools inherits VerticalLayout {
     }
     // Like the panel's ToggleRow, with room for a two-line hint.
     if RootUi.tools-full: Rectangle {
-        height: 56px;
+        height: max(56px, grant-hint.y + grant-hint.height + 2px);
         T {
             x: Theme.rtl ? 44px : 0px;
-            y: 0px;
+            y: -self.spill;
             width: parent.width - 44px;
-            height: 20px;
+            height: 20px + 2 * self.spill;
             text: @tr("Auto-grant root to all apps");
         }
         LinkedToggle {
@@ -849,11 +849,11 @@ export component RootDevTools inherits VerticalLayout {
                 RootUi.tools-action("auto-grant", v ? "true" : "false");
             }
         }
-        T {
+        grant-hint := T {
             x: 0px;
             y: 22px;
             width: parent.width - 44px;
-            height: 32px;
+            height: max(32px, self.preferred-height);
             font-size: 11px;
             color: Theme.text-tertiary;
             wrap: word-wrap;

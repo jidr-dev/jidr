@@ -454,7 +454,7 @@ msgstr "جذر"
 
 #: src/model.rs
 msgid "Xcode or you"
-msgstr "Xcode أو أنت"
+msgstr "أنت أو Xcode"
 
 #: src/model.rs
 msgid "Agent lease"
@@ -673,7 +673,7 @@ msgstr "الإعدادات"
 
 #: src/palette/mod.rs
 msgid "SDK, storage, agents, about"
-msgstr "SDK، التخزين، الوكلاء، حول"
+msgstr "حزمة SDK، التخزين، الوكلاء، حول"
 
 # unsure: site wording; «جذر» here could be read as 'root'. Alternative «إضافة تطبيق جذر إلى Claude».
 #: src/palette/mod.rs ui/settings.slint
@@ -1292,7 +1292,7 @@ msgstr "يثبّت Magisk ⁨{}⁩ ويتحقق منه. يعيد التشغيل 
 
 #: src/root/root.slint
 msgid "Magisk, verified. One reboot."
-msgstr "Magisk مُتحقَّق منه. إعادة تشغيل واحدة."
+msgstr "يثبّت Magisk ويتحقق منه. إعادة تشغيل واحدة."
 
 #: src/root/root.slint ui/phones.slint
 msgid "Root"
@@ -1389,7 +1389,7 @@ msgstr "لم يعد الخادم يثق بهذا الحاسوب: شغّل ⁨{}�
 
 #: src/settings/hosts.rs
 msgid "jidr {} · protocol {}"
-msgstr "jidr ⁨{}⁩ · البروتوكول ⁨{}⁩"
+msgstr "إصدار jidr ⁨{}⁩ · البروتوكول ⁨{}⁩"
 
 #: src/settings/hosts.rs
 msgid "{}, {}"
@@ -1431,7 +1431,7 @@ msgstr "غير مثبَّت"
 
 #: src/settings/mod.rs
 msgid "OpenStreetMap (default)"
-msgstr "OpenStreetMap (الافتراضي)"
+msgstr "الافتراضي (OpenStreetMap)"
 
 #: src/settings/mod.rs
 msgid "Custom"
@@ -1901,7 +1901,7 @@ msgstr "خفيف"
 
 #: ui/device_form.slint
 msgid "720×1280, 2 GB, 2 cores, no audio or cameras. About 4 GB of host RAM instead of about 6."
-msgstr "⁨720×1280⁩، 2 GB، نواتان، بلا صوت ولا كاميرات. نحو 4 GB من ذاكرة جهاز ماك بدلًا من نحو 6."
+msgstr "بدقة ⁨720×1280⁩، ⁨2 GB⁩، نواتان، بلا صوت ولا كاميرات. نحو ⁨4 GB⁩ من ذاكرة جهاز ماك بدلًا من نحو 6."
 
 #: ui/device_form.slint ui/settings.slint
 msgid "Auto-hibernate"

@@ -523,7 +523,7 @@ export component DeviceView inherits Rectangle {
                 x: Theme.rtl ? parent.width - 28px - self.width : 28px;
                 y: (parent.height - self.height) / 2;
                 width: 290px;
-                height: 78px;
+                height: max(78px, drop-t.y + drop-t.height + 10px);
                 border-radius: Theme.radius-lg;
                 background: Theme.elevation-3-surface;
                 border-width: 1px;
@@ -533,17 +533,17 @@ export component DeviceView inherits Rectangle {
                 drop-shadow-color: Theme.elevation-3-shadow-color;
                 T {
                     x: 14px;
-                    y: 12px;
+                    y: 12px - self.spill;
                     width: parent.width - 28px;
-                    height: 18px;
+                    height: 18px + 2 * self.spill;
                     text: root.drop-title;
                     font-weight: 600;
                 }
-                T {
+                drop-t := T {
                     x: 14px;
                     y: 32px;
                     width: parent.width - 28px;
-                    height: 36px;
+                    height: max(36px, self.preferred-height);
                     text: root.drop-body;
                     font-size: 12px;
                     color: Theme.text-secondary;

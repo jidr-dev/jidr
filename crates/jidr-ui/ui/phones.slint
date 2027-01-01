@@ -45,8 +45,8 @@ export component SidebarPhone inherits Rectangle {
     }
     T {
         x: Theme.rtl ? via.x + via.width + 6px : 8px;
-        y: 8px;
-        height: 20px;
+        y: 8px - self.spill;
+        height: 20px + 2 * self.spill;
         width: parent.width - 22px - via.width;
         text: phone.name;
         role: Role.label;
@@ -81,7 +81,7 @@ export component PhonesGroup inherits VerticalLayout {
         trailing: root.phones.length > 0 ? root.phones.length : "";
     }
     if root.phones.length == 0: T {
-        height: 34px;
+        height: max(34px, self.preferred-height);
         x: 8px;
         width: parent.width - 16px;
         text: @tr("Plug in a phone with USB debugging on.");
@@ -125,7 +125,7 @@ component PhoneShape inherits Rectangle {
 component H inherits T {
     font-size: 13px;
     font-weight: 600;
-    height: 18px;
+    height: 18px + 2 * self.spill;
 }
 
 /// A selected phone in the library.
@@ -173,18 +173,18 @@ export component PhoneDetail inherits Rectangle {
         property <length> tw: cw - sil.width - acts.preferred-width - 40px;
         T {
             x: tx;
-            y: 28px;
+            y: 28px - self.spill;
             width: tw;
-            height: 38px;
+            height: 38px + 2 * self.spill;
             text: phone.name;
             role: Role.hero;
             overflow: elide;
         }
         T {
             x: tx;
-            y: 70px;
+            y: 70px - self.spill;
             width: tw;
-            height: 18px;
+            height: 18px + 2 * self.spill;
             text: phone.subtitle;
             color: Theme.text-secondary;
         }
@@ -217,9 +217,9 @@ export component PhoneDetail inherits Rectangle {
         }
         T {
             x: tx;
-            y: 130px;
+            y: 130px - self.spill;
             width: tw;
-            height: 18px;
+            height: 18px + 2 * self.spill;
             text: @tr("A phone over adb: no root modes, snapshots or sensor controls.");
             role: Role.caption;
             color: Theme.text-secondary;
@@ -230,7 +230,7 @@ export component PhoneDetail inherits Rectangle {
             x: px;
             y: 172px;
             width: cw;
-            height: 96px;
+            height: max(96px, hint-t.y + hint-t.height + 12px);
             Icon {
                 x: Theme.rtl ? parent.width - 18px - self.width : 18px;
                 y: 18px;
@@ -240,15 +240,15 @@ export component PhoneDetail inherits Rectangle {
             }
             H {
                 x: Theme.rtl ? 18px : 48px;
-                y: 18px;
+                y: 18px - self.spill;
                 width: parent.width - 66px;
                 text: phone.look == PhoneLook.waiting ? @tr("Connecting") : @tr("Waiting for the phone");
             }
-            T {
+            hint-t := T {
                 x: Theme.rtl ? 18px : 48px;
                 y: 44px;
                 width: parent.width - 66px;
-                height: 40px;
+                height: max(40px, self.preferred-height);
                 text: phone.hint;
                 wrap: word-wrap;
                 vertical-alignment: top;
@@ -266,7 +266,7 @@ export component PhoneDetail inherits Rectangle {
             height: 152px;
             H {
                 x: 16px;
-                y: 14px;
+                y: 14px - self.spill;
                 width: parent.width - 32px;
                 text: i == 0 ? @tr("Android") : i == 1 ? @tr("Hardware") : @tr("Connection");
             }
@@ -318,9 +318,9 @@ export component PhoneDetail inherits Rectangle {
         }
         if phone.ready: T {
             x: px;
-            y: 466px;
+            y: 466px - self.spill;
             width: cw;
-            height: 18px;
+            height: 18px + 2 * self.spill;
             text: @tr("Drop an APK on the open screen to install it, or any other file to copy it to Download.");
             role: Role.caption;
             color: Theme.text-secondary;
@@ -475,9 +475,9 @@ export component PhoneView inherits Rectangle {
     }
     T {
         x: 16px;
-        y: parent.height - 28px;
+        y: parent.height - 28px - self.spill;
         width: parent.width - 32px;
-        height: 16px;
+        height: 16px + 2 * self.spill;
         horizontal-alignment: center;
         text: root.recording ? @tr("Recording… press the record button again to save it") : root.rate;
         role: Role.caption;
@@ -495,14 +495,14 @@ export component PullPathDialog inherits Sheet {
     callback cancel();
     title: @tr("Pull a file from {}", device-name);
     sheet-width: 440px;
-    body-height: 74px;
+    body-height: max(74px, form.preferred-height + 18px);
     dismiss => { root.cancel(); }
-    VerticalLayout {
+    form := VerticalLayout {
         x: 20px;
         y: 0px;
         width: root.sheet-width - 40px;
         spacing: 10px;
-        FieldLabel { height: 16px; text: @tr("Path on the phone"); }
+        FieldLabel { height: 16px + 2 * self.spill; text: @tr("Path on the phone"); }
         path-field := TextField {
             layer: root.layer;
             text: root.path;
