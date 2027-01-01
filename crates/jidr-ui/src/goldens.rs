@@ -71,10 +71,12 @@ pub const LOCALE_SCREENS: [&str; 6] = [
     "settings-general",
 ];
 /// More right-to-left checks in Arabic: English logcat lines inside the
-/// mirrored player, the sensors panel's sliders, and the longest texts of the
-/// RAM card, the root mode cards, Setup and Settings.
-pub const ARABIC_SCREENS: [&str; 7] = [
+/// mirrored player, the network panel's speed list, the sensors panel's
+/// sliders, and the longest texts of the RAM card, the root mode cards, Setup
+/// and Settings.
+pub const ARABIC_SCREENS: [&str; 8] = [
     "player-logcat",
+    "widgets-network",
     "widgets-sensors",
     "budget-full",
     "create-play-store",
