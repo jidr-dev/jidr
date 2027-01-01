@@ -109,7 +109,7 @@ component ToggleRow inherits Rectangle {
     }
     hint-t := Hint {
         visible: root.hint != "";
-        x: 0px;
+        x: Theme.rtl ? 44px : 0px;
         y: 22px;
         width: parent.width - 44px;
         height: max(16px, self.preferred-height);
@@ -221,8 +221,8 @@ export component NetworkPanel inherits VerticalLayout {
                     background: i == root.vm.profile ? Theme.text-on-accent : Theme.surface-control;
                 }
                 T {
-                    x: Theme.rtl ? 10px : 36px;
-                    width: 80px;
+                    x: Theme.rtl ? parent.width - 36px - self.width : 36px;
+                    width: Theme.arabic ? self.preferred-width : 80px;
                     text: p.n;
                     font-weight: 500;
                 }
@@ -373,7 +373,7 @@ export component MorePanel inherits Rectangle {
     in property <WidgetsVm> vm;
     callback action(string, string);
     Scroll {
-        content-height: Theme.arabic ? sections.preferred-height : 1290px + 116px + 80px + root.vm.syncs.length * 40px;
+        content-height: sections.preferred-height;
         sections := VerticalLayout {
             padding: 16px;
             padding-left: 14px;
@@ -431,8 +431,13 @@ export component MorePanel inherits Rectangle {
                 }
                 HorizontalLayout {
                     spacing: 8px;
-                    T { height: 16px + 2 * self.spill; text: @tr("IMEI"); color: Theme.text-secondary; }
-                    T { height: 16px; text: root.vm.imei-now != "" ? root.vm.imei-now : "—"; mono: true; ltr: true; }
+                    for slot in 2: T {
+                        property <bool> is-label: (slot == 0) != Theme.rtl;
+                        height: 16px + 2 * self.spill;
+                        text: is-label ? @tr("IMEI") : root.vm.imei-now != "" ? root.vm.imei-now : "—";
+                        mono: !is-label;
+                        color: is-label ? Theme.text-secondary : Theme.text-primary;
+                    }
                 }
                 Hint {
                     height: max(44px, self.preferred-height);

@@ -850,7 +850,7 @@ export component RootDevTools inherits VerticalLayout {
             }
         }
         grant-hint := T {
-            x: 0px;
+            x: Theme.rtl ? 44px : 0px;
             y: 22px;
             width: parent.width - 44px;
             height: max(32px, self.preferred-height);
