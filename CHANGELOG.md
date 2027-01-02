@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.16.1](https://github.com/jidr-dev/jidr/compare/v0.16.0...v0.16.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* **ui:** Arabic layout flaws and refreshed reference images ([56e7aed](https://github.com/jidr-dev/jidr/commit/56e7aed33fb0555efb6113763de7d9427c7ac90e))
+* **ui:** Arabic text cut off in fixed boxes, and translations laid out left to right ([37e7046](https://github.com/jidr-dev/jidr/commit/37e7046dba972cf9aae1d8a250afefb7d74d0054))
+* **ui:** Arabic text cut off in fixed boxes, and translations laid out left to right ([87c26da](https://github.com/jidr-dev/jidr/commit/87c26da18273db33141d9599c961fa91f6925877))
+* **ui:** right-to-left layout of the network, sensors and More panels, and the More panel's scroll length ([bce7758](https://github.com/jidr-dev/jidr/commit/bce7758d26a63e6b52c6fb36c409652cc2e0c2c9))
+* **ui:** right-to-left layout of the widget panels, and the More panel's scroll length ([6004094](https://github.com/jidr-dev/jidr/commit/60040941f39a557f400fca6fed1c29b68f369eb7))
+
 ## [0.16.0](https://github.com/jidr-dev/jidr/compare/v0.15.0...v0.16.0) (2027-01-01)
 
 
